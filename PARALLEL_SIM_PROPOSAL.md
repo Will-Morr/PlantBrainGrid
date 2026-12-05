@@ -1,6 +1,9 @@
 # Proposal: Fully Parallel Simulation for Very Large Maps
 
-Status: draft for review. No code has been changed.
+Status: implemented on branch `t3/multithreaded-rework-proposal`. Measured
+results are in `PERFORMANCE.md`; the as-built design is in `ARCHITECTURE.md`
+("Tick pipeline and threading"). See [Implementation notes](#implementation-notes)
+for where the implementation differs from this proposal.
 
 ## Summary
 
@@ -206,3 +209,32 @@ Phases 1–3 need no threads and should remove most of the measured cost on thei
 2. Is the one-time trajectory break acceptable, or are there saved runs or seeds that must stay reproducible?
 3. Asexual fallback currently triggers only when no other plant **anywhere on the map** has an anther ([simulation.cpp:198](src/core/simulation.cpp:198)). On a very large map that is effectively never. Keep it global (cheap as a counter), or make it "no anther within mate range"?
 4. Does anything outside this repo depend on the `save_state` file format? It is already incomplete (cells are not saved), and phase 6 is the natural point to replace it.
+
+## Implementation notes
+
+What was built, and where it departs from the plan above.
+
+| Proposal item | As built |
+|---|---|
+| Counter-based RNG | SplitMix64 streams keyed by (seed, tick, purpose, entity...) in `rng.hpp`. Mate noise is keyed per (mother, candidate). |
+| Plan/commit phases | Every phase of the pipeline runs on a persistent `ThreadPool`. Results are bit-identical for any thread count (checked every tick by `test_determinism.cpp`, and with ThreadSanitizer). |
+| 64x64 tiles as ownership units | Not needed. Actions are grouped by exact target tile (each tile is decided once, from the snapshot), and plant effects by plant, using stable counting sorts. Tiles would only add locality. |
+| Slot map for plants | Not needed. Plants stay in a vector in id order (ids are never reused), so `find_plant` is a binary search and storage order equals id order. Compaction after deaths is a single pass. |
+| Grid-based adjacency, drop `cell_positions_` | Done. |
+| Per-type cell counts | Only anthers (enabled-anther count per plant). The other per-cell loops are not hot. |
+| Anther bucket index for mates | `MateIndex`, 32-cell buckets, carrying the fields cheap criteria need so most searches never touch a `Plant`. |
+| Cap on mate search cost | Mate radius capped at 64 (`max_mate_search_radius`), floor lowered from 100 to 32. This was the "nearest K" fallback discussed above, done as a radius cap. |
+| Active fire lists | `World` keeps a list of burning tiles; seasons no longer touch tiles. |
+| Grid as parallel arrays | Partly: `WorldCell` went from 32 to 24 bytes by dropping per-tile light. Plant ids stay 64-bit. |
+| Genome arena | Not done. Genomes are two 1 KB vectors per plant; at about 775k plants peak memory is about 3.3 GB. |
+| Bindings | GIL released in `advance_tick`/`run`; `World.view` NumPy rectangles; `plants_in_rect`; the viewer draws only the visible rectangle. |
+| Save format | Version 2 saves the complete state; a loaded simulation continues exactly. |
+
+Answers to the open questions, as implemented:
+
+1. Scale: tested up to 4096 x 4096 with about 775k plants (see `PERFORMANCE.md`).
+2. The one-time trajectory break was taken.
+3. The asexual fallback stays global ("no other anther-bearing plant anywhere"),
+   now an O(1) count taken before the tick's toggles.
+4. The save format is now complete (version 2); version 1 files still load.
+

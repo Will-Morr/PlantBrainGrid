@@ -55,7 +55,35 @@ count during the timed ticks.
 | `b606f7f` | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 | 1,995 (774k plants) |
 | `f5539a9` | Mate index carries candidate data; mate radius capped at 64 | 34 | 5.0 | 18 | 70 | 702 |
 | `4191338` | Recombination 8 bytes at a time; parallel germination; no per-plant hash set; fixed per-tick reallocation | 22* | — | — | 44 | 453 |
-| Phase 3c | Action phase: parallel gather, counting sorts instead of comparison sorts | — | — | — | — | 445* (apply actions 96 -> 54) |
+| `ce9fc34` | Action phase: parallel gather, counting sorts instead of comparison sorts | — | — | — | — | 445* (apply actions 96 -> 54) |
+| `3686b5d` | Smaller grid cells, full save format (quiet machine, reference run) | **17** | **2.8** | **8.2** | **42** | **409** |
+
+Overall, from the start of this work to `3686b5d`: random-1k-8k 784 -> 17
+ms (46x), random-4k-1k 125 -> 2.8 ms (45x), reproducer-2k-64k 15.9 s ->
+42 ms (375x). reproducer-4k-250k (774k plants, 233k seeds in flight) runs
+at about 2.4 ticks per second.
+
+### Thread scaling at `3686b5d`
+
+ms per tick (6 physical cores, 12 hardware threads):
+
+| Threads | reproducer-2k-64k (86k plants) | reproducer-4k-250k (774k plants) |
+|---|---|---|
+| 1 | 139 | 1,804 |
+| 2 | 87 | — |
+| 4 | 54 | — |
+| 6 | 45 | 456 |
+| 8 | 44 | — |
+| 12 | 43 | 445 |
+
+Speed-up is about 4x on 6 cores and stops there: hyperthreads add nothing,
+which points at memory bandwidth (each tick reads every plant's 1 KB genome
+in the brain and seed phases). Every thread count gives the same state
+hashes.
+
+Phase split at 774k plants, 12 threads: mate selection 154 ms, seed
+creation 57, apply actions 49, seeds 44, brains 37, upkeep 37, others
+under 10 each.
 
 \* Measured while other processes were using most of the CPU; the
 reference suite will be re-run on a quiet machine.
