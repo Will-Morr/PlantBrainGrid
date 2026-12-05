@@ -37,6 +37,15 @@ pip install -e ..
 pytest tests/python/ -v
 ```
 
+## Large simulations from Python
+
+`Simulation.advance_tick()` and `run()` release the GIL (callbacks re-take it).
+Avoid `sim.plants()` on big populations: it builds a Python list of every plant.
+Use `sim.plant_count()`, `sim.plants_in_rect(x0, y0, x1, y1)`,
+`sim.find_plant(id)` and `world.view(x, y, w, h)` (NumPy arrays of a grid
+rectangle) instead. The viewer draws only the visible rectangle, as one texture
+when zoomed out.
+
 ## Performance
 
 See `PERFORMANCE.md`. `plantbraingrid_bench` times each tick phase;

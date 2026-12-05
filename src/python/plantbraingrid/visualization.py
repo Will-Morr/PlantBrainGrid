@@ -18,6 +18,8 @@ try:
 except ImportError:
     RAYLIB_AVAILABLE = False
 
+import numpy as np
+
 # Cell type colors (RGB tuples)
 CELL_COLORS = {
     0: (50, 50, 50),      # Empty
@@ -40,6 +42,73 @@ WATER_COLOR = (0, 100, 200, 100)
 NUTRIENT_COLOR = (139, 69, 19, 100)
 FIRE_COLOR = (255, 100, 0, 200)
 SELECTION_COLOR = (255, 255, 0)
+BACKGROUND_COLOR = (30, 30, 30)
+
+# Plants are drawn cell by cell (with edges, disabled-cell dimming and the
+# selection outline) when a tile is at least this many pixels wide; below
+# that they come from the tile texture.
+DETAILED_PLANTS_MIN_PX = 4
+
+# Cells lie within this many tiles of their plant's primary cell
+MAX_CELL_OFFSET = 31
+
+_PALETTE = np.zeros((256, 3), dtype=np.uint8)
+for _t, _c in CELL_COLORS.items():
+    _PALETTE[_t] = _c
+
+
+def _blend(pixels: np.ndarray, color, alpha) -> np.ndarray:
+    """Alpha-blend `color` over uint8 RGB `pixels`; alpha is 0-255 (scalar or per pixel)."""
+    a = np.asarray(alpha, dtype=np.uint16)
+    if a.ndim:
+        a = a[:, None]
+    c = np.asarray(color, dtype=np.uint16)
+    out = (pixels.astype(np.uint16) * (255 - a) + c * a + 127) // 255
+    return out.astype(np.uint8)
+
+
+def compose_tile_image(view, show_water=False, show_nutrients=False,
+                       show_plants=True, show_fire=True, terrain=None) -> np.ndarray:
+    """Render a World.view() dict to an RGBA image, one pixel per tile.
+
+    Layers, bottom to top: background, water, nutrients, plant cells, fire.
+    Overlays are alpha-blended the way the per-tile renderer draws them.
+    `terrain` may be an RGB image from an earlier call with the same view
+    rectangle and plants and fire off (terrain never changes), which skips
+    the first three layers. Returns a C-contiguous uint8 array of shape
+    (rows, cols, 4).
+    """
+    shape = view["water"].shape
+    out = np.empty(shape + (4,), dtype=np.uint8)
+    out[..., 3] = 255
+    rgb = out[..., :3]
+    if terrain is not None:
+        rgb[...] = terrain
+        show_water = show_nutrients = False
+    else:
+        rgb[...] = BACKGROUND_COLOR
+
+    # Terrain layers cover most tiles, so blend the whole image (alpha 0
+    # leaves a pixel unchanged) instead of gathering by mask.
+    def terrain_alpha(level):
+        return np.clip(level * 100.0, 0.0, 255.0).astype(np.uint16)[..., None]
+
+    if show_water or show_nutrients:
+        acc = rgb.astype(np.uint16)
+        for on, key, color in ((show_water, "water", (0, 100, 200)),
+                               (show_nutrients, "nutrients", (139, 69, 19))):
+            if on:
+                a = terrain_alpha(view[key])
+                acc = (acc * (255 - a) + np.asarray(color, dtype=np.uint16) * a + 127) // 255
+        rgb[...] = acc
+    if show_plants:
+        m = view["plant_id"] != 0
+        rgb[m] = _PALETTE[view["cell_type"][m]]
+    if show_fire:
+        m = view["fire_ticks"] > 0
+        if m.any():
+            rgb[m] = _blend(rgb[m], FIRE_COLOR[:3], FIRE_COLOR[3])
+    return out
 
 
 @dataclass
@@ -101,6 +170,10 @@ class Visualizer:
         self._traced_plant_id: Optional[int] = None
         self._trace_history: list = []   # list of (ip: int, name: str)
         self._last_collected_tick: int = -1
+        self._tile_texture = None
+        self._tile_texture_size = (0, 0)
+        self._terrain_key = None
+        self._terrain_rgb = None
 
     def initialize(self, fullscreen: bool = False):
         """Initialize raylib window."""
@@ -119,6 +192,9 @@ class Visualizer:
     def close(self):
         """Close raylib window."""
         if self._initialized:
+            if self._tile_texture is not None:
+                rl.unload_texture(self._tile_texture)
+                self._tile_texture = None
             if self._mono_font is not None:
                 rl.unload_font(self._mono_font)
                 self._mono_font = None
@@ -190,18 +266,25 @@ class Visualizer:
         if rl.is_key_pressed(rl.KEY_ESCAPE):
             self.selected_plant_id = None
 
-    def _collect_trace(self, world, plants):
+    @staticmethod
+    def _find(sim, plant_id):
+        if plant_id is None:
+            return None
+        plant = sim.find_plant(plant_id)
+        return plant if plant is not None and plant.is_alive() else None
+
+    def _collect_trace(self, world, sim):
         """Manage brain tracing for the selected plant."""
         from plantbraingrid.brain_viewer import (OPCODES, NUM_OPCODES,
                                                   decode_instruction,
                                                   format_instruction)
 
-        selected = next((p for p in plants if p.id() == self.selected_plant_id), None)
+        selected = self._find(sim, self.selected_plant_id)
 
         if selected is None:
             # Deselected — disable tracing and clear history
             if self._traced_plant_id is not None:
-                old = next((p for p in plants if p.id() == self._traced_plant_id), None)
+                old = self._find(sim, self._traced_plant_id)
                 if old is not None:
                     old.brain().enable_tracing(False)
                 self._traced_plant_id = None
@@ -214,7 +297,7 @@ class Visualizer:
         if self._traced_plant_id != self.selected_plant_id:
             # Selection changed — disable old plant's tracing, reset history
             if self._traced_plant_id is not None:
-                old = next((p for p in plants if p.id() == self._traced_plant_id), None)
+                old = self._find(sim, self._traced_plant_id)
                 if old is not None:
                     old.brain().enable_tracing(False)
             self._trace_history.clear()
@@ -246,21 +329,46 @@ class Visualizer:
             if len(self._trace_history) > 200:
                 self._trace_history = self._trace_history[-200:]
 
-    def render_world(self, world, plants):
-        """Render the world grid and plants."""
+    def _draw_tile_texture(self, image: np.ndarray, screen_x: float, screen_y: float,
+                           scale: float):
+        """Upload an RGBA tile image and draw it with each tile scale px wide."""
+        rows, cols = image.shape[:2]
+        if rows == 0 or cols == 0:
+            return
+        if self._tile_texture_size != (cols, rows):
+            if self._tile_texture is not None:
+                rl.unload_texture(self._tile_texture)
+            blank = rl.gen_image_color(cols, rows, rl.BLANK)
+            self._tile_texture = rl.load_texture_from_image(blank)
+            rl.unload_image(blank)
+            self._tile_texture_size = (cols, rows)
+        buffer = rl.ffi.from_buffer(image)
+        rl.update_texture(self._tile_texture, rl.ffi.cast("void *", buffer))
+        rl.draw_texture_pro(self._tile_texture,
+                            rl.Rectangle(0, 0, cols, rows),
+                            rl.Rectangle(screen_x, screen_y, cols * scale, rows * scale),
+                            rl.Vector2(0, 0), 0.0, rl.WHITE)
+
+    def render_world(self, world, sim):
+        """Render the visible part of the world.
+
+        Only on-screen tiles and plants are read from the simulation, so the
+        cost depends on the view, not on the size of the world.
+        """
         # Sync every frame so fullscreen toggle and resize are always reflected
         self.width = rl.get_render_width()
         self.height = rl.get_render_height()
 
-        self._collect_trace(world, plants)
+        self._collect_trace(world, sim)
 
         rl.begin_drawing()
-        rl.clear_background(rl.Color(30, 30, 30, 255))
+        rl.clear_background(rl.Color(*BACKGROUND_COLOR, 255))
 
         # Cell size in screen pixels at the current zoom level
         cs = self.camera.cell_size
         scale = self.camera.zoom * cs
         cell_px = max(1, int(scale))
+        detailed = cell_px >= DETAILED_PLANTS_MIN_PX
 
         # Visible world-cell range
         start_x = max(0, int(self.camera.x))
@@ -268,79 +376,91 @@ class Visualizer:
         end_x = min(world.width(),  int(self.camera.x + self.width  / scale) + 2)
         end_y = min(world.height(), int(self.camera.y + self.height / scale) + 2)
 
-        # Draw terrain overlays
-        for y in range(start_y, end_y):
-            for x in range(start_x, end_x):
-                sx, sy = self.camera.world_to_screen(x, y)
-                cell = world.cell_at(x, y)
+        # Terrain (and, zoomed out, plants and fire) as one texture
+        view = world.view(start_x, start_y, max(0, end_x - start_x), max(0, end_y - start_y))
+        terrain = None
+        if self.show_water or self.show_nutrients:
+            # Terrain is static: blend it once per view rectangle
+            key = (view["x"], view["y"], view["water"].shape,
+                   self.show_water, self.show_nutrients)
+            if key != self._terrain_key:
+                self._terrain_rgb = compose_tile_image(
+                    view, show_water=self.show_water, show_nutrients=self.show_nutrients,
+                    show_plants=False, show_fire=False)[..., :3].copy()
+                self._terrain_key = key
+            terrain = self._terrain_rgb
+        image = compose_tile_image(view,
+                                   show_plants=self.show_plants and not detailed,
+                                   show_fire=self.show_fire and not detailed,
+                                   terrain=terrain)
+        sx0, sy0 = self.camera.world_to_screen(view["x"], view["y"])
+        self._draw_tile_texture(image, sx0, sy0, scale)
 
-                if self.show_water and cell.water_level > 0:
-                    alpha = min(int(cell.water_level * 100), 255)
-                    rl.draw_rectangle(int(sx), int(sy), cell_px, cell_px,
-                                      rl.Color(0, 100, 200, alpha))
-
-                if self.show_nutrients and cell.nutrient_level > 0:
-                    alpha = min(int(cell.nutrient_level * 100), 255)
-                    rl.draw_rectangle(int(sx), int(sy), cell_px, cell_px,
-                                      rl.Color(139, 69, 19, alpha))
-
-        # Draw plant cells
-        if self.show_plants:
-            # Inset in pixels for edges with no same-plant neighbor
-            inset = max(1, cell_px // 6)
-
-            for plant in plants:
-                if not plant.is_alive():
-                    continue
-
-                is_selected = self.selected_plant_id == plant.id()
-
-                # Build set of occupied positions for fast neighbor lookup
-                occupied = set()
-                for cell in plant.cells():
-                    occupied.add((cell.position.x, cell.position.y))
-
-                for cell in plant.cells():
-                    cx, cy = cell.position.x, cell.position.y
-                    sx, sy = self.camera.world_to_screen(cx, cy)
-
-                    # Compute per-edge insets
-                    left   = inset if (cx - 1, cy) not in occupied else 0
-                    right  = inset if (cx + 1, cy) not in occupied else 0
-                    top    = inset if (cx, cy - 1) not in occupied else 0
-                    bottom = inset if (cx, cy + 1) not in occupied else 0
-
-                    rx = int(sx) + left
-                    ry = int(sy) + top
-                    rw = cell_px - left - right
-                    rh = cell_px - top - bottom
-
-                    color = CELL_COLORS.get(int(cell.type), (255, 0, 240))
-                    if not cell.enabled:
-                        color = tuple(c // 2 for c in color)
-
-                    if rw > 0 and rh > 0:
-                        rl.draw_rectangle(rx, ry, rw, rh,
-                                          rl.Color(color[0], color[1], color[2], 255))
-
-                    if is_selected:
-                        rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px,
-                                                rl.Color(255, 255, 0, 240))
-
-        # Draw fire overlay on top of plant cells
-        if self.show_fire:
-            for y in range(start_y, end_y):
-                for x in range(start_x, end_x):
-                    cell = world.cell_at(x, y)
-                    if cell.is_on_fire():
-                        sx, sy = self.camera.world_to_screen(x, y)
-                        rl.draw_rectangle(int(sx), int(sy), cell_px, cell_px,
-                                          rl.Color(255, 100, 0, 200))
+        if detailed:
+            if self.show_plants:
+                self._draw_plants_detailed(sim, start_x, start_y, end_x, end_y, cell_px)
+            if self.show_fire:
+                ys, xs = np.nonzero(view["fire_ticks"])
+                fire = rl.Color(*FIRE_COLOR)
+                for y, x in zip(ys.tolist(), xs.tolist()):
+                    sx, sy = self.camera.world_to_screen(view["x"] + x, view["y"] + y)
+                    rl.draw_rectangle(int(sx), int(sy), cell_px, cell_px, fire)
+        elif self.selected_plant_id is not None:
+            selected = self._find(sim, self.selected_plant_id)
+            if selected is not None:
+                outline = rl.Color(255, 255, 0, 240)
+                for cell in selected.cells():
+                    sx, sy = self.camera.world_to_screen(cell.position.x, cell.position.y)
+                    rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px, outline)
 
         # Draw UI
-        self._draw_ui(world, plants)
+        self._draw_ui(world, sim)
 
         rl.end_drawing()
+
+    def _draw_plants_detailed(self, sim, start_x, start_y, end_x, end_y, cell_px):
+        """Draw on-screen plant cells with edge insets, dimming and selection."""
+        # Inset in pixels for edges with no same-plant neighbor
+        inset = max(1, cell_px // 6)
+        r = MAX_CELL_OFFSET
+        for plant in sim.plants_in_rect(start_x - r, start_y - r, end_x + r, end_y + r):
+            if not plant.is_alive():
+                continue
+
+            is_selected = self.selected_plant_id == plant.id()
+            cells = plant.cells()
+
+            # Build set of occupied positions for fast neighbor lookup
+            occupied = {(c.position.x, c.position.y) for c in cells}
+
+            for cell in cells:
+                cx, cy = cell.position.x, cell.position.y
+                if not (start_x <= cx < end_x and start_y <= cy < end_y):
+                    continue
+                sx, sy = self.camera.world_to_screen(cx, cy)
+
+                # Compute per-edge insets
+                left   = inset if (cx - 1, cy) not in occupied else 0
+                right  = inset if (cx + 1, cy) not in occupied else 0
+                top    = inset if (cx, cy - 1) not in occupied else 0
+                bottom = inset if (cx, cy + 1) not in occupied else 0
+
+                rx = int(sx) + left
+                ry = int(sy) + top
+                rw = cell_px - left - right
+                rh = cell_px - top - bottom
+
+                color = CELL_COLORS.get(int(cell.type), (255, 0, 240))
+                if not cell.enabled:
+                    color = tuple(c // 2 for c in color)
+
+                if rw > 0 and rh > 0:
+                    rl.draw_rectangle(rx, ry, rw, rh,
+                                      rl.Color(color[0], color[1], color[2], 255))
+
+                if is_selected:
+                    rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px,
+                                            rl.Color(255, 255, 0, 240))
 
     def _draw_mono(self, text: str, x: int, y: int, size: int, color):
         """Draw text using the loaded monospaced font, or fall back to the default font."""
@@ -351,9 +471,9 @@ class Visualizer:
         else:
             rl.draw_text(text, x, y, size, color)
 
-    def _draw_ui(self, world, plants):
+    def _draw_ui(self, world, sim):
         """Draw UI overlay."""
-        status = f"Tick: {world.tick()}  Plants: {len(plants)}  "
+        status = f"Tick: {world.tick()}  Plants: {sim.plant_count()}  "
         status += f"Zoom: {self.camera.zoom:.1f}x  "
         if self.paused:
             status += "[PAUSED]  "
@@ -364,14 +484,12 @@ class Visualizer:
 
         self._draw_season_box(world)
 
-        if self.selected_plant_id is not None:
-            for plant in plants:
-                if plant.id() == self.selected_plant_id:
-                    self._draw_plant_info(plant)
-                    if self.show_memory:
-                        mem_bottom = self._draw_memory_panel(plant)
-                        self._draw_trace_panel(mem_bottom + 6)
-                    break
+        plant = self._find(sim, self.selected_plant_id)
+        if plant is not None:
+            self._draw_plant_info(plant)
+            if self.show_memory:
+                mem_bottom = self._draw_memory_panel(plant)
+                self._draw_trace_panel(mem_bottom + 6)
 
     def _draw_season_box(self, world):
         """Draw a box showing the current season and its multipliers."""
@@ -593,17 +711,14 @@ class Visualizer:
             self._draw_mono(note, panel_x + 5, y + 1, font_size,
                             rl.Color(100, 140, 100, 255))
 
-    def select_plant_at(self, screen_x: int, screen_y: int, plants) -> Optional[int]:
-        """Select plant at screen position."""
+    def select_plant_at(self, screen_x: int, screen_y: int, sim) -> Optional[int]:
+        """Select the plant whose cell is under a screen position."""
         world_x, world_y = self.camera.screen_to_world(screen_x, screen_y)
-
-        for plant in plants:
-            if not plant.is_alive():
-                continue
-            for cell in plant.cells():
-                if cell.position.x == world_x and cell.position.y == world_y:
-                    self.selected_plant_id = plant.id()
-                    return plant.id()
+        world = sim.world()
 
         self.selected_plant_id = None
-        return None
+        if world.in_bounds(world_x, world_y):
+            plant = self._find(sim, world.cell_at(world_x, world_y).plant_id or None)
+            if plant is not None:
+                self.selected_plant_id = plant.id()
+        return self.selected_plant_id

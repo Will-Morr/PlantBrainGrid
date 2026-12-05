@@ -1,6 +1,8 @@
 #include <pybind11/pybind11.h>
+#include <algorithm>
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
+#include <pybind11/numpy.h>
 #include "core/types.hpp"
 #include "core/config.hpp"
 #include "core/world.hpp"
@@ -12,6 +14,55 @@
 
 namespace py = pybind11;
 using namespace pbg;
+
+namespace {
+
+// Copy a rectangle of the grid into NumPy arrays, one per field, shaped
+// (rows, columns). The rectangle is clipped to the world; "x" and "y" give
+// the clipped origin. cell_type is 0 (Empty) on unoccupied tiles.
+py::dict world_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t h) {
+    const int32_t x0 = std::clamp(x, 0, static_cast<int32_t>(world.width()));
+    const int32_t y0 = std::clamp(y, 0, static_cast<int32_t>(world.height()));
+    const int32_t x1 = std::clamp(x + std::max(w, 0), x0, static_cast<int32_t>(world.width()));
+    const int32_t y1 = std::clamp(y + std::max(h, 0), y0, static_cast<int32_t>(world.height()));
+    const py::ssize_t cols = x1 - x0, rows = y1 - y0;
+
+    py::array_t<uint64_t> plant_id({rows, cols});
+    py::array_t<uint8_t> cell_type({rows, cols});
+    py::array_t<float> water({rows, cols});
+    py::array_t<float> nutrients({rows, cols});
+    py::array_t<uint16_t> fire({rows, cols});
+    auto pid = plant_id.mutable_unchecked<2>();
+    auto ct = cell_type.mutable_unchecked<2>();
+    auto wa = water.mutable_unchecked<2>();
+    auto nu = nutrients.mutable_unchecked<2>();
+    auto fi = fire.mutable_unchecked<2>();
+    {
+        py::gil_scoped_release release;
+        for (py::ssize_t r = 0; r < rows; ++r) {
+            for (py::ssize_t c = 0; c < cols; ++c) {
+                const WorldCell& cell = world.cell_at(x0 + static_cast<int32_t>(c),
+                                                      y0 + static_cast<int32_t>(r));
+                pid(r, c) = cell.plant_id;
+                ct(r, c) = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
+                wa(r, c) = cell.water_level;
+                nu(r, c) = cell.nutrient_level;
+                fi(r, c) = cell.fire_ticks;
+            }
+        }
+    }
+    py::dict out;
+    out["x"] = x0;
+    out["y"] = y0;
+    out["plant_id"] = plant_id;
+    out["cell_type"] = cell_type;
+    out["water"] = water;
+    out["nutrients"] = nutrients;
+    out["fire_ticks"] = fire;
+    return out;
+}
+
+}  // namespace
 
 PYBIND11_MODULE(_plantbraingrid, m) {
     m.doc() = "PlantBrainGrid simulation core";
@@ -102,9 +153,16 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("haustorium_costs", &Config::haustorium_costs)
         .def_readwrite("base_resource_cap", &Config::base_resource_cap)
         .def_readwrite("store_capacity_bonus", &Config::store_capacity_bonus)
-        .def_readwrite("haustorium_steal_rate", &Config::haustorium_steal_rate);
+        .def_readwrite("haustorium_steal_rate", &Config::haustorium_steal_rate)
+        .def_readwrite("max_mate_distance", &Config::max_mate_distance)
+        .def_readwrite("max_mate_search_radius", &Config::max_mate_search_radius)
+        .def_readwrite("mate_distance_bias", &Config::mate_distance_bias)
+        .def_readwrite("mate_selection_noise", &Config::mate_selection_noise);
 
     m.def("get_config", &get_config, py::return_value_policy::reference);
+
+    // Brains place cells at most this many tiles from the primary on each axis
+    m.attr("MAX_CELL_OFFSET") = 31;
 
     // WorldCell
     py::class_<WorldCell>(m, "WorldCell")
@@ -129,6 +187,9 @@ PYBIND11_MODULE(_plantbraingrid, m) {
              py::return_value_policy::reference)
         .def("cell_at", py::overload_cast<const GridCoord&>(&World::cell_at),
              py::return_value_policy::reference)
+        .def("view", &world_view, py::arg("x"), py::arg("y"), py::arg("w"), py::arg("h"),
+             "Copy a rectangle of the grid into NumPy arrays (dict of plant_id, "
+             "cell_type, water, nutrients, fire_ticks, plus the clipped origin x, y)")
         .def("current_light_multiplier", &World::current_light_multiplier)
         .def("current_water_multiplier", &World::current_water_multiplier)
         .def("current_nutrient_multiplier", &World::current_nutrient_multiplier)
@@ -253,8 +314,38 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("add_seed", &Simulation::add_seed)
         .def("update_seeds", &Simulation::update_seeds)
         .def("germinate_seeds", &Simulation::germinate_seeds)
-        .def("advance_tick", &Simulation::advance_tick)
-        .def("run", &Simulation::run)
+        // The tick runs without the GIL; callbacks take it back to call Python.
+        .def("advance_tick", &Simulation::advance_tick, py::call_guard<py::gil_scoped_release>())
+        .def("run", &Simulation::run, py::call_guard<py::gil_scoped_release>())
+        .def("plant_count", [](const Simulation& sim) { return sim.plants().size(); })
+        .def("seed_count", [](const Simulation& sim) { return sim.seeds().size(); })
+        .def("plants_in_rect",
+             [](const Simulation& sim, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+                 py::list out;
+                 for (const Plant& p : sim.plants()) {
+                     const GridCoord& pos = p.primary_position();
+                     if (pos.x >= x0 && pos.x < x1 && pos.y >= y0 && pos.y < y1) {
+                         out.append(py::cast(&p, py::return_value_policy::reference));
+                     }
+                 }
+                 return out;
+             },
+             py::arg("x0"), py::arg("y0"), py::arg("x1"), py::arg("y1"),
+             "Plants whose primary cell lies in [x0, x1) x [y0, y1). A plant's "
+             "cells lie within MAX_CELL_OFFSET of its primary.")
+        .def("set_thread_count", &Simulation::set_thread_count)
+        .def("thread_count", &Simulation::thread_count)
+        .def("state_hash", &Simulation::state_hash)
+        .def("phase_timings", [](const Simulation& sim) {
+            py::dict out;
+            const PhaseTimings& t = sim.phase_timings();
+            for (size_t i = 0; i < kNumTickPhases; ++i) {
+                out[tick_phase_name(static_cast<TickPhase>(i))] = t.ms[i];
+            }
+            out["ticks"] = t.ticks;
+            return out;
+        }, "Milliseconds per tick phase accumulated since the last reset")
+        .def("reset_phase_timings", &Simulation::reset_phase_timings)
         .def("save_state", &Simulation::save_state)
         .def("load_state", &Simulation::load_state)
         .def("enable_auto_spawn", &Simulation::enable_auto_spawn,
@@ -267,16 +358,19 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_property_readonly("auto_spawn_min_population", &Simulation::auto_spawn_min_population)
         .def("on_plant_death", [](Simulation& sim, py::function callback) {
             sim.on_plant_death([callback](const Plant& p) {
+                py::gil_scoped_acquire gil;
                 callback(&p);
             });
         })
         .def("on_plant_birth", [](Simulation& sim, py::function callback) {
             sim.on_plant_birth([callback](const Plant& p) {
+                py::gil_scoped_acquire gil;
                 callback(&p);
             });
         })
         .def("on_seed_launch", [](Simulation& sim, py::function callback) {
             sim.on_seed_launch([callback](const Seed& s) {
+                py::gil_scoped_acquire gil;
                 callback(&s);
             });
         });

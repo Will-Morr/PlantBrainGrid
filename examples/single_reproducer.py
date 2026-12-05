@@ -111,7 +111,7 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
             os.makedirs("sim_backup", exist_ok=True)
             sim.save_state(f"sim_backup/{abs_tick:016d}")
 
-    final = len(sim.plants())
+    final = sim.plant_count()
     print(f"Done — {final} plant{'s' if final != 1 else ''} alive after {ticks} ticks.")
 
 
@@ -158,7 +158,7 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
         if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT):
             mx, my = rl.get_mouse_x(), rl.get_mouse_y()
             if my > 25:  # below status bar
-                vis.select_plant_at(mx, my, list(sim.plants()))
+                vis.select_plant_at(mx, my, sim)
 
         if rl.is_key_pressed(rl.KEY_PERIOD):
             ticks_per_frame = min(100, ticks_per_frame * 2)
@@ -186,10 +186,10 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
                 os.makedirs("sim_backup", exist_ok=True)
                 sim.save_state(f"sim_backup/{tick:016d}")
 
-        vis.render_world(sim.world(), list(sim.plants()))
+        vis.render_world(sim.world(), sim)
 
     vis.close()
-    print(f"Closed — {len(sim.plants())} plants alive at tick {sim.tick()}.")
+    print(f"Closed — {sim.plant_count()} plants alive at tick {sim.tick()}.")
 
 
 def main():

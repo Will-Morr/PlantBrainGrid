@@ -25,7 +25,7 @@ def _seed_simulation(sim, width, height, seed, count=10):
 
 
 def run_headless(width: int, height: int, seed: int, ticks: int,
-                 auto_spawn: bool = False):
+                 auto_spawn: bool = False, threads: int = 0):
     """Run simulation without visualization."""
     try:
         from _plantbraingrid import Simulation
@@ -37,13 +37,15 @@ def run_headless(width: int, height: int, seed: int, ticks: int,
     print(f"Running headless simulation: {width}x{height}, seed={seed}, ticks={ticks}")
 
     sim = Simulation(width, height, seed)
+    if threads:
+        sim.set_thread_count(threads)
 
     if auto_spawn:
         sim.enable_auto_spawn(True, 10, 100.0, 50.0, 30.0)
         print("Auto-spawn enabled (min population: 10)")
     else:
         _seed_simulation(sim, width, height, seed)
-        print(f"Seeded with {len(sim.plants())} plants")
+        print(f"Seeded with {sim.plant_count()} plants")
 
     print(f"\nRunning {ticks} ticks...")
     for tick in range(ticks):
@@ -54,10 +56,11 @@ def run_headless(width: int, height: int, seed: int, ticks: int,
                   f"{stats.cells_placed} cells placed")
 
     print("\nSimulation complete.")
-    print(f"Final: {len(sim.plants())} plants, tick {sim.tick()}")
+    print(f"Final: {sim.plant_count()} plants, tick {sim.tick()}")
 
 
-def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False):
+def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False,
+               threads: int = 0):
     """Run simulation with visualization."""
     try:
         from _plantbraingrid import Simulation, GridCoord
@@ -66,7 +69,7 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False):
         if not RAYLIB_AVAILABLE:
             print("Error: raylib not available. Install with: pip install raylib")
             print("Falling back to headless mode...")
-            run_headless(width, height, seed, 1000, auto_spawn)
+            run_headless(width, height, seed, 1000, auto_spawn, threads)
             return
     except ImportError as e:
         print(f"Error: {e}")
@@ -78,6 +81,8 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False):
     print(f"Starting visual simulation: {width}x{height}, seed={seed}")
 
     sim = Simulation(width, height, seed)
+    if threads:
+        sim.set_thread_count(threads)
 
     if auto_spawn:
         sim.enable_auto_spawn(True, 10, 200.0, 100.0, 50.0)
@@ -100,7 +105,7 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False):
         if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT):
             mx, my = rl.get_mouse_x(), rl.get_mouse_y()
             if my > 25:  # Below status bar
-                vis.select_plant_at(mx, my, list(sim.plants()))
+                vis.select_plant_at(mx, my, sim)
 
         # Speed control
         if rl.is_key_pressed(rl.KEY_PERIOD):
@@ -113,7 +118,7 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False):
             for _ in range(ticks_per_frame):
                 sim.advance_tick()
 
-        vis.render_world(sim.world(), list(sim.plants()))
+        vis.render_world(sim.world(), sim)
 
     vis.close()
     print("Simulation ended.")
@@ -131,6 +136,9 @@ def main():
                         help="Run without visualization")
     parser.add_argument("--ticks", type=int, default=1000,
                         help="Number of ticks in headless mode (default: 1000)")
+    parser.add_argument("--threads", type=int, default=0,
+                        help="Simulation worker threads (default: all cores). "
+                             "Results do not depend on it.")
     parser.add_argument("--auto-spawn", action="store_true",
                         help="Automatically spawn plants with random brains "
                              "whenever the living population drops below 10")
@@ -141,9 +149,10 @@ def main():
 
     if args.headless:
         run_headless(args.width, args.height, seed, args.ticks,
-                     auto_spawn=args.auto_spawn)
+                     auto_spawn=args.auto_spawn, threads=args.threads)
     else:
-        run_visual(args.width, args.height, seed, auto_spawn=args.auto_spawn)
+        run_visual(args.width, args.height, seed, auto_spawn=args.auto_spawn,
+                   threads=args.threads)
 
 
 if __name__ == "__main__":
