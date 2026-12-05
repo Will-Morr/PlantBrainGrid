@@ -52,6 +52,48 @@ std::vector<T> concat(std::vector<std::vector<T>>&& parts) {
     return out;
 }
 
+// Stable parallel counting sort of `items` into `buckets` buckets, by
+// bucket_of(item). Returns the start offset of each bucket (size buckets+1).
+// Items keep their relative order within a bucket.
+template <typename T, typename BucketOf>
+std::vector<size_t> bucket_sort(ThreadPool& pool, std::vector<T>& items, size_t buckets,
+                                BucketOf&& bucket_of) {
+    const size_t n = items.size();
+    // Up to 32 chunks, but keep the per-chunk histograms to about 4M counters
+    // in total when there are many buckets.
+    const size_t max_chunks = std::clamp<size_t>((size_t{1} << 22) / std::max<size_t>(1, buckets), 1, 32);
+    const size_t grain = std::max<size_t>({8192, n / max_chunks + 1, 1});
+    const size_t chunks = std::max<size_t>(1, (n + grain - 1) / grain);
+    std::vector<uint32_t> bucket(n);
+    std::vector<size_t> hist(chunks * buckets, 0);  // chunk-major counts
+    pool.parallel_for(n, grain, [&](size_t b, size_t e) {
+        size_t* h = &hist[(b / grain) * buckets];
+        for (size_t i = b; i < e; ++i) {
+            bucket[i] = static_cast<uint32_t>(bucket_of(items[i]));
+            ++h[bucket[i]];
+        }
+    });
+    // Offsets in (bucket, chunk) order keep the sort stable
+    std::vector<size_t> start(buckets + 1);
+    size_t run = 0;
+    for (size_t bk = 0; bk < buckets; ++bk) {
+        start[bk] = run;
+        for (size_t c = 0; c < chunks; ++c) {
+            size_t count = hist[c * buckets + bk];
+            hist[c * buckets + bk] = run;
+            run += count;
+        }
+    }
+    start[buckets] = run;
+    std::vector<T> out(n);
+    pool.parallel_for(n, grain, [&](size_t b, size_t e) {
+        size_t* h = &hist[(b / grain) * buckets];
+        for (size_t i = b; i < e; ++i) out[h[bucket[i]]++] = std::move(items[i]);
+    });
+    items.swap(out);
+    return start;
+}
+
 }  // namespace
 
 Simulation::Simulation(uint32_t width, uint32_t height, uint64_t seed)
@@ -418,19 +460,39 @@ TickStats Simulation::apply_actions() {
     TickStats stats;
     stats.tick = tick_;
 
-    std::vector<ActionRef> refs;
-    for (size_t i = 0; i < plants_.size(); ++i) {
-        const auto& actions = plant_actions_[i];
-        for (size_t k = 0; k < actions.size(); ++k) {
-            if (actions[k].type == ActionType::PlaceCell ||
-                actions[k].type == ActionType::RemoveCell) {
-                refs.push_back({pos_key(actions[k].position), static_cast<uint32_t>(i),
-                                static_cast<uint32_t>(k)});
+    // Gather in (plant, ordinal) order, bucket by row (stable), then sort
+    // each row; the result is fully sorted by (tile, plant, ordinal).
+    std::vector<ActionRef> refs = concat(parallel_chunks<std::vector<ActionRef>>(
+        *pool_, plants_.size(), 1024, [&](size_t b, size_t e, std::vector<ActionRef>& out) {
+        for (size_t i = b; i < e; ++i) {
+            const auto& actions = plant_actions_[i];
+            for (size_t k = 0; k < actions.size(); ++k) {
+                if (actions[k].type == ActionType::PlaceCell ||
+                    actions[k].type == ActionType::RemoveCell) {
+                    out.push_back({pos_key(actions[k].position), static_cast<uint32_t>(i),
+                                   static_cast<uint32_t>(k)});
+                }
             }
         }
-    }
+    }));
     if (refs.empty()) return stats;
-    std::sort(refs.begin(), refs.end());
+    {
+        // Buckets: rows above the world, each row, rows below it. pos_key
+        // orders y first, so bucket order matches key order.
+        const int32_t height = static_cast<int32_t>(world_.height());
+        auto row_bucket = [&](const ActionRef& r) -> size_t {
+            const int32_t y = static_cast<int32_t>(static_cast<uint32_t>(r.key >> 32) ^ 0x80000000u);
+            if (y < 0) return 0;
+            if (y >= height) return static_cast<size_t>(height) + 1;
+            return static_cast<size_t>(y) + 1;
+        };
+        const size_t rows = static_cast<size_t>(height) + 2;
+        auto row_start = bucket_sort(*pool_, refs, rows, row_bucket);
+        pool_->for_each_index(rows, 16, [&](size_t r) {
+            std::sort(refs.begin() + static_cast<std::ptrdiff_t>(row_start[r]),
+                      refs.begin() + static_cast<std::ptrdiff_t>(row_start[r + 1]));
+        });
+    }
 
     std::vector<size_t> group_start;
     for (size_t r = 0; r < refs.size(); ++r) {
@@ -558,16 +620,15 @@ TickStats Simulation::apply_actions() {
         if (w.owner != 0) wc.cell_type = w.type;
     });
 
-    // Commit plant effects, grouped by plant, in (tile, kind) order.
-    std::sort(effects.begin(), effects.end());
-    std::vector<size_t> run_start;
-    for (size_t i = 0; i < effects.size(); ++i) {
-        if (i == 0 || effects[i].plant != effects[i - 1].plant) run_start.push_back(i);
-    }
-    run_start.push_back(effects.size());
-    pool_->for_each_index(run_start.size() - 1, kPlantGrain, [&](size_t r) {
-        Plant& plant = plants_[effects[run_start[r]].plant];
-        for (size_t i = run_start[r]; i < run_start[r + 1]; ++i) {
+    // Commit plant effects, grouped by plant, in (tile, kind) order. Effects
+    // were emitted in tile order, and within a tile a plant's effects in kind
+    // order, so a stable bucket sort by plant gives exactly that order.
+    auto plant_start = bucket_sort(*pool_, effects, plants_.size(),
+                                   [](const PlantEffect& e) { return e.plant; });
+    pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t pi) {
+        if (plant_start[pi] == plant_start[pi + 1]) return;
+        Plant& plant = plants_[pi];
+        for (size_t i = plant_start[pi]; i < plant_start[pi + 1]; ++i) {
             const PlantEffect& ef = effects[i];
             switch (ef.kind) {
                 case PlantEffect::Charge:

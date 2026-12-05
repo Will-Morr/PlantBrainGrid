@@ -54,7 +54,8 @@ count during the timed ticks.
 | `a4861a1` | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 | — |
 | `b606f7f` | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 | 1,995 (774k plants) |
 | `f5539a9` | Mate index carries candidate data; mate radius capped at 64 | 34 | 5.0 | 18 | 70 | 702 |
-| Phase 3b | Recombination 8 bytes at a time; parallel germination; no per-plant hash set; fixed per-tick reallocation | 22* | — | — | 44 | 453 |
+| `4191338` | Recombination 8 bytes at a time; parallel germination; no per-plant hash set; fixed per-tick reallocation | 22* | — | — | 44 | 453 |
+| Phase 3c | Action phase: parallel gather, counting sorts instead of comparison sorts | — | — | — | — | 445* (apply actions 96 -> 54) |
 
 \* Measured while other processes were using most of the CPU; the
 reference suite will be re-run on a quiet machine.
