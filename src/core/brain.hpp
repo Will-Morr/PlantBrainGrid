@@ -97,6 +97,11 @@ public:
     uint16_t ip() const { return ip_; }
     void set_ip(uint16_t ip) { ip_ = ip; }
 
+    // Register picked by the last register-addressed operand; carries over
+    // between ticks (saved with the simulation)
+    uint8_t last_register() const { return last_register_; }
+    void set_last_register(uint8_t reg) { last_register_ = reg % NUM_REGISTERS; }
+
     // Execution state
     bool is_halted() const { return halted_; }
     void halt() { halted_ = true; }

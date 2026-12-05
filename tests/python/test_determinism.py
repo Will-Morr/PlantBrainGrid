@@ -187,6 +187,9 @@ def test_save_load_determinism():
 
         assert state_orig["tick"] == state_loaded["tick"]
         assert state_orig["plant_count"] == state_loaded["plant_count"]
+        # A save holds the complete state, so the resumed run is identical
+        assert state_orig == state_loaded
+        assert sim_orig.state_hash() == sim_loaded.state_hash()
 
     finally:
         os.unlink(path)

@@ -149,6 +149,12 @@ void World::ignite(const GridCoord& coord) {
     burning_.push_back(index(coord.x, coord.y));
 }
 
+void World::set_fire_ticks(const GridCoord& coord, uint16_t ticks) {
+    if (!in_bounds(coord)) return;
+    cell_at(coord).fire_ticks = ticks;
+    if (ticks > 0) burning_.push_back(index(coord.x, coord.y));
+}
+
 void World::update_fire() {
     const auto& cfg = get_config();
 

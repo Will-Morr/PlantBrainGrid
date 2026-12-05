@@ -54,11 +54,14 @@ public:
 
     // Fire
     void ignite(const GridCoord& coord);
+    // Set a tile's fire counter directly (restoring a saved state)
+    void set_fire_ticks(const GridCoord& coord, uint16_t ticks);
     void update_fire();
     const std::vector<GridCoord>& burned_out_positions() const { return burned_out_positions_; }
 
     // Simulation tick
     void advance_tick();
+    void set_tick(uint64_t tick) { tick_ = tick; }
 
     // Random number generation (for determinism)
     std::mt19937_64& rng() { return rng_; }

@@ -106,6 +106,15 @@ bool Plant::placement_shape_ok(CellType type, const GridCoord& pos, const World&
     return true;
 }
 
+void Plant::restore_cells(std::vector<PlantCell> cells) {
+    cells_ = std::move(cells);
+    enabled_anther_count_ = 0;
+    for (auto& cell : cells_) {
+        cell.plant_id = id_;
+        if (cell.type == CellType::Anther && cell.enabled) ++enabled_anther_count_;
+    }
+}
+
 void Plant::add_cell_entry(CellType type, const GridCoord& pos) {
     PlantCell cell(type, pos);
     cell.plant_id = id_;

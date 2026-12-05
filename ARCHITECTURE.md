@@ -347,21 +347,18 @@ PlantBrainGrid/
 
 ## State Serialization
 
-For save/load and deterministic replay:
+`Simulation::save_state` / `load_state` (format version 2, documented in
+`simulation.cpp`) write the complete state: tick, next plant id, world size and
+seed, burning tiles, every plant (cells with age and enabled flag, resources,
+age, both genomes, brain instruction pointer and last register) and every seed.
+Terrain is regenerated from the seed and grid occupancy from the plants' cells.
+There is no generator state to save: all randomness is keyed by (seed, tick,
+...), so a loaded simulation continues bit-identically
+(`tests/cpp/test_determinism.cpp`, "Save and load resume a simulation
+exactly"). Version 1 files (primary cells only) still load. The 40-byte header
+layout is unchanged, so `tools/` can read width, height, seed and tick directly.
 
-```cpp
-struct SimulationState {
-    uint64_t tick;
-    uint64_t rng_seed;
-    uint64_t rng_state;        // Current RNG position
-    WorldState world;
-    vector<PlantState> plants;
-    vector<SeedState> seeds;
-    SeasonState season;
-};
-```
-
-All state must be serializable to binary format. Loading a state with the same RNG seed/state guarantees identical future simulation.
+Config and auto-spawn settings are not saved.
 
 ---
 

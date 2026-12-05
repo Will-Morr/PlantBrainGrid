@@ -8,7 +8,9 @@
 #include "core/simulation.hpp"
 #include "core/config.hpp"
 
+#include <cstdio>
 #include <fstream>
+#include <string>
 #include <iterator>
 #include <random>
 #include <vector>
@@ -108,4 +110,68 @@ TEST_CASE("Thread count can be set", "[threads]") {
     REQUIRE(sim.thread_count() == 3);
     sim.set_thread_count(0);
     REQUIRE(sim.thread_count() == 1);
+}
+
+TEST_CASE("Save and load resume a simulation exactly", "[determinism][serialization]") {
+    auto& cfg = get_config();
+    const float saved_threshold = cfg.fire_water_threshold;
+    const std::string path = "/tmp/pbg_resume_test.bin";
+
+    for (Scenario s : {Scenario::Random, Scenario::Reproducer, Scenario::Fire}) {
+        INFO("scenario=" << static_cast<int>(s));
+        cfg.fire_water_threshold = (s == Scenario::Fire) ? 1e9f : saved_threshold;
+
+        Simulation a(96, 96, 11);
+        if (s == Scenario::Reproducer) {
+            auto genome = reproducer_genome();
+            for (int y = 12; y < 96; y += 24) {
+                for (int x = 12; x < 96; x += 24) {
+                    Plant* p = a.add_plant({x, y}, genome);
+                    p->resources() = Resources{500.0f, 300.0f, 200.0f};
+                }
+            }
+        } else {
+            a.enable_auto_spawn(true, 60);
+        }
+
+        std::mt19937 fire_rng(3);
+        auto step = [&](Simulation& sim, std::mt19937& rng) {
+            if (s == Scenario::Fire) {
+                const auto& plants = sim.plants();
+                for (int k = 0; k < 3 && !plants.empty(); ++k) {
+                    const Plant& p = plants[rng() % plants.size()];
+                    sim.world().ignite(p.cells()[rng() % p.cells().size()].position);
+                }
+            }
+            sim.advance_tick();
+        };
+
+        const int before = (s == Scenario::Reproducer) ? 110 : 30;
+        for (int t = 0; t < before; ++t) step(a, fire_rng);
+        a.save_state(path);
+        const uint64_t saved_hash = a.state_hash();
+        std::mt19937 fire_rng_b = fire_rng;
+
+        std::vector<uint64_t> continued;
+        for (int t = 0; t < 40; ++t) {
+            step(a, fire_rng);
+            continued.push_back(a.state_hash());
+        }
+
+        Simulation b(10, 10, 999);  // replaced by the file's world
+        if (s != Scenario::Reproducer) b.enable_auto_spawn(true, 60);
+        b.load_state(path);
+        REQUIRE(b.world().width() == 96);
+        REQUIRE(b.world().seed() == 11);
+        REQUIRE(b.state_hash() == saved_hash);
+
+        std::vector<uint64_t> resumed;
+        for (int t = 0; t < 40; ++t) {
+            step(b, fire_rng_b);
+            resumed.push_back(b.state_hash());
+        }
+        REQUIRE(resumed == continued);
+    }
+    cfg.fire_water_threshold = saved_threshold;
+    std::remove(path.c_str());
 }

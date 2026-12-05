@@ -1054,144 +1054,273 @@ uint64_t Simulation::state_hash() const {
     return h.result();
 }
 
+// ─── Save / load ─────────────────────────────────────────────────────────────
+//
+// Format version 2 holds the complete state, so a loaded simulation continues
+// exactly as the original would have (all randomness is keyed by seed and
+// tick). Little-endian, no padding:
+//
+//   u32 magic "PBGS" (0x50424753), u32 version = 2
+//   u64 tick, u64 next_plant_id, u32 width, u32 height, u64 seed
+//     (same header layout as version 1, which tools read directly)
+//   u64 world tick
+//   u64 burning tile count, then per tile: i32 x, i32 y, u16 fire_ticks, u8 cell_type
+//   u64 plant count, then per plant:
+//     u64 id, i32 x, i32 y, u8 alive, u64 age, f32 energy, f32 water, f32 nutrients
+//     u32 cell count, then per cell: u8 type, i32 x, i32 y, u8 enabled, u64 age_ticks
+//     u64 size + active genome, u64 size + inactive genome, u16 ip, u8 last_register
+//   u64 seed count, then per seed:
+//     u64 size + genome, u64 size + inactive genome, f32 energy, f32 water,
+//     f32 nutrients, i32 x, i32 y, f32 vx, f32 vy, u64 mother_id, u64 father_id,
+//     u8 in_flight, u16 flight_ticks_remaining
+//
+// Version 1 files (primary cells, resources and genomes only) still load.
+
+namespace {
+
+constexpr uint32_t kSaveMagic = 0x50424753;  // "PBGS"
+constexpr uint32_t kSaveVersion = 2;
+
+class Writer {
+public:
+    explicit Writer(std::ofstream& f) : f_(f) {}
+    template <typename T>
+    void put(const T& v) { f_.write(reinterpret_cast<const char*>(&v), sizeof(T)); }
+    void bytes(const std::vector<uint8_t>& v) {
+        put(static_cast<uint64_t>(v.size()));
+        f_.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+    }
+private:
+    std::ofstream& f_;
+};
+
+class Reader {
+public:
+    explicit Reader(std::ifstream& f) : f_(f) {}
+    template <typename T>
+    T get() {
+        T v{};
+        f_.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    }
+    std::vector<uint8_t> bytes() {
+        const uint64_t n = get<uint64_t>();
+        if (!f_ || n > (uint64_t{1} << 32)) { f_.setstate(std::ios::failbit); return {}; }
+        std::vector<uint8_t> v(n);
+        f_.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n));
+        return v;
+    }
+    bool ok() const { return static_cast<bool>(f_); }
+private:
+    std::ifstream& f_;
+};
+
+}  // namespace
+
 void Simulation::save_state(const std::string& filename) const {
-    // Basic binary serialization
     std::ofstream file(filename, std::ios::binary);
     if (!file) return;
+    Writer w(file);
 
-    // Write header
-    uint32_t magic = 0x50424753;  // "PBGS"
-    uint32_t version = 1;
-    file.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-    file.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    w.put(kSaveMagic);
+    w.put(kSaveVersion);
+    w.put(tick_);
+    w.put(next_plant_id_);
+    w.put(world_.width());
+    w.put(world_.height());
+    w.put(world_.seed());
+    w.put(world_.tick());
 
-    // Write tick
-    file.write(reinterpret_cast<const char*>(&tick_), sizeof(tick_));
-    file.write(reinterpret_cast<const char*>(&next_plant_id_), sizeof(next_plant_id_));
+    // Burning tiles (occupancy comes from the plants' cells)
+    std::vector<GridCoord> burning;
+    for (int32_t y = 0; y < static_cast<int32_t>(world_.height()); ++y) {
+        for (int32_t x = 0; x < static_cast<int32_t>(world_.width()); ++x) {
+            if (world_.cell_at(x, y).fire_ticks > 0) burning.push_back({x, y});
+        }
+    }
+    w.put(static_cast<uint64_t>(burning.size()));
+    for (const GridCoord& p : burning) {
+        const WorldCell& wc = world_.cell_at(p);
+        w.put(p.x);
+        w.put(p.y);
+        w.put(wc.fire_ticks);
+        w.put(static_cast<uint8_t>(wc.cell_type));
+    }
 
-    // Write world dimensions and seed
-    uint32_t w = world_.width();
-    uint32_t h = world_.height();
-    uint64_t seed = world_.seed();
-    file.write(reinterpret_cast<const char*>(&w), sizeof(w));
-    file.write(reinterpret_cast<const char*>(&h), sizeof(h));
-    file.write(reinterpret_cast<const char*>(&seed), sizeof(seed));
-
-    // Write plant count
-    uint64_t plant_count = plants_.size();
-    file.write(reinterpret_cast<const char*>(&plant_count), sizeof(plant_count));
-
-    // Write each plant (simplified - would need full serialization for production)
+    w.put(static_cast<uint64_t>(plants_.size()));
     for (const auto& plant : plants_) {
-        uint64_t id = plant.id();
-        int32_t px = plant.primary_position().x;
-        int32_t py = plant.primary_position().y;
-        bool alive = plant.is_alive();
-        uint64_t age = plant.age();
-        float energy = plant.resources().energy;
-        float water = plant.resources().water;
-        float nutrients = plant.resources().nutrients;
+        w.put(plant.id());
+        w.put(plant.primary_position().x);
+        w.put(plant.primary_position().y);
+        w.put(static_cast<uint8_t>(plant.is_alive()));
+        w.put(plant.age());
+        w.put(plant.resources().energy);
+        w.put(plant.resources().water);
+        w.put(plant.resources().nutrients);
+        w.put(static_cast<uint32_t>(plant.cells().size()));
+        for (const auto& cell : plant.cells()) {
+            w.put(static_cast<uint8_t>(cell.type));
+            w.put(cell.position.x);
+            w.put(cell.position.y);
+            w.put(static_cast<uint8_t>(cell.enabled));
+            w.put(cell.age_ticks);
+        }
+        w.bytes(plant.brain().memory());
+        w.bytes(plant.brain().inactive_memory());
+        w.put(plant.brain().ip());
+        w.put(plant.brain().last_register());
+    }
 
-        file.write(reinterpret_cast<const char*>(&id), sizeof(id));
-        file.write(reinterpret_cast<const char*>(&px), sizeof(px));
-        file.write(reinterpret_cast<const char*>(&py), sizeof(py));
-        file.write(reinterpret_cast<const char*>(&alive), sizeof(alive));
-        file.write(reinterpret_cast<const char*>(&age), sizeof(age));
-        file.write(reinterpret_cast<const char*>(&energy), sizeof(energy));
-        file.write(reinterpret_cast<const char*>(&water), sizeof(water));
-        file.write(reinterpret_cast<const char*>(&nutrients), sizeof(nutrients));
-
-        // Write active genome
-        const auto& genome = plant.brain().memory();
-        uint64_t genome_size = genome.size();
-        file.write(reinterpret_cast<const char*>(&genome_size), sizeof(genome_size));
-        file.write(reinterpret_cast<const char*>(genome.data()), genome_size);
-
-        // Write inactive genome
-        const auto& inactive = plant.brain().inactive_memory();
-        uint64_t inactive_size = inactive.size();
-        file.write(reinterpret_cast<const char*>(&inactive_size), sizeof(inactive_size));
-        file.write(reinterpret_cast<const char*>(inactive.data()), inactive_size);
+    w.put(static_cast<uint64_t>(seeds_.size()));
+    for (const auto& seed : seeds_) {
+        w.bytes(seed.genome);
+        w.bytes(seed.inactive_genome);
+        w.put(seed.energy);
+        w.put(seed.water);
+        w.put(seed.nutrients);
+        w.put(seed.position.x);
+        w.put(seed.position.y);
+        w.put(seed.velocity.x);
+        w.put(seed.velocity.y);
+        w.put(seed.mother_id);
+        w.put(seed.father_id);
+        w.put(static_cast<uint8_t>(seed.in_flight));
+        w.put(seed.flight_ticks_remaining);
     }
 }
 
 void Simulation::load_state(const std::string& filename) {
     std::ifstream file(filename, std::ios::binary);
     if (!file) return;
+    Reader r(file);
 
-    // Read and verify header
-    uint32_t magic, version;
-    file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-    file.read(reinterpret_cast<char*>(&version), sizeof(version));
-
-    if (magic != 0x50424753 || version != 1) {
+    const uint32_t magic = r.get<uint32_t>();
+    const uint32_t version = r.get<uint32_t>();
+    if (!r.ok() || magic != kSaveMagic || (version != 1 && version != 2)) {
         return;  // Invalid file
     }
 
-    // Read tick
-    file.read(reinterpret_cast<char*>(&tick_), sizeof(tick_));
-    file.read(reinterpret_cast<char*>(&next_plant_id_), sizeof(next_plant_id_));
+    const uint64_t tick = r.get<uint64_t>();
+    const uint64_t next_id = r.get<uint64_t>();
+    const uint32_t w = r.get<uint32_t>();
+    const uint32_t h = r.get<uint32_t>();
+    const uint64_t seed = r.get<uint64_t>();
+    if (!r.ok()) return;
 
-    // Read world info (we assume dimensions match)
-    uint32_t w, h;
-    uint64_t seed;
-    file.read(reinterpret_cast<char*>(&w), sizeof(w));
-    file.read(reinterpret_cast<char*>(&h), sizeof(h));
-    file.read(reinterpret_cast<char*>(&seed), sizeof(seed));
-
-    // Clear existing state
+    // Start from a fresh world with the saved dimensions and seed (terrain is
+    // a function of the seed)
+    world_ = World(w, h, seed);
+    world_.set_tick(tick);
     plants_.clear();
     seeds_.clear();
+    tick_ = tick;
+    next_plant_id_ = next_id;
 
-    // Read plants
-    uint64_t plant_count;
-    file.read(reinterpret_cast<char*>(&plant_count), sizeof(plant_count));
+    if (version == 1) {
+        // Primary cell, resources and genomes only
+        const uint64_t plant_count = r.get<uint64_t>();
+        for (uint64_t i = 0; r.ok() && i < plant_count; ++i) {
+            const uint64_t id = r.get<uint64_t>();
+            const int32_t px = r.get<int32_t>();
+            const int32_t py = r.get<int32_t>();
+            const bool alive = r.get<bool>();
+            r.get<uint64_t>();  // age (not restored by version 1)
+            const float energy = r.get<float>();
+            const float water = r.get<float>();
+            const float nutrients = r.get<float>();
+            std::vector<uint8_t> genome = r.bytes();
+            std::vector<uint8_t> inactive = r.bytes();
+            if (!r.ok()) break;
+            plants_.emplace_back(id, GridCoord{px, py}, genome, inactive);
+            Plant& plant = plants_.back();
+            plant.resources() = Resources{energy, water, nutrients};
+            if (!alive) plant.kill();
+        }
+    } else {
+        world_.set_tick(r.get<uint64_t>());
 
-    for (uint64_t i = 0; i < plant_count; ++i) {
-        uint64_t id;
-        int32_t px, py;
-        bool alive;
-        uint64_t age;
-        float energy, water, nutrients;
+        struct Fire { GridCoord pos; uint16_t ticks; CellType type; };
+        std::vector<Fire> fires(r.get<uint64_t>());
+        for (auto& f : fires) {
+            f.pos.x = r.get<int32_t>();
+            f.pos.y = r.get<int32_t>();
+            f.ticks = r.get<uint16_t>();
+            f.type = static_cast<CellType>(r.get<uint8_t>());
+        }
 
-        file.read(reinterpret_cast<char*>(&id), sizeof(id));
-        file.read(reinterpret_cast<char*>(&px), sizeof(px));
-        file.read(reinterpret_cast<char*>(&py), sizeof(py));
-        file.read(reinterpret_cast<char*>(&alive), sizeof(alive));
-        file.read(reinterpret_cast<char*>(&age), sizeof(age));
-        file.read(reinterpret_cast<char*>(&energy), sizeof(energy));
-        file.read(reinterpret_cast<char*>(&water), sizeof(water));
-        file.read(reinterpret_cast<char*>(&nutrients), sizeof(nutrients));
+        const uint64_t plant_count = r.get<uint64_t>();
+        for (uint64_t i = 0; r.ok() && i < plant_count; ++i) {
+            const uint64_t id = r.get<uint64_t>();
+            const int32_t px = r.get<int32_t>();
+            const int32_t py = r.get<int32_t>();
+            const bool alive = r.get<uint8_t>() != 0;
+            const uint64_t age = r.get<uint64_t>();
+            const Resources res{r.get<float>(), r.get<float>(), r.get<float>()};
+            std::vector<PlantCell> cells(r.get<uint32_t>());
+            for (auto& c : cells) {
+                c.type = static_cast<CellType>(r.get<uint8_t>());
+                c.position.x = r.get<int32_t>();
+                c.position.y = r.get<int32_t>();
+                c.enabled = r.get<uint8_t>() != 0;
+                c.age_ticks = r.get<uint64_t>();
+            }
+            std::vector<uint8_t> genome = r.bytes();
+            std::vector<uint8_t> inactive = r.bytes();
+            const uint16_t ip = r.get<uint16_t>();
+            const uint8_t last_register = r.get<uint8_t>();
+            if (!r.ok()) break;
 
-        uint64_t genome_size;
-        file.read(reinterpret_cast<char*>(&genome_size), sizeof(genome_size));
+            plants_.emplace_back(id, GridCoord{px, py}, genome, inactive);
+            Plant& plant = plants_.back();
+            plant.resources() = res;
+            plant.set_age(age);
+            plant.restore_cells(std::move(cells));
+            plant.brain().set_ip(ip);
+            plant.brain().set_last_register(last_register);
+            if (!alive) plant.kill();
+        }
 
-        std::vector<uint8_t> genome(genome_size);
-        file.read(reinterpret_cast<char*>(genome.data()), genome_size);
+        const uint64_t seed_count = r.get<uint64_t>();
+        for (uint64_t i = 0; r.ok() && i < seed_count; ++i) {
+            Seed s;
+            s.genome = r.bytes();
+            s.inactive_genome = r.bytes();
+            s.energy = r.get<float>();
+            s.water = r.get<float>();
+            s.nutrients = r.get<float>();
+            s.position.x = r.get<int32_t>();
+            s.position.y = r.get<int32_t>();
+            s.velocity.x = r.get<float>();
+            s.velocity.y = r.get<float>();
+            s.mother_id = r.get<uint64_t>();
+            s.father_id = r.get<uint64_t>();
+            s.in_flight = r.get<uint8_t>() != 0;
+            s.flight_ticks_remaining = r.get<uint16_t>();
+            if (!r.ok()) break;
+            seeds_.push_back(std::move(s));
+        }
 
-        // Read inactive genome
-        uint64_t inactive_size;
-        file.read(reinterpret_cast<char*>(&inactive_size), sizeof(inactive_size));
-
-        std::vector<uint8_t> inactive_genome(inactive_size);
-        file.read(reinterpret_cast<char*>(inactive_genome.data()), inactive_size);
-
-        // Recreate plant (simplified - doesn't restore cells)
-        plants_.emplace_back(id, GridCoord{px, py}, genome, inactive_genome);
-        Plant& plant = plants_.back();
-        plant.resources() = Resources{energy, water, nutrients};
-        if (!alive) plant.kill();
-
-        // Register with world
-        if (world_.in_bounds(plant.primary_position())) {
-            world_.cell_at(plant.primary_position()).plant_id = plant.id();
-            world_.cell_at(plant.primary_position()).cell_type = CellType::Primary;
+        // Burning tiles; cell_type matters for tiles no plant occupies
+        for (const auto& f : fires) {
+            if (!world_.in_bounds(f.pos)) continue;
+            world_.cell_at(f.pos).cell_type = f.type;
+            world_.set_fire_ticks(f.pos, f.ticks);
         }
     }
 
     // Plants are kept in id order; files written by save_state already are.
     std::stable_sort(plants_.begin(), plants_.end(),
         [](const Plant& a, const Plant& b) { return a.id() < b.id(); });
+
+    // Rebuild grid occupancy from the plants' cells
+    for (const auto& plant : plants_) {
+        for (const auto& cell : plant.cells()) {
+            if (!world_.in_bounds(cell.position)) continue;
+            WorldCell& wc = world_.cell_at(cell.position);
+            wc.plant_id = plant.id();
+            wc.cell_type = cell.type;
+        }
+    }
 }
 
 }  // namespace pbg

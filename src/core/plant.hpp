@@ -116,6 +116,11 @@ public:
     // Tick age
     void advance_age() { ++age_; }
 
+    // Restore saved state: age, and the full cell list in its saved order
+    // (the first cell must be the primary). Does not touch the world grid.
+    void set_age(uint64_t age) { age_ = age; }
+    void restore_cells(std::vector<PlantCell> cells);
+
     // Increment every cell's age_ticks by 1
     void advance_cell_ages() {
         for (auto& cell : cells_) {

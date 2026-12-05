@@ -221,3 +221,40 @@ TEST_CASE("Serialization next_plant_id", "[serialization]") {
         std::remove(path.c_str());
     }
 }
+
+TEST_CASE("Version 1 save files still load", "[serialization]") {
+    // Hand-written version 1 file: header, then per plant id, position,
+    // alive, age, resources and both genomes.
+    const std::string path = "/tmp/pbg_v1_test.bin";
+    {
+        std::ofstream f(path, std::ios::binary);
+        auto put = [&](auto v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        put(uint32_t{0x50424753}); put(uint32_t{1});
+        put(uint64_t{77});          // tick
+        put(uint64_t{9});           // next plant id
+        put(uint32_t{64}); put(uint32_t{48}); put(uint64_t{5});  // w, h, seed
+        put(uint64_t{1});           // plant count
+        put(uint64_t{4}); put(int32_t{10}); put(int32_t{20}); put(true); put(uint64_t{3});
+        put(1.5f); put(2.5f); put(3.5f);
+        std::vector<uint8_t> genome(1024, 0x01);
+        put(uint64_t{genome.size()});
+        f.write(reinterpret_cast<const char*>(genome.data()), static_cast<std::streamsize>(genome.size()));
+        put(uint64_t{genome.size()});
+        f.write(reinterpret_cast<const char*>(genome.data()), static_cast<std::streamsize>(genome.size()));
+    }
+
+    Simulation sim(10, 10, 1);
+    sim.load_state(path);
+    REQUIRE(sim.tick() == 77);
+    REQUIRE(sim.next_plant_id() == 9);
+    REQUIRE(sim.world().width() == 64);
+    REQUIRE(sim.world().height() == 48);
+    REQUIRE(sim.plants().size() == 1);
+    const Plant& p = sim.plants()[0];
+    REQUIRE(p.id() == 4);
+    REQUIRE(p.primary_position() == GridCoord{10, 20});
+    REQUIRE(p.resources().water == 2.5f);
+    REQUIRE(sim.world().cell_at(10, 20).plant_id == 4);
+    sim.run(3);  // and it keeps running
+    std::remove(path.c_str());
+}
