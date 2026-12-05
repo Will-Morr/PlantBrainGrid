@@ -89,16 +89,10 @@ uint64_t ReproductionSystem::select_mate(
     const MateSearchState& search_state,
     uint64_t noise_key)
 {
-    const auto& cfg = get_config();
-
     // The configured floor lets the distance-bias criterion find nearby mates
     // even when no MATE_BY_* opcodes were executed.
     float effective_max_dist = effective_mate_distance(search_state);
 
-    // If there is nothing to rank candidates by, skip mate selection entirely.
-    if (search_state.criteria.empty() && cfg.mate_distance_bias <= 0.0f) {
-        return 0;
-    }
 
     float best_score = -std::numeric_limits<float>::infinity();
     uint64_t best_mate_id = 0;
@@ -139,12 +133,8 @@ uint64_t ReproductionSystem::select_mate_indexed(
     const MateSearchState& search_state,
     uint64_t noise_key)
 {
-    const auto& cfg = get_config();
     float effective_max_dist = effective_mate_distance(search_state);
 
-    if (search_state.criteria.empty() && cfg.mate_distance_bias <= 0.0f) {
-        return 0;
-    }
 
     float best_score = -std::numeric_limits<float>::infinity();
     uint64_t best_mate_id = 0;

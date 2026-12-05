@@ -74,7 +74,7 @@ Assembly format:
     LAUNCH_SEED recomb, energy, water, nutrients, power, dx, dy, placement
                                          ; recomb=RandomMix|Alternating|Mother75|Father75
                                          ; placement=exact|random
-                                         ; if no mate found and no anther plants exist, reproduces asexually
+                                         ; if no anther-bearing plant is within mate range, reproduces asexually
 
     ; Macros
     .define NAME value               ; Define a named constant

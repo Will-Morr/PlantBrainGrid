@@ -91,8 +91,9 @@ private:
 class ReproductionSystem {
 public:
     // Perform mate selection for a plant based on its brain's search state.
-    // Returns the selected mate ID, or 0 if none found. Candidates must be
-    // alive, have an enabled Anther and lie within the search radius. Each
+    // Returns the selected mate ID, or 0 if no candidate is in range (the
+    // mother then reproduces asexually). Candidates must be alive, have an
+    // enabled Anther and lie within the search radius. Each
     // candidate's score noise comes from a stream keyed by noise_key and the
     // candidate's id, so the result does not depend on the order candidates
     // are visited in. Equal scores go to the lower plant id.

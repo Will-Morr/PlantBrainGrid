@@ -63,6 +63,16 @@ ms (46x), random-4k-1k 125 -> 2.8 ms (45x), reproducer-2k-64k 15.9 s ->
 42 ms (375x). reproducer-4k-250k (774k plants, 233k seeds in flight) runs
 at about 2.4 ticks per second.
 
+### Behaviour change after `b9e26d0`: local asexual fallback
+
+A plant launching a seed reproduces asexually exactly when no anther-bearing
+plant is within its mate search radius. Before, it did so only when no other
+plant anywhere on the map had an anther, and otherwise produced no seed;
+on a large map that meant asexual reproduction almost never happened. Mate
+selection also no longer gives up when there is nothing to rank candidates
+by (no criteria, zero distance bias): any mate in range is taken, ties to
+the lower id. Timings are unchanged.
+
 ### Thread scaling at `3686b5d`
 
 ms per tick (6 physical cores, 12 hardware threads):

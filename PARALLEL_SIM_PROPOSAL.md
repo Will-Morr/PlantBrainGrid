@@ -234,7 +234,7 @@ Answers to the open questions, as implemented:
 
 1. Scale: tested up to 4096 x 4096 with about 775k plants (see `PERFORMANCE.md`).
 2. The one-time trajectory break was taken.
-3. The asexual fallback stays global ("no other anther-bearing plant anywhere"),
-   now an O(1) count taken before the tick's toggles.
+3. The asexual fallback is now local: a launching plant reproduces asexually
+   exactly when no anther-bearing plant is within its mate search radius.
 4. The save format is now complete (version 2); version 1 files still load.
 

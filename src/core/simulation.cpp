@@ -323,13 +323,6 @@ size_t Simulation::create_seeds() {
     const size_t n = plants_.size();
     plant_seeds_.resize(n);
 
-    // Asexual fallback applies when no other plant anywhere has an enabled
-    // Anther, judged on the state before this tick's toggles.
-    size_t anther_plants = 0;
-    for (const auto& p : plants_) {
-        if (p.is_alive() && p.has_enabled_anther()) ++anther_plants;
-    }
-
     // Each plant applies its own toggles and creates its own seeds; fathers'
     // genomes are only read.
     const uint64_t seed = world_.seed();
@@ -338,8 +331,6 @@ size_t Simulation::create_seeds() {
         plant_seeds_[i].clear();
         if (!plant.is_alive()) return;
 
-        const bool self_anther = plant.has_enabled_anther();
-        const bool others_have_anther = anther_plants > (self_anther ? 1u : 0u);
         uint64_t launch_index = 0;
 
         for (auto& action : plant_actions_[i]) {
@@ -353,12 +344,11 @@ size_t Simulation::create_seeds() {
                     // Sexual reproduction with selected mate
                     auto s = ReproductionSystem::create_seed(plant, *father, *action.seed_params, rng);
                     if (s) plant_seeds_[i].push_back(std::move(*s));
-                } else if (!others_have_anther) {
-                    // Asexual fallback: no other anther-bearing plants exist
+                } else {
+                    // Asexual: no anther-bearing plant within mate range
                     auto s = ReproductionSystem::create_seed(plant, plant, *action.seed_params, rng);
                     if (s) plant_seeds_[i].push_back(std::move(*s));
                 }
-                // else: anther plants exist but none in range: no seed
             }
         }
 

@@ -321,3 +321,62 @@ TEST_CASE("Word-at-a-time recombination matches the byte-by-byte rule", "[rules]
         }
     }
 }
+
+TEST_CASE("A plant reproduces asexually when no mate is within range", "[rules][reproduction]") {
+    // Mother: LAUNCH_SEED (RandomMix, small resources, power 1, exact, no
+    // direction) then HALT. A potential father with an anther sits either
+    // inside or outside the mate search radius.
+    std::vector<uint8_t> mother_genome(1024, OP_HALT);
+    const uint8_t launch[] = {OP_LAUNCH_SEED, 0, 10, 10, 10, 1, 0, 0, 0};
+    std::copy(std::begin(launch), std::end(launch), mother_genome.begin() + NUM_REGISTERS);
+    std::vector<uint8_t> idle(1024, OP_HALT);
+    const auto& cfg = get_config();
+
+    auto launch_with_father_at = [&](int distance) {
+        Simulation sim(300, 60, 1);
+        rich_plant(sim, {20, 30}, mother_genome);
+        Plant* father = rich_plant(sim, {20 + distance, 30}, idle);
+        REQUIRE(father->place_cell(CellType::Anther, {20 + distance, 31}, sim.world()));
+        father->resources() = Resources{250.0f, 250.0f, 250.0f};
+        std::vector<Seed> launched;
+        sim.on_seed_launch([&](const Seed& s) { launched.push_back(s); });
+        sim.advance_tick();
+        REQUIRE(launched.size() == 1);
+        return launched[0];
+    };
+
+    // Within the configured floor radius: sexual, with that father
+    Seed near = launch_with_father_at(static_cast<int>(cfg.max_mate_distance) - 5);
+    REQUIRE(near.mother_id == 1);
+    REQUIRE(near.father_id == 2);
+
+    // Beyond the cap: an anther exists, but not in range, so asexual
+    Seed far = launch_with_father_at(static_cast<int>(cfg.max_mate_search_radius) + 20);
+    REQUIRE(far.mother_id == 1);
+    REQUIRE(far.father_id == 1);
+}
+
+TEST_CASE("A mate in range is chosen even with nothing to rank by", "[rules][reproduction]") {
+    auto& cfg = get_config();
+    const float saved_bias = cfg.mate_distance_bias, saved_noise = cfg.mate_selection_noise;
+    cfg.mate_distance_bias = 0.0f;
+    cfg.mate_selection_noise = 0.0f;
+
+    World world(100, 100, 1);
+    std::vector<Plant> plants;
+    plants.emplace_back(1, GridCoord{50, 50}, std::vector<uint8_t>(16, 0));
+    for (uint64_t id : {3u, 2u}) {
+        GridCoord pos{50 + static_cast<int32_t>(id) * 3, 50};
+        Plant p(id, pos, std::vector<uint8_t>(16, 0));
+        p.resources() = Resources{100.0f, 100.0f, 100.0f};
+        world.cell_at(pos).plant_id = id;
+        REQUIRE(p.place_cell(CellType::Anther, {pos.x, pos.y + 1}, world));
+        plants.push_back(std::move(p));
+    }
+    MateSearchState search;  // no criteria
+    // All scores tie at 0; the lower id wins
+    REQUIRE(ReproductionSystem::select_mate(plants[0], plants, search, 0) == 2);
+
+    cfg.mate_distance_bias = saved_bias;
+    cfg.mate_selection_noise = saved_noise;
+}
