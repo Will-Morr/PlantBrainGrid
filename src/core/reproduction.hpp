@@ -27,11 +27,18 @@ struct Seed {
     Seed() = default;
 };
 
-// Mate selection result
+// What mate scoring needs to know about a candidate. MateIndex stores these,
+// so a search reads the Plant itself only for criteria that need its cells or
+// genome.
 struct MateCandidate {
-    uint64_t plant_id = 0;
-    float score = 0.0f;
-    float distance = 0.0f;
+    uint64_t id = 0;
+    GridCoord pos;
+    uint32_t index = 0;       // index into the plants vector
+    uint32_t cell_count = 0;
+    uint64_t age = 0;
+    Resources resources;
+
+    static MateCandidate of(const Plant& plant, uint32_t index);
 };
 
 // Result of genome recombination: both active and inactive brains
@@ -49,9 +56,24 @@ public:
 
     void build(const std::vector<Plant>& plants, uint32_t world_width, uint32_t world_height);
 
-    // Sets `out` to the storage indices of indexed plants whose primary lies
-    // within `radius` cells of `center` on both axes (a superset of those
-    // within Euclidean distance), in ascending index order.
+    // Calls fn(const MateCandidate&) for every indexed plant whose primary
+    // lies within `radius` cells of `center` on both axes (a superset of those
+    // within Euclidean distance), in no particular order.
+    template <typename Fn>
+    void for_each_near(const GridCoord& center, float radius, Fn&& fn) const {
+        if (entries_.empty()) return;
+        int32_t bx0, bx1, by0, by1;
+        bucket_range(center, radius, bx0, bx1, by0, by1);
+        for (int32_t by = by0; by <= by1; ++by) {
+            const size_t row = static_cast<size_t>(by) * buckets_x_;
+            for (size_t i = bucket_start_[row + bx0]; i < bucket_start_[row + bx1 + 1]; ++i) {
+                fn(entries_[i]);
+            }
+        }
+    }
+
+    // Sets `out` to the indices of the plants for_each_near would visit, in
+    // ascending order.
     void candidates_near(const GridCoord& center, float radius, std::vector<uint32_t>& out) const;
 
     size_t size() const { return entries_.size(); }
@@ -60,7 +82,10 @@ private:
     int32_t buckets_x_ = 0;
     int32_t buckets_y_ = 0;
     std::vector<uint32_t> bucket_start_;  // CSR offsets, size buckets+1
-    std::vector<uint32_t> entries_;       // plant indices, ascending per bucket
+    std::vector<MateCandidate> entries_;  // grouped by bucket, row-major
+
+    void bucket_range(const GridCoord& center, float radius,
+                      int32_t& bx0, int32_t& bx1, int32_t& by0, int32_t& by1) const;
 };
 
 class ReproductionSystem {
@@ -78,14 +103,12 @@ public:
         uint64_t noise_key);
 
     // Same result as select_mate, scoring only the plants the index returns.
-    // `scratch` is reused storage.
     static uint64_t select_mate_indexed(
         const Plant& mother,
         const std::vector<Plant>& all_plants,
         const MateIndex& index,
         const MateSearchState& search_state,
-        uint64_t noise_key,
-        std::vector<uint32_t>& scratch);
+        uint64_t noise_key);
 
     // Create offspring genomes using recombination.
     // Each parent randomly sends from their active or inactive byte per position.
@@ -130,14 +153,18 @@ public:
 
 private:
     // Calculate score for a potential mate
+    // `plant` is the candidate's Plant; it is only read for criteria that
+    // need cells or the genome.
     static float calculate_mate_score(
         const Plant& mother,
-        const Plant& candidate,
+        const MateCandidate& candidate,
+        const Plant& plant,
         const MateSearchState& search_state,
         uint64_t noise_key);
 
-    // Get criterion value from a plant
+    // Get criterion value from a candidate
     static float get_criterion_value(
+        const MateCandidate& candidate,
         const Plant& plant,
         const MateCriterion& criterion);
 };

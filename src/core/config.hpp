@@ -84,7 +84,11 @@ struct Config {
     float mutation_rate = 0.001f;
     uint16_t mutation_block_min_size = 1;   // min bytes in per-seed block mutation
     uint16_t mutation_block_max_size = 8;  // max bytes in per-seed block mutation
-    float max_mate_distance = 100.0f;
+    // Mate search radius: the brain's MATE_BY_* radius, raised to at least
+    // max_mate_distance and capped at max_mate_search_radius. The cap bounds
+    // the cost of each search on dense maps (it is O(plants within radius)).
+    float max_mate_distance = 32.0f;
+    float max_mate_search_radius = 64.0f;
     float mate_distance_bias = 1.0f;   // Score penalty per unit of distance (always applied)
     float mate_selection_noise = 5.0f; // Random noise added to each candidate's score
     float seed_launch_distance_per_energy = 2.0f;

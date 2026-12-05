@@ -384,7 +384,7 @@ All state must be serializable to binary format. Loading a state with the same R
 | Fire damage | — | Cells whose fire burned out this tick |
 | Upkeep | plants | Primary check, resource income and maintenance, starvation |
 | Brains | plants | Queue actions; `RANDOMIZE` uses the plant's own stream |
-| Mate selection | launching plants | `MateIndex` buckets anther-bearing plants by position (32-cell buckets) |
+| Mate selection | launching plants | `MateIndex` buckets anther-bearing plants by position (32-cell buckets) with the fields scoring needs; the radius is clamped to [`max_mate_distance`, `max_mate_search_radius`] (default 32–64) |
 | Seed creation | plants | Toggles, seeds, ageing; a mother only reads her mate's genome |
 | Old age | plants | A plant only removes its own cells |
 | Apply actions | target tiles, then plants | Decide each tile from the snapshot; commit grid writes, then plant effects sorted by (plant, tile) |

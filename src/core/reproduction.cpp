@@ -4,6 +4,7 @@
 #include "core/brain_ops.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
@@ -11,9 +12,12 @@ namespace pbg {
 
 namespace {
 
-// Search radius for a mother: the larger of the brain's and the config's.
+// Search radius for a mother: the brain's radius, at least the configured
+// floor and at most the configured cap.
 float effective_mate_distance(const MateSearchState& search_state) {
-    return std::max(search_state.max_distance, get_config().max_mate_distance);
+    const auto& cfg = get_config();
+    return std::min(cfg.max_mate_search_radius,
+                    std::max(search_state.max_distance, cfg.max_mate_distance));
 }
 
 bool can_father(const Plant& p) {
@@ -21,6 +25,17 @@ bool can_father(const Plant& p) {
 }
 
 }  // namespace
+
+MateCandidate MateCandidate::of(const Plant& plant, uint32_t index) {
+    MateCandidate c;
+    c.id = plant.id();
+    c.pos = plant.primary_position();
+    c.index = index;
+    c.cell_count = static_cast<uint32_t>(std::min<size_t>(plant.cell_count(), UINT32_MAX));
+    c.age = plant.age();
+    c.resources = plant.resources();
+    return c;
+}
 
 void MateIndex::build(const std::vector<Plant>& plants, uint32_t world_width, uint32_t world_height) {
     buckets_x_ = std::max<int32_t>(1, (static_cast<int32_t>(world_width) + kBucketSize - 1) / kBucketSize);
@@ -33,8 +48,7 @@ void MateIndex::build(const std::vector<Plant>& plants, uint32_t world_width, ui
         return static_cast<size_t>(by) * buckets_x_ + bx;
     };
 
-    // Counting sort into CSR buckets; filling in index order keeps each
-    // bucket ascending.
+    // Counting sort into CSR buckets
     bucket_start_.assign(nb + 1, 0);
     for (const auto& p : plants) {
         if (can_father(p)) ++bucket_start_[bucket_of(p.primary_position()) + 1];
@@ -44,26 +58,27 @@ void MateIndex::build(const std::vector<Plant>& plants, uint32_t world_width, ui
     std::vector<uint32_t> fill(bucket_start_.begin(), bucket_start_.end() - 1);
     for (size_t i = 0; i < plants.size(); ++i) {
         if (can_father(plants[i])) {
-            entries_[fill[bucket_of(plants[i].primary_position())]++] = static_cast<uint32_t>(i);
+            entries_[fill[bucket_of(plants[i].primary_position())]++] =
+                MateCandidate::of(plants[i], static_cast<uint32_t>(i));
         }
     }
 }
 
+void MateIndex::bucket_range(const GridCoord& center, float radius,
+                             int32_t& bx0, int32_t& bx1, int32_t& by0, int32_t& by1) const {
+    const int32_t r = static_cast<int32_t>(std::ceil(radius));
+    auto bucket = [](int32_t v) {  // floor division
+        return v >= 0 ? v / kBucketSize : -((-v + kBucketSize - 1) / kBucketSize);
+    };
+    bx0 = std::clamp(bucket(center.x - r), 0, buckets_x_ - 1);
+    bx1 = std::clamp(bucket(center.x + r), 0, buckets_x_ - 1);
+    by0 = std::clamp(bucket(center.y - r), 0, buckets_y_ - 1);
+    by1 = std::clamp(bucket(center.y + r), 0, buckets_y_ - 1);
+}
+
 void MateIndex::candidates_near(const GridCoord& center, float radius, std::vector<uint32_t>& out) const {
     out.clear();
-    if (entries_.empty()) return;
-    const int32_t r = static_cast<int32_t>(std::ceil(radius));
-    const int32_t bx0 = std::clamp((center.x - r) / kBucketSize - (center.x - r < 0 ? 1 : 0), 0, buckets_x_ - 1);
-    const int32_t bx1 = std::clamp((center.x + r) / kBucketSize, 0, buckets_x_ - 1);
-    const int32_t by0 = std::clamp((center.y - r) / kBucketSize - (center.y - r < 0 ? 1 : 0), 0, buckets_y_ - 1);
-    const int32_t by1 = std::clamp((center.y + r) / kBucketSize, 0, buckets_y_ - 1);
-    for (int32_t by = by0; by <= by1; ++by) {
-        for (int32_t bx = bx0; bx <= bx1; ++bx) {
-            const size_t b = static_cast<size_t>(by) * buckets_x_ + bx;
-            out.insert(out.end(), entries_.begin() + bucket_start_[b],
-                       entries_.begin() + bucket_start_[b + 1]);
-        }
-    }
+    for_each_near(center, radius, [&](const MateCandidate& c) { out.push_back(c.index); });
     std::sort(out.begin(), out.end());
 }
 
@@ -75,9 +90,8 @@ uint64_t ReproductionSystem::select_mate(
 {
     const auto& cfg = get_config();
 
-    // Use the larger of the brain-specified search radius and the config default.
-    // This lets the distance-bias criterion always find nearby mates even when no
-    // MATE_BY_* opcodes were executed.
+    // The configured floor lets the distance-bias criterion find nearby mates
+    // even when no MATE_BY_* opcodes were executed.
     float effective_max_dist = effective_mate_distance(search_state);
 
     // If there is nothing to rank candidates by, skip mate selection entirely.
@@ -88,7 +102,8 @@ uint64_t ReproductionSystem::select_mate(
     float best_score = -std::numeric_limits<float>::infinity();
     uint64_t best_mate_id = 0;
 
-    for (const auto& candidate : all_plants) {
+    for (size_t i = 0; i < all_plants.size(); ++i) {
+        const Plant& candidate = all_plants[i];
         // Skip self, dead plants, and plants without an enabled Anther cell
         if (candidate.id() == mother.id() || !can_father(candidate)) {
             continue;
@@ -103,7 +118,9 @@ uint64_t ReproductionSystem::select_mate(
             continue;
         }
 
-        float score = calculate_mate_score(mother, candidate, search_state, noise_key);
+        float score = calculate_mate_score(
+            mother, MateCandidate::of(candidate, static_cast<uint32_t>(i)), candidate,
+            search_state, noise_key);
 
         if (score > best_score || (score == best_score && candidate.id() < best_mate_id)) {
             best_score = score;
@@ -119,8 +136,7 @@ uint64_t ReproductionSystem::select_mate_indexed(
     const std::vector<Plant>& all_plants,
     const MateIndex& index,
     const MateSearchState& search_state,
-    uint64_t noise_key,
-    std::vector<uint32_t>& scratch)
+    uint64_t noise_key)
 {
     const auto& cfg = get_config();
     float effective_max_dist = effective_mate_distance(search_state);
@@ -131,42 +147,40 @@ uint64_t ReproductionSystem::select_mate_indexed(
 
     float best_score = -std::numeric_limits<float>::infinity();
     uint64_t best_mate_id = 0;
+    const GridCoord mpos = mother.primary_position();
+    const uint64_t mother_id = mother.id();
 
-    index.candidates_near(mother.primary_position(), effective_max_dist, scratch);
-    for (uint32_t idx : scratch) {
-        const Plant& candidate = all_plants[idx];
-        if (candidate.id() == mother.id()) continue;
+    index.for_each_near(mpos, effective_max_dist, [&](const MateCandidate& c) {
+        if (c.id == mother_id) return;
 
-        float dx = static_cast<float>(candidate.primary_position().x - mother.primary_position().x);
-        float dy = static_cast<float>(candidate.primary_position().y - mother.primary_position().y);
+        float dx = static_cast<float>(c.pos.x - mpos.x);
+        float dy = static_cast<float>(c.pos.y - mpos.y);
         float distance = std::sqrt(dx * dx + dy * dy);
+        if (distance > effective_max_dist) return;
 
-        if (distance > effective_max_dist) {
-            continue;
-        }
+        float score = calculate_mate_score(mother, c, all_plants[c.index], search_state, noise_key);
 
-        float score = calculate_mate_score(mother, candidate, search_state, noise_key);
-
-        if (score > best_score || (score == best_score && candidate.id() < best_mate_id)) {
+        if (score > best_score || (score == best_score && c.id < best_mate_id)) {
             best_score = score;
-            best_mate_id = candidate.id();
+            best_mate_id = c.id;
         }
-    }
+    });
 
     return best_mate_id;
 }
 
 float ReproductionSystem::calculate_mate_score(
     const Plant& mother,
-    const Plant& candidate,
+    const MateCandidate& candidate,
+    const Plant& plant,
     const MateSearchState& search_state,
     uint64_t noise_key)
 {
     const auto& cfg = get_config();
     float score = 0.0f;
 
-    float dx = static_cast<float>(candidate.primary_position().x - mother.primary_position().x);
-    float dy = static_cast<float>(candidate.primary_position().y - mother.primary_position().y);
+    float dx = static_cast<float>(candidate.pos.x - mother.primary_position().x);
+    float dy = static_cast<float>(candidate.pos.y - mother.primary_position().y);
     float distance = std::sqrt(dx * dx + dy * dy);
 
     for (const auto& criterion : search_state.criteria) {
@@ -176,7 +190,7 @@ float ReproductionSystem::calculate_mate_score(
             value = search_state.max_distance - distance;
         } else if (criterion.type == MATE_CRIT_SIMILARITY || criterion.type == MATE_CRIT_DIFFERENCE) {
             const auto& m_genome = mother.brain().memory();
-            const auto& c_genome = candidate.brain().memory();
+            const auto& c_genome = plant.brain().memory();
             size_t min_size = std::min(m_genome.size(), c_genome.size());
 
             int matches = 0;
@@ -190,7 +204,7 @@ float ReproductionSystem::calculate_mate_score(
             value = (criterion.type == MATE_CRIT_SIMILARITY) ? similarity : (1.0f - similarity);
             value *= 255.0f;  // Scale to match other criteria
         } else {
-            value = get_criterion_value(candidate, criterion);
+            value = get_criterion_value(candidate, plant, criterion);
         }
 
         score += value * static_cast<float>(criterion.magnitude);
@@ -202,27 +216,29 @@ float ReproductionSystem::calculate_mate_score(
     // Add small random noise to break ties and introduce selection stochasticity
     // Keyed by candidate, so the draw does not depend on visiting order.
     if (cfg.mate_selection_noise > 0.0f) {
-        Rng rng(mix64(noise_key ^ mix64(candidate.id())));
-        score += cfg.mate_selection_noise * (2.0f * rng.uniform() - 1.0f);
+        const uint64_t bits = mix64(noise_key ^ (candidate.id * 0x9E3779B97F4A7C15ull));
+        const float u = static_cast<float>(bits >> 40) * (1.0f / 16777216.0f);
+        score += cfg.mate_selection_noise * (2.0f * u - 1.0f);
     }
 
     return score;
 }
 
-float ReproductionSystem::get_criterion_value(const Plant& plant, const MateCriterion& criterion) {
+float ReproductionSystem::get_criterion_value(const MateCandidate& candidate, const Plant& plant,
+                                              const MateCriterion& criterion) {
     const auto& cfg = get_config();
 
     switch (criterion.type) {
         case MATE_CRIT_SIZE:
-            return static_cast<float>(std::min(size_t{255}, plant.cell_count()));
+            return static_cast<float>(std::min(uint32_t{255}, candidate.cell_count));
         case MATE_CRIT_AGE:
-            return static_cast<float>(std::min(uint64_t{255}, plant.age() / 100));
+            return static_cast<float>(std::min(uint64_t{255}, candidate.age / 100));
         case MATE_CRIT_ENERGY:
-            return std::min(255.0f, plant.resources().energy * cfg.resource_sense_scale);
+            return std::min(255.0f, candidate.resources.energy * cfg.resource_sense_scale);
         case MATE_CRIT_WATER:
-            return std::min(255.0f, plant.resources().water * cfg.resource_sense_scale);
+            return std::min(255.0f, candidate.resources.water * cfg.resource_sense_scale);
         case MATE_CRIT_NUTRIENTS:
-            return std::min(255.0f, plant.resources().nutrients * cfg.resource_sense_scale);
+            return std::min(255.0f, candidate.resources.nutrients * cfg.resource_sense_scale);
         case MATE_CRIT_CELL_COUNT: {
             // Count cells of the requested type; score peaks when count == target
             CellType target_type = static_cast<CellType>(criterion.param1 % 10);

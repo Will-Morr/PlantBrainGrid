@@ -238,3 +238,39 @@ TEST_CASE("Random streams are keyed, not shared", "[rules]") {
         REQUIRE(r.below(7) < 7u);
     }
 }
+
+TEST_CASE("Mate search radius is clamped between the floor and the cap", "[rules][reproduction]") {
+    auto& cfg = get_config();
+    const float floor = cfg.max_mate_distance, cap = cfg.max_mate_search_radius;
+    REQUIRE(floor < cap);
+
+    World world(400, 400, 1);
+    auto with_anther = [&](uint64_t id, GridCoord pos) {
+        Plant p(id, pos, std::vector<uint8_t>(16, 0));
+        p.resources() = Resources{100.0f, 100.0f, 100.0f};
+        world.cell_at(pos).plant_id = id;
+        REQUIRE(p.place_cell(CellType::Anther, {pos.x, pos.y + 1}, world));
+        return p;
+    };
+    // A lone candidate at a given distance east of the mother at (100,100)
+    auto selected = [&](int distance, float brain_radius) {
+        std::vector<Plant> plants;
+        plants.emplace_back(1, GridCoord{100, 100}, std::vector<uint8_t>(16, 0));
+        plants.push_back(with_anther(2, {100 + distance, 100}));
+        world.cell_at(100 + distance, 100).plant_id = 0;
+        world.cell_at(100 + distance, 101).plant_id = 0;
+        MateSearchState search;
+        search.max_distance = brain_radius;
+        search.criteria.push_back({MATE_CRIT_SIZE, 1});
+        return ReproductionSystem::select_mate(plants[0], plants, search, 0) == 2;
+    };
+
+    const int below_floor = static_cast<int>(floor) - 2;
+    const int between = static_cast<int>((floor + cap) / 2);
+    const int beyond_cap = static_cast<int>(cap) + 2;
+
+    REQUIRE(selected(below_floor, 0.0f));       // floor applies with no brain radius
+    REQUIRE_FALSE(selected(between, 0.0f));
+    REQUIRE(selected(between, cap));            // brain can widen up to the cap
+    REQUIRE_FALSE(selected(beyond_cap, 255.0f));  // but never past it
+}

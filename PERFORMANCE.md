@@ -38,6 +38,7 @@ Reference suite (`bench/run_suite.sh`):
 | random-4k-1k | `--scenario random --world 4096 --plants 1000` |
 | reproducer-512-4k | `--scenario reproducer --world 512 --plants 4000 --warmup 300` |
 | reproducer-2k-64k | `--scenario reproducer --world 2048 --plants 64000 --warmup 100 --ticks 10` |
+| reproducer-4k-250k (`--large`) | `--scenario reproducer --world 4096 --plants 250000 --warmup 300 --ticks 10` (about 775k plants) |
 
 ## Results
 
@@ -45,13 +46,14 @@ Machine: Intel i7-9750H, 6 cores / 12 threads, Release build, 12 threads.
 Times are ms per tick (lower is better). Population is the mean live plant
 count during the timed ticks.
 
-| Commit | Change | random-1k-8k | random-4k-1k | reproducer-512-4k | reproducer-2k-64k |
-|---|---|---|---|---|---|
-| `7ae945c` | Starting point | 784 | 125 | — | — |
-| `b7af6b7` | Mate selection only for plants launching a seed | 393 | 124 | — | — |
-| `4d37304` | No full-grid scans in `World::advance_tick` | 388 | 24 | 265 (13.5k plants) | 15,943 (86k plants) |
-| Phase 1a | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 |
-| Phase 2 | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 |
+| Commit | Change | random-1k-8k | random-4k-1k | reproducer-512-4k | reproducer-2k-64k | reproducer-4k-250k |
+|---|---|---|---|---|---|---|
+| `7ae945c` | Starting point | 784 | 125 | — | — | — |
+| `b7af6b7` | Mate selection only for plants launching a seed | 393 | 124 | — | — | — |
+| `4d37304` | No full-grid scans in `World::advance_tick` | 388 | 24 | 265 (13.5k plants) | 15,943 (86k plants) | — |
+| `a4861a1` | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 | — |
+| `b606f7f` | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 | 1,995 (774k plants) |
+| Phase 3a | Mate index carries candidate data; mate radius capped at 64 | 34 | 5.0 | 18 | 70 | 702 |
 
 The first two rows were measured with a scratch harness equivalent to the
 `random` scenario, before `plantbraingrid_bench` existed. Phase 1a changes no
@@ -80,7 +82,24 @@ Everything else about the rules is unchanged.
 6. Fire starters ignite their neighbours after all of the tick's placements
    are in, not partway through.
 
-### Where the time goes after phase 2
+### Behaviour change in phase 3a
+
+The mate search radius is now the brain's `MATE_BY_*` radius clamped to
+[`max_mate_distance`, `max_mate_search_radius`] = [32, 64] cells by default.
+It used to be at least 100 with no cap (up to 255). A search costs time in
+proportion to the plants within the radius, so on dense maps the cap bounds
+mate selection; on reproducer-4k-250k it cut mate selection from 529 to 166
+ms per tick (from 1,442 ms before the index carried candidate data). Both
+limits are in `Config`.
+
+### Where the time goes after phase 3a
+
+reproducer-4k-250k (702 ms, 774k plants, 233k seeds in flight): mate
+selection 166 ms, seeds (germination) 164 ms, seed creation 162 ms, apply
+actions 101 ms, brains 40 ms, upkeep 40 ms. The founders launch in step, so
+one tick in ten has about 255k launchers and the rest about 27k.
+
+### Where the time went after phase 2
 
 - reproducer-2k-64k (109 ms): mate selection 49 ms, seed creation 21 ms,
   seeds 16 ms, apply actions 11 ms. Mate searches still score every

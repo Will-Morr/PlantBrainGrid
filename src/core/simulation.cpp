@@ -250,15 +250,12 @@ void Simulation::select_mates() {
 
     mate_index_.build(plants_, world_.width(), world_.height());
     const uint64_t seed = world_.seed();
-    pool_->parallel_for(launchers.size(), 16, [&](size_t begin, size_t end) {
-        std::vector<uint32_t> scratch;
-        for (size_t k = begin; k < end; ++k) {
-            Plant& plant = plants_[launchers[k]];
-            auto& search = plant.brain().mate_search();
-            search.selected_mate_id = ReproductionSystem::select_mate_indexed(
-                plant, plants_, mate_index_, search,
-                rng_key(seed, tick_, RngPurpose::MateNoise, plant.id()), scratch);
-        }
+    pool_->for_each_index(launchers.size(), 16, [&](size_t k) {
+        Plant& plant = plants_[launchers[k]];
+        auto& search = plant.brain().mate_search();
+        search.selected_mate_id = ReproductionSystem::select_mate_indexed(
+            plant, plants_, mate_index_, search,
+            rng_key(seed, tick_, RngPurpose::MateNoise, plant.id()));
     });
 }
 

@@ -591,7 +591,6 @@ TEST_CASE("Indexed mate selection matches the linear scan", "[reproduction][mate
 
     MateIndex index;
     index.build(plants, world.width(), world.height());
-    std::vector<uint32_t> scratch;
 
     size_t found = 0;
     for (size_t m = 0; m < plants.size(); ++m) {
@@ -601,7 +600,7 @@ TEST_CASE("Indexed mate selection matches the linear scan", "[reproduction][mate
 
         uint64_t linear = ReproductionSystem::select_mate(plants[m], plants, search, m);
         uint64_t indexed = ReproductionSystem::select_mate_indexed(
-            plants[m], plants, index, search, m, scratch);
+            plants[m], plants, index, search, m);
         REQUIRE(linear == indexed);
         if (linear != 0) ++found;
     }
