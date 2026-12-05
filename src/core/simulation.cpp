@@ -160,7 +160,10 @@ Simulation::collect_all_actions() {
     }
     for (auto& t : threads) t.join();
 
-    // Phase 1.5 (sequential): run mate selection for every alive plant.
+    // Phase 1.5 (sequential): run mate selection for every alive plant that
+    // queued a LAUNCH_SEED this tick. selected_mate_id is only read when a seed
+    // is created, and each search is O(plants), so searching for every plant
+    // made this phase O(plants²).
     // Distance bias (cfg.mate_distance_bias) is always applied, so even plants
     // that never called MATE_BY_* automatically prefer the nearest Anther-bearing
     // neighbour.  This must happen after all brains have executed (criteria are
@@ -168,6 +171,10 @@ Simulation::collect_all_actions() {
     for (size_t i = 0; i < n; ++i) {
         auto& plant = plants_[i];
         if (!plant.is_alive()) continue;
+        const bool launches_seed = std::any_of(
+            plant_actions[i].begin(), plant_actions[i].end(),
+            [](const QueuedAction& a) { return a.type == ActionType::LaunchSeed; });
+        if (!launches_seed) continue;
         uint64_t mate_id = ReproductionSystem::select_mate(
             plant, plants_, plant.brain().mate_search(), world_.rng());
         plant.brain().mate_search().selected_mate_id = mate_id;
