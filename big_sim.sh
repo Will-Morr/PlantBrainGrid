@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fresh large sim from this checkout; rebuilds any C++ edits first. Output persists in runs/<timestamp>/.
-# Usage: ./big_sim.sh [size] [seed]   (defaults: 1024, 64)
+# Usage: ./big_sim.sh [size] [seed] [extra flags]   (defaults: 1024, 64)
+#   e.g. ./big_sim.sh 2048 64 --headless --ticks 200000
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${1:-1024}_s${2:-64}"
@@ -24,4 +25,4 @@ python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/reproducer.asm"
 echo "Output: $RUN"
 cd "$RUN"   # fresh dir, so it never resumes an old sim_backup/
 python3 "$ROOT/examples/single_reproducer.py" --seed "${2:-64}" --width "${1:-1024}" --height "${1:-1024}" \
-  --ticks-per-frame 500 --backup-every-nth 10000
+  --ticks-per-frame 500 --backup-every-nth 10000 "${@:3}"
