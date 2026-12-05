@@ -75,6 +75,13 @@ private:
 
     std::vector<WorldCell> cells_;
     std::vector<GridCoord> burned_out_positions_;
+    // Indices of cells that may be burning. Only ignite() sets fire_ticks
+    // non-zero, so this is a superset of the burning cells. Entries whose fire
+    // was put out elsewhere are dropped by the next update_fire().
+    std::vector<size_t> burning_;
+    // Light value last written to every cell, so update_season() only rewrites
+    // the grid when the season's light multiplier changes.
+    float applied_light_ = 0.0f;
     std::mt19937_64 rng_;
     PerlinNoise water_perlin_;
     PerlinNoise nutrient_perlin_;

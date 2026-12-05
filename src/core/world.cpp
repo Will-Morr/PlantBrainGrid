@@ -1,4 +1,5 @@
 #include "core/world.hpp"
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -88,6 +89,8 @@ void World::initialize_terrain() {
             cell.plant_id = 0;
         }
     }
+    applied_light_ = current_light_multiplier();
+    burning_.clear();
 }
 
 void World::regenerate_terrain() {
@@ -134,6 +137,8 @@ float World::current_nutrient_multiplier() const {
 
 void World::update_season() {
     float light = current_light_multiplier();
+    if (light == applied_light_) return;
+    applied_light_ = light;
     for (auto& cell : cells_) {
         cell.light_level = light;
     }
@@ -152,6 +157,7 @@ void World::ignite(const GridCoord& coord) {
     if (cell.water_level >= cfg.fire_water_threshold) return;
 
     cell.fire_ticks = cfg.fire_destroy_ticks;
+    burning_.push_back(index(coord.x, coord.y));
 }
 
 void World::update_fire() {
@@ -160,30 +166,39 @@ void World::update_fire() {
     burned_out_positions_.clear();
     std::vector<GridCoord> spread_sources;
 
-    for (uint32_t y = 0; y < height_; ++y) {
-        for (uint32_t x = 0; x < width_; ++x) {
-            WorldCell& cell = cells_[index(x, y)];
+    // Visit only cells that may be burning, in row-major order (the order a
+    // full grid scan would use), so results match scanning every cell.
+    std::sort(burning_.begin(), burning_.end());
+    burning_.erase(std::unique(burning_.begin(), burning_.end()), burning_.end());
 
-            if (cell.fire_ticks == 0) continue;
+    std::vector<size_t> still_burning;
+    still_burning.reserve(burning_.size());
+    for (size_t idx : burning_) {
+        WorldCell& cell = cells_[idx];
+        GridCoord pos{static_cast<int32_t>(idx % width_), static_cast<int32_t>(idx / width_)};
 
-            // Fire on a tile with no cell immediately goes out
-            if (!cell.is_occupied()) {
-                cell.fire_ticks = 0;
-                continue;
-            }
+        if (cell.fire_ticks == 0) continue;
 
-            --cell.fire_ticks;
+        // Fire on a tile with no cell immediately goes out
+        if (!cell.is_occupied()) {
+            cell.fire_ticks = 0;
+            continue;
+        }
 
-            if (cell.fire_ticks == 0) {
-                burned_out_positions_.push_back({static_cast<int32_t>(x), static_cast<int32_t>(y)});
-            } else {
-                uint16_t ticks_burned = cfg.fire_destroy_ticks - cell.fire_ticks;
-                if (ticks_burned >= cfg.fire_spread_ticks) {
-                    spread_sources.push_back({static_cast<int32_t>(x), static_cast<int32_t>(y)});
-                }
+        --cell.fire_ticks;
+
+        if (cell.fire_ticks == 0) {
+            burned_out_positions_.push_back(pos);
+        } else {
+            still_burning.push_back(idx);
+            uint16_t ticks_burned = cfg.fire_destroy_ticks - cell.fire_ticks;
+            if (ticks_burned >= cfg.fire_spread_ticks) {
+                spread_sources.push_back(pos);
             }
         }
     }
+    // Spreading below calls ignite(), which appends to burning_.
+    burning_ = std::move(still_burning);
 
     // Spread to adjacent occupied, non-fireproof cells only
     static const GridCoord offsets[] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
