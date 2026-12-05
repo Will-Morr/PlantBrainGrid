@@ -12,7 +12,12 @@ namespace pbg {
 
 Simulation::Simulation(uint32_t width, uint32_t height, uint64_t seed)
     : world_(width, height, seed)
+    , thread_count_(std::max(1u, std::thread::hardware_concurrency()))
 {
+}
+
+void Simulation::set_thread_count(unsigned int threads) {
+    thread_count_ = std::max(1u, threads);
 }
 
 Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& genome,
@@ -137,9 +142,10 @@ Simulation::collect_all_actions() {
     // Brains only read from `world_` (sensing) and write only to their own
     // plant's brain memory and resource totals — no shared mutable state.
     std::vector<std::vector<QueuedAction>> plant_actions(n);
+    {
+    ScopedPhaseTimer timer(timings_, TickPhase::Brains);
     const unsigned int nthreads = std::max(1u,
-        std::min(static_cast<unsigned int>(n),
-                 std::thread::hardware_concurrency()));
+        std::min(static_cast<unsigned int>(n), thread_count_));
 
     std::atomic<size_t> next_idx{0};
     auto worker = [&]() {
@@ -159,6 +165,7 @@ Simulation::collect_all_actions() {
         threads.emplace_back(worker);
     }
     for (auto& t : threads) t.join();
+    }
 
     // Phase 1.5 (sequential): run mate selection for every alive plant that
     // queued a LAUNCH_SEED this tick. selected_mate_id is only read when a seed
@@ -168,6 +175,8 @@ Simulation::collect_all_actions() {
     // that never called MATE_BY_* automatically prefer the nearest Anther-bearing
     // neighbour.  This must happen after all brains have executed (criteria are
     // populated) and before action processing (selected_mate_id must be set).
+    {
+    ScopedPhaseTimer timer(timings_, TickPhase::MateSelection);
     for (size_t i = 0; i < n; ++i) {
         auto& plant = plants_[i];
         if (!plant.is_alive()) continue;
@@ -179,9 +188,11 @@ Simulation::collect_all_actions() {
             plant, plants_, plant.brain().mate_search(), world_.rng());
         plant.brain().mate_search().selected_mate_id = mate_id;
     }
+    }
 
     // Phase 2 (sequential): process collected actions.
     std::unordered_map<GridCoord, std::vector<std::pair<uint64_t, QueuedAction>>> all_actions;
+    ScopedPhaseTimer seed_timer(timings_, TickPhase::SeedCreation);
 
     for (size_t i = 0; i < n; ++i) {
         auto& plant = plants_[i];
@@ -473,60 +484,88 @@ TickStats Simulation::advance_tick() {
     stats.tick = tick_;
 
     // 1. Update world (seasons, fire spread)
-    world_.advance_tick();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::WorldUpdate);
+        world_.advance_tick();
+    }
 
     // 2. Process fire damage to plants
-    process_fire_damage();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::FireDamage);
+        process_fire_damage();
+    }
 
-    // 3. Check for plant deaths
-    check_plant_deaths();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Upkeep);
+        // 3. Check for plant deaths
+        check_plant_deaths();
 
-    // 4. Process resources for all plants
-    process_resources();
+        // 4. Process resources for all plants
+        process_resources();
 
-    // 5. Kill plants that have exhausted energy or water
-    check_starvation();
+        // 5. Kill plants that have exhausted energy or water
+        check_starvation();
+    }
 
     // 6. Execute all brains and collect actions (also advances plant and cell ages)
     auto actions = collect_all_actions();
 
     // 6.5 Kill plants/cells that have reached their maximum age
-    check_old_age();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::OldAge);
+        check_old_age();
+    }
 
     // 7. Apply non-conflicting actions
-    TickStats action_stats = apply_actions(actions);
-    stats.cells_placed = action_stats.cells_placed;
-    stats.cells_removed = action_stats.cells_removed;
-    stats.placements_cancelled = action_stats.placements_cancelled;
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::ApplyActions);
+        TickStats action_stats = apply_actions(actions);
+        stats.cells_placed = action_stats.cells_placed;
+        stats.cells_removed = action_stats.cells_removed;
+        stats.placements_cancelled = action_stats.placements_cancelled;
 
-    // 7.5 Kill plants that went negative from placement costs or penalties
-    check_starvation();
+        // 7.5 Kill plants that went negative from placement costs or penalties
+        check_starvation();
+    }
 
     // 8. Thorns damage adjacent enemy cells
-    process_thorn_damage();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Thorns);
+        process_thorn_damage();
+    }
 
     // 8.5 Haustoria steal resources from adjacent enemies
-    process_haustorium();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Haustoria);
+        process_haustorium();
+    }
 
-    // 9. Update seeds in flight
-    update_seeds();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Seeds);
+        // 9. Update seeds in flight
+        update_seeds();
 
-    // 9.5 Clear ghost cells from plants that died this tick so seeds can
-    // germinate on tiles that were freed (e.g. primary displaced, starvation).
-    remove_dead_plants();
+        // 9.5 Clear ghost cells from plants that died this tick so seeds can
+        // germinate on tiles that were freed (e.g. primary displaced, starvation).
+        remove_dead_plants();
 
-    // 10. Germinate landed seeds
-    size_t seeds_before = seeds_.size();
-    germinate_seeds();
-    stats.seeds_germinated = seeds_before - seeds_.size();
+        // 10. Germinate landed seeds
+        size_t seeds_before = seeds_.size();
+        germinate_seeds();
+        stats.seeds_germinated = seeds_before - seeds_.size();
+    }
 
-    // 11. Remove dead plants (catches any killed by thorn damage in step 8)
-    size_t plants_before = plants_.size();
-    remove_dead_plants();
-    stats.plants_died = plants_before - plants_.size();
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Bookkeeping);
+        // 11. Remove dead plants (catches any killed by thorn damage in step 8)
+        size_t plants_before = plants_.size();
+        remove_dead_plants();
+        stats.plants_died = plants_before - plants_.size();
 
-    // 12. Auto-spawn if enabled and population is low
-    check_auto_spawn();
+        // 12. Auto-spawn if enabled and population is low
+        check_auto_spawn();
+    }
+    ++timings_.ticks;
 
     // Update stats
     stats.plant_count = plants_.size();
@@ -604,6 +643,94 @@ void Simulation::check_auto_spawn() {
         if (!spawn_random_plant()) break;
         ++living;
     }
+}
+
+namespace {
+
+// FNV-1a over bytes; slow but simple, and only used for verification.
+class StateHasher {
+public:
+    void bytes(const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h_ ^= p[i];
+            h_ *= 1099511628211ull;
+        }
+    }
+    template <typename T>
+    void value(const T& v) { bytes(&v, sizeof(v)); }
+    void vec(const std::vector<uint8_t>& v) {
+        value(static_cast<uint64_t>(v.size()));
+        bytes(v.data(), v.size());
+    }
+    uint64_t result() const { return h_; }
+
+private:
+    uint64_t h_ = 1469598103934665603ull;
+};
+
+}  // namespace
+
+uint64_t Simulation::state_hash() const {
+    StateHasher h;
+    h.value(tick_);
+    h.value(next_plant_id_);
+
+    h.value(static_cast<uint64_t>(plants_.size()));
+    for (const auto& plant : plants_) {
+        h.value(plant.id());
+        h.value(plant.primary_position().x);
+        h.value(plant.primary_position().y);
+        h.value(plant.is_alive());
+        h.value(plant.age());
+        h.value(plant.resources().energy);
+        h.value(plant.resources().water);
+        h.value(plant.resources().nutrients);
+        h.value(static_cast<uint64_t>(plant.cells().size()));
+        for (const auto& cell : plant.cells()) {
+            h.value(cell.type);
+            h.value(cell.position.x);
+            h.value(cell.position.y);
+            h.value(cell.enabled);
+            h.value(cell.age_ticks);
+        }
+        h.vec(plant.brain().memory());
+        h.vec(plant.brain().inactive_memory());
+    }
+
+    h.value(static_cast<uint64_t>(seeds_.size()));
+    for (const auto& seed : seeds_) {
+        h.vec(seed.genome);
+        h.vec(seed.inactive_genome);
+        h.value(seed.energy);
+        h.value(seed.water);
+        h.value(seed.nutrients);
+        h.value(seed.position.x);
+        h.value(seed.position.y);
+        h.value(seed.velocity.x);
+        h.value(seed.velocity.y);
+        h.value(seed.mother_id);
+        h.value(seed.father_id);
+        h.value(seed.in_flight);
+        h.value(seed.flight_ticks_remaining);
+    }
+
+    // Grid: only the parts that change during a run (terrain is a function of
+    // the seed). Hash every non-empty cell with its index.
+    const int32_t w = static_cast<int32_t>(world_.width());
+    const int32_t hgt = static_cast<int32_t>(world_.height());
+    for (int32_t y = 0; y < hgt; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            const WorldCell& wc = world_.cell_at(x, y);
+            if (wc.plant_id == 0 && wc.fire_ticks == 0) continue;
+            h.value(x);
+            h.value(y);
+            h.value(wc.plant_id);
+            h.value(wc.cell_type);
+            h.value(wc.fire_ticks);
+        }
+    }
+    return h.result();
 }
 
 void Simulation::save_state(const std::string& filename) const {

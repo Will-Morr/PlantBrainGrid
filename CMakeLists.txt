@@ -26,6 +26,35 @@ target_include_directories(plantbraingrid_core PUBLIC
 )
 target_link_libraries(plantbraingrid_core PUBLIC Threads::Threads)
 
+# Example genomes, assembled from examples/*.asm (*.bin files are gitignored).
+# Used by the tests and the benchmark.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(EXAMPLE_BIN_DIR "${CMAKE_BINARY_DIR}/examples")
+set(EXAMPLE_BINS "")
+foreach(_name reproducer)
+    set(_bin "${EXAMPLE_BIN_DIR}/${_name}.bin")
+    add_custom_command(
+        OUTPUT "${_bin}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${EXAMPLE_BIN_DIR}"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
+                "${CMAKE_SOURCE_DIR}/examples/${_name}.asm" -o "${_bin}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/examples/${_name}.asm"
+                "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
+        COMMENT "Assembling examples/${_name}.asm"
+    )
+    list(APPEND EXAMPLE_BINS "${_bin}")
+endforeach()
+add_custom_target(example_genomes DEPENDS ${EXAMPLE_BINS})
+
+option(BUILD_BENCH "Build the benchmark executable" ON)
+if(BUILD_BENCH)
+    add_executable(plantbraingrid_bench bench/bench_main.cpp)
+    target_link_libraries(plantbraingrid_bench PRIVATE plantbraingrid_core)
+    add_dependencies(plantbraingrid_bench example_genomes)
+    target_compile_definitions(plantbraingrid_bench PRIVATE
+        PBG_REPRODUCER_BIN="${EXAMPLE_BIN_DIR}/reproducer.bin")
+endif()
+
 # Python bindings
 if(BUILD_PYTHON_BINDINGS)
     find_package(Python3 COMPONENTS Interpreter Development.Module)
@@ -79,24 +108,6 @@ if(BUILD_TESTS)
         Catch2::Catch2WithMain
     )
 
-    # Assemble the example genomes the tests load (*.bin files are gitignored).
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    set(EXAMPLE_BIN_DIR "${CMAKE_BINARY_DIR}/examples")
-    set(EXAMPLE_BINS "")
-    foreach(_name reproducer)
-        set(_bin "${EXAMPLE_BIN_DIR}/${_name}.bin")
-        add_custom_command(
-            OUTPUT "${_bin}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${EXAMPLE_BIN_DIR}"
-            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
-                    "${CMAKE_SOURCE_DIR}/examples/${_name}.asm" -o "${_bin}"
-            DEPENDS "${CMAKE_SOURCE_DIR}/examples/${_name}.asm"
-                    "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
-            COMMENT "Assembling examples/${_name}.asm"
-        )
-        list(APPEND EXAMPLE_BINS "${_bin}")
-    endforeach()
-    add_custom_target(example_genomes DEPENDS ${EXAMPLE_BINS})
     add_dependencies(plantbraingrid_tests example_genomes)
 
     target_compile_definitions(plantbraingrid_tests PRIVATE

@@ -5,6 +5,7 @@
 #include "core/plant.hpp"
 #include "core/brain.hpp"
 #include "core/reproduction.hpp"
+#include "core/profiling.hpp"
 #include <vector>
 #include <unordered_map>
 #include <functional>
@@ -70,6 +71,20 @@ public:
     void on_plant_birth(PlantCallback callback) { on_plant_birth_ = callback; }
     void on_seed_launch(SeedCallback callback) { on_seed_launch_ = callback; }
 
+    // Worker threads used for the parallel phases (default: hardware
+    // concurrency). Results are identical for every thread count.
+    void set_thread_count(unsigned int threads);
+    unsigned int thread_count() const { return thread_count_; }
+
+    // Wall-clock time per tick phase, accumulated since the last reset
+    const PhaseTimings& phase_timings() const { return timings_; }
+    void reset_phase_timings() { timings_.reset(); }
+
+    // Hash of the full simulation state: tick, plants (including cells, brain
+    // memory and resources), seeds and the occupied/burning parts of the grid.
+    // Two runs are bit-identical exactly when their hashes match every tick.
+    uint64_t state_hash() const;
+
     // Serialization
     void save_state(const std::string& filename) const;
     void load_state(const std::string& filename);
@@ -80,6 +95,8 @@ private:
     std::vector<Seed> seeds_;
     uint64_t tick_ = 0;
     uint64_t next_plant_id_ = 1;
+    PhaseTimings timings_;
+    unsigned int thread_count_;
 
     // Callbacks
     PlantCallback on_plant_death_;

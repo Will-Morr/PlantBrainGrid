@@ -179,7 +179,7 @@ RecombinationResult ReproductionSystem::recombine_genomes(
 
         // Recombination method picks which parent's byte goes to active;
         // the other goes to inactive.
-        bool pick_mother;
+        bool pick_mother = true;
         switch (method) {
             case RecombinationMethod::Mother75:
                 pick_mother = prob(rng) < 0.75f;
