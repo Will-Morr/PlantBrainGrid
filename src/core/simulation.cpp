@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <thread>
 
 namespace pbg {
@@ -109,26 +110,28 @@ Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& g
 }
 
 void Simulation::remove_dead_plants() {
-    // First, clear world references for dead plants
+    // Clear dead plants' tiles and report them while plants_ is intact (a
+    // death callback may look at the simulation)...
+    bool any_dead = false;
     for (auto& plant : plants_) {
-        if (!plant.is_alive()) {
-            for (const auto& cell : plant.cells()) {
-                if (world_.in_bounds(cell.position)) {
-                    WorldCell& wc = world_.cell_at(cell.position);
-                    if (wc.plant_id == plant.id()) {
-                        wc.plant_id = 0;
-                        wc.fire_ticks = 0;
-                    }
+        if (plant.is_alive()) continue;
+        any_dead = true;
+        for (const auto& cell : plant.cells()) {
+            if (world_.in_bounds(cell.position)) {
+                WorldCell& wc = world_.cell_at(cell.position);
+                if (wc.plant_id == plant.id()) {
+                    wc.plant_id = 0;
+                    wc.fire_ticks = 0;
                 }
             }
-
-            if (on_plant_death_) {
-                on_plant_death_(plant);
-            }
+        }
+        if (on_plant_death_) {
+            on_plant_death_(plant);
         }
     }
+    if (!any_dead) return;
 
-    // Remove dead plants from vector (order, and so id order, is preserved)
+    // ...then compact the living ones forward, keeping id order.
     plants_.erase(
         std::remove_if(plants_.begin(), plants_.end(),
             [](const Plant& p) { return !p.is_alive(); }),
@@ -150,34 +153,49 @@ void Simulation::update_seeds() {
 }
 
 void Simulation::germinate_seeds() {
-    // Landed seeds germinate in seed order (launch order). Only the first seed
-    // to land on a free tile can take it; the others are destroyed.
-    std::vector<Seed> remaining_seeds;
-
-    for (auto& seed : seeds_) {
-        if (seed.in_flight) {
-            remaining_seeds.push_back(std::move(seed));
-            continue;
-        }
-
-        auto new_plant = ReproductionSystem::try_germinate(seed, next_plant_id_, world_);
-        if (new_plant) {
-            ++next_plant_id_;
-            plants_.push_back(std::move(*new_plant));
-
-            // Register with world
-            Plant& plant = plants_.back();
-            world_.cell_at(plant.primary_position()).plant_id = plant.id();
-            world_.cell_at(plant.primary_position()).cell_type = CellType::Primary;
-
-            if (on_plant_birth_) {
-                on_plant_birth_(plant);
-            }
-        }
-        // Seeds that fail to germinate are destroyed
+    // Landed seeds germinate in seed order (launch order): the first seed to
+    // land on a free tile that is not burning takes it; the others are
+    // destroyed. Claiming tiles is a cheap sequential pass; building the new
+    // plants (copying genomes) runs in parallel.
+    struct Birth {
+        size_t seed;
+        uint64_t id;
+    };
+    std::vector<Birth> births;
+    for (size_t i = 0; i < seeds_.size(); ++i) {
+        const Seed& s = seeds_[i];
+        if (s.in_flight || !world_.in_bounds(s.position)) continue;
+        WorldCell& wc = world_.cell_at(s.position);
+        if (wc.is_occupied() || wc.is_on_fire()) continue;
+        const uint64_t id = next_plant_id_++;
+        wc.plant_id = id;
+        wc.cell_type = CellType::Primary;
+        births.push_back({i, id});
     }
 
-    seeds_ = std::move(remaining_seeds);
+    std::vector<std::optional<Plant>> born(births.size());
+    pool_->for_each_index(births.size(), 64, [&](size_t j) {
+        const Seed& s = seeds_[births[j].seed];
+        born[j].emplace(births[j].id, s.position, s.genome, s.inactive_genome);
+        born[j]->resources() = Resources{s.energy, s.water, s.nutrients};
+    });
+
+    // Ids were handed out in increasing order, so plants_ stays sorted.
+    // (push_back grows geometrically; reserving the exact size here would
+    // reallocate every tick.)
+    for (auto& p : born) {
+        plants_.push_back(std::move(*p));
+        if (on_plant_birth_) on_plant_birth_(plants_.back());
+    }
+
+    // Keep only seeds still in flight, in order
+    size_t w = 0;
+    for (size_t i = 0; i < seeds_.size(); ++i) {
+        if (!seeds_[i].in_flight) continue;
+        if (w != i) seeds_[w] = std::move(seeds_[i]);
+        ++w;
+    }
+    seeds_.erase(seeds_.begin() + static_cast<std::ptrdiff_t>(w), seeds_.end());
 }
 
 // ─── Tick phases ─────────────────────────────────────────────────────────────

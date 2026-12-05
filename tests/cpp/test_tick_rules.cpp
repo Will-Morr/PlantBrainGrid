@@ -274,3 +274,50 @@ TEST_CASE("Mate search radius is clamped between the floor and the cap", "[rules
     REQUIRE(selected(between, cap));            // brain can widen up to the cap
     REQUIRE_FALSE(selected(beyond_cap, 255.0f));  // but never past it
 }
+
+TEST_CASE("Word-at-a-time recombination matches the byte-by-byte rule", "[rules][reproduction]") {
+    // Reference: bit (i % 64) of four words drawn every 64 bytes, in the
+    // order m_src, f_src, pick_a[, pick_b], decides byte i.
+    auto reference = [](const std::vector<uint8_t>& ma, const std::vector<uint8_t>& mi,
+                         const std::vector<uint8_t>& fa, const std::vector<uint8_t>& fi,
+                         RecombinationMethod method, Rng rng) {
+        const size_t n = ma.size();
+        RecombinationResult r;
+        r.active.resize(n);
+        r.inactive.resize(n);
+        uint64_t m_src = 0, f_src = 0, a = 0, b = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned bit = i % 64;
+            if (bit == 0) {
+                m_src = rng(); f_src = rng(); a = rng();
+                b = (method == RecombinationMethod::Mother75 ||
+                     method == RecombinationMethod::Father75) ? rng() : 0;
+            }
+            uint8_t m = ((m_src >> bit) & 1) ? ma[i] : mi[i];
+            uint8_t f = ((f_src >> bit) & 1) ? fa[i] : fi[i];
+            bool pa = (a >> bit) & 1, pb = (b >> bit) & 1;
+            bool pick = method == RecombinationMethod::Mother75 ? (pa || pb)
+                      : method == RecombinationMethod::Father75 ? (pa && pb)
+                      : method == RecombinationMethod::RandomMix ? pa
+                      : (i % 2 == 0);
+            r.active[i] = pick ? m : f;
+            r.inactive[i] = pick ? f : m;
+        }
+        return r;
+    };
+
+    Rng fill(11);
+    for (size_t n : {size_t{1024}, size_t{1027}, size_t{5}, size_t{130}}) {
+        std::vector<uint8_t> ma(n), mi(n), fa(n), fi(n);
+        for (auto* v : {&ma, &mi, &fa, &fi}) for (auto& x : *v) x = static_cast<uint8_t>(fill());
+        for (auto method : {RecombinationMethod::RandomMix, RecombinationMethod::Alternating,
+                            RecombinationMethod::Mother75, RecombinationMethod::Father75}) {
+            Rng rng(n * 31 + static_cast<uint64_t>(method));
+            auto got = ReproductionSystem::recombine_genomes(ma, mi, fa, fi, method, rng);
+            auto want = reference(ma, mi, fa, fi, method, Rng(n * 31 + static_cast<uint64_t>(method)));
+            INFO("n=" << n << " method=" << static_cast<int>(method));
+            REQUIRE(got.active == want.active);
+            REQUIRE(got.inactive == want.inactive);
+        }
+    }
+}

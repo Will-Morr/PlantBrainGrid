@@ -5,7 +5,6 @@
 #include <vector>
 #include <cstdint>
 #include <memory>
-#include <unordered_set>
 
 namespace pbg {
 
@@ -104,8 +103,9 @@ public:
     PlantCell* find_cell(const GridCoord& pos);
     const PlantCell* find_cell(const GridCoord& pos) const;
 
-    // Check if position is adjacent to any existing cell
-    bool is_adjacent_to_plant(const GridCoord& pos) const;
+    // Check if position is next to one of this plant's cells, as recorded in
+    // the world grid (the grid and a living plant's cell list always agree)
+    bool is_adjacent_to_plant(const GridCoord& pos, const World& world) const;
 
     // Check if position is blocked by thorns (from other plants)
     static bool is_blocked_by_thorn(const GridCoord& pos, const World& world, uint64_t self_id);
@@ -139,7 +139,6 @@ private:
 
     Resources resources_;
     std::vector<PlantCell> cells_;
-    std::unordered_set<GridCoord> cell_positions_;  // For O(1) lookup
     uint32_t enabled_anther_count_ = 0;
 
     std::unique_ptr<Brain> brain_;

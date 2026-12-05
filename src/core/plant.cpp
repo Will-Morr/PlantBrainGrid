@@ -38,7 +38,6 @@ const Brain& Plant::brain() const {
 void Plant::add_cell_internal(const PlantCell& cell) {
     cells_.push_back(cell);
     cells_.back().plant_id = id_;
-    cell_positions_.insert(cell.position);
     if (cell.type == CellType::Anther && cell.enabled) ++enabled_anther_count_;
 }
 
@@ -48,7 +47,6 @@ void Plant::remove_cell_internal(const GridCoord& pos) {
 
     if (it != cells_.end()) {
         if (it->type == CellType::Anther && it->enabled) --enabled_anther_count_;
-        cell_positions_.erase(pos);
         cells_.erase(it);
     }
 }
@@ -65,12 +63,12 @@ const PlantCell* Plant::find_cell(const GridCoord& pos) const {
     return it != cells_.end() ? &(*it) : nullptr;
 }
 
-bool Plant::is_adjacent_to_plant(const GridCoord& pos) const {
+bool Plant::is_adjacent_to_plant(const GridCoord& pos, const World& world) const {
     static const GridCoord offsets[] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
 
     for (const auto& offset : offsets) {
         GridCoord neighbor = pos + offset;
-        if (cell_positions_.count(neighbor) > 0) {
+        if (world.in_bounds(neighbor) && world.cell_at(neighbor).plant_id == id_) {
             return true;
         }
     }
@@ -103,7 +101,7 @@ bool Plant::placement_shape_ok(CellType type, const GridCoord& pos, const World&
     if (!is_valid_placeable_cell(type)) return false;
     if (!world.in_bounds(pos)) return false;
     if (!target_cleared && world.cell_at(pos).is_occupied()) return false;
-    if (!is_adjacent_to_plant(pos)) return false;
+    if (!is_adjacent_to_plant(pos, world)) return false;
     if (is_blocked_by_thorn(pos, world, id_)) return false;
     return true;
 }

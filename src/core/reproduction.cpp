@@ -3,6 +3,7 @@
 #include "core/config.hpp"
 #include "core/brain_ops.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -255,6 +256,24 @@ float ReproductionSystem::get_criterion_value(const MateCandidate& candidate, co
     }
 }
 
+namespace {
+
+// kByteMask[b] has byte j set to 0xFF where bit j of b is set: turns 8 coin
+// flips into a mask that selects 8 genome bytes at once.
+const std::array<uint64_t, 256> kByteMask = [] {
+    std::array<uint64_t, 256> t{};
+    for (unsigned b = 0; b < 256; ++b) {
+        for (unsigned j = 0; j < 8; ++j) {
+            if (b & (1u << j)) t[b] |= uint64_t{0xFF} << (8 * j);
+        }
+    }
+    return t;
+}();
+
+constexpr bool kLittleEndian = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+
+}  // namespace
+
 RecombinationResult ReproductionSystem::recombine_genomes(
     const std::vector<uint8_t>& mother_active,
     const std::vector<uint8_t>& mother_inactive,
@@ -273,38 +292,68 @@ RecombinationResult ReproductionSystem::recombine_genomes(
         return (i < v.size()) ? v[i] : 0;
     };
 
-    // Coin flips come 64 at a time from one draw each:
+    // Coin flips come 64 at a time from one draw each; bit i % 64 decides
+    // byte i:
     //   m_src / f_src: which copy (active or inactive) each parent sends
     //   pick:          whether the mother's byte goes to the active genome
     // Mother75 picks the mother with probability 3/4 (a OR b), Father75 with
     // probability 1/4 (a AND b), RandomMix with 1/2.
+    const bool two_pick_words = method == RecombinationMethod::Mother75 ||
+                                method == RecombinationMethod::Father75;
     uint64_t m_src = 0, f_src = 0, pick_a = 0, pick_b = 0;
-    for (size_t i = 0; i < size; ++i) {
-        const unsigned bit = i % 64;
-        if (bit == 0) {
-            m_src = rng();
-            f_src = rng();
-            pick_a = rng();
-            pick_b = (method == RecombinationMethod::Mother75 ||
-                      method == RecombinationMethod::Father75) ? rng() : 0;
+    auto draw = [&]() {
+        m_src = rng();
+        f_src = rng();
+        pick_a = rng();
+        pick_b = two_pick_words ? rng() : 0;
+    };
+    auto pick_bits = [&]() -> uint64_t {
+        switch (method) {
+            case RecombinationMethod::Mother75:    return pick_a | pick_b;
+            case RecombinationMethod::Father75:    return pick_a & pick_b;
+            case RecombinationMethod::RandomMix:   return pick_a;
+            case RecombinationMethod::Alternating: return 0x5555555555555555ull;  // even bytes
         }
+        return pick_a;
+    };
+
+    size_t i = 0;
+
+    // Fast path: 8 bytes per step, selected with byte masks. Uses the same
+    // bits as the byte loop below, so both give identical genomes.
+    const bool same_sizes = mother_active.size() == size && mother_inactive.size() == size &&
+                            father_active.size() == size && father_inactive.size() == size;
+    if (kLittleEndian && same_sizes) {
+        auto load = [](const std::vector<uint8_t>& v, size_t at) {
+            uint64_t x;
+            std::memcpy(&x, v.data() + at, 8);
+            return x;
+        };
+        for (; i + 8 <= size; i += 8) {
+            const unsigned bit = i % 64;
+            if (bit == 0) draw();
+            const uint64_t mm = kByteMask[(m_src >> bit) & 0xFF];
+            const uint64_t fm = kByteMask[(f_src >> bit) & 0xFF];
+            const uint64_t pm = kByteMask[(pick_bits() >> bit) & 0xFF];
+            const uint64_t m = (load(mother_active, i) & mm) | (load(mother_inactive, i) & ~mm);
+            const uint64_t f = (load(father_active, i) & fm) | (load(father_inactive, i) & ~fm);
+            const uint64_t act = (m & pm) | (f & ~pm);
+            const uint64_t inact = (f & pm) | (m & ~pm);
+            std::memcpy(result.active.data() + i, &act, 8);
+            std::memcpy(result.inactive.data() + i, &inact, 8);
+        }
+    }
+
+    for (; i < size; ++i) {
+        const unsigned bit = i % 64;
+        if (bit == 0) draw();
 
         uint8_t m_byte = ((m_src >> bit) & 1)
             ? safe_get(mother_active, i) : safe_get(mother_inactive, i);
         uint8_t f_byte = ((f_src >> bit) & 1)
             ? safe_get(father_active, i) : safe_get(father_inactive, i);
 
-        const bool a = (pick_a >> bit) & 1;
-        const bool b = (pick_b >> bit) & 1;
-        bool pick_mother = true;
-        switch (method) {
-            case RecombinationMethod::Mother75:   pick_mother = a || b; break;
-            case RecombinationMethod::Father75:   pick_mother = a && b; break;
-            case RecombinationMethod::RandomMix:  pick_mother = a; break;
-            case RecombinationMethod::Alternating: pick_mother = (i % 2 == 0); break;
-        }
-
-        if (pick_mother) {
+        if ((pick_bits() >> bit) & 1) {
             result.active[i] = m_byte;
             result.inactive[i] = f_byte;
         } else {

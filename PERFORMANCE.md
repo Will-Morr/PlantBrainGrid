@@ -53,7 +53,11 @@ count during the timed ticks.
 | `4d37304` | No full-grid scans in `World::advance_tick` | 388 | 24 | 265 (13.5k plants) | 15,943 (86k plants) | — |
 | `a4861a1` | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 | — |
 | `b606f7f` | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 | 1,995 (774k plants) |
-| Phase 3a | Mate index carries candidate data; mate radius capped at 64 | 34 | 5.0 | 18 | 70 | 702 |
+| `f5539a9` | Mate index carries candidate data; mate radius capped at 64 | 34 | 5.0 | 18 | 70 | 702 |
+| Phase 3b | Recombination 8 bytes at a time; parallel germination; no per-plant hash set; fixed per-tick reallocation | 22* | — | — | 44 | 453 |
+
+\* Measured while other processes were using most of the CPU; the
+reference suite will be re-run on a quiet machine.
 
 The first two rows were measured with a scratch harness equivalent to the
 `random` scenario, before `plantbraingrid_bench` existed. Phase 1a changes no
@@ -92,12 +96,28 @@ mate selection; on reproducer-4k-250k it cut mate selection from 529 to 166
 ms per tick (from 1,442 ms before the index carried candidate data). Both
 limits are in `Config`.
 
-### Where the time goes after phase 3a
+### Where the time goes after phase 3b
 
-reproducer-4k-250k (702 ms, 774k plants, 233k seeds in flight): mate
-selection 166 ms, seeds (germination) 164 ms, seed creation 162 ms, apply
-actions 101 ms, brains 40 ms, upkeep 40 ms. The founders launch in step, so
-one tick in ten has about 255k launchers and the rest about 27k.
+reproducer-4k-250k (453 ms, 774k plants, 233k seeds in flight): mate
+selection 149 ms, apply actions 96 ms, seed creation 57 ms, seeds 44 ms,
+brains 38 ms, upkeep 37 ms. The founders launch in step, so one tick in ten
+has about 255k launchers and the rest about 27k.
+
+Phase 3b fixes, none of which change results:
+- `germinate_seeds` reserved exactly the new size of `plants_` each tick,
+  so the vector of 774k plants was reallocated and moved on some ticks
+  (155 ms).
+- Each plant kept an `unordered_set` of its cell positions for adjacency
+  checks. Adjacency now reads the grid. Compacting `plants_` after deaths
+  went from about 80 ms to 13 ms, and memory per plant dropped.
+- Recombination selects 8 genome bytes at a time with byte masks built
+  from the same random bits (162 -> 57 ms of seed creation).
+- New plants are built in parallel; the seed list is compacted in place.
+
+### Where the time went after phase 3a
+
+reproducer-4k-250k (702 ms): mate selection 166 ms, seeds (germination)
+164 ms, seed creation 162 ms, apply actions 101 ms.
 
 ### Where the time went after phase 2
 
