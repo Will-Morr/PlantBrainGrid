@@ -110,7 +110,6 @@ PYBIND11_MODULE(_plantbraingrid, m) {
     py::class_<WorldCell>(m, "WorldCell")
         .def_readwrite("water_level", &WorldCell::water_level)
         .def_readwrite("nutrient_level", &WorldCell::nutrient_level)
-        .def_readwrite("light_level", &WorldCell::light_level)
         .def_readonly("fire_ticks", &WorldCell::fire_ticks)
         .def_readonly("plant_id", &WorldCell::plant_id)
         .def_readonly("cell_type", &WorldCell::cell_type)

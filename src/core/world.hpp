@@ -9,12 +9,13 @@
 
 namespace pbg {
 
+// One grid tile (24 bytes). Light is the same everywhere and lives on the
+// World (current_light_multiplier), not on each tile.
 struct WorldCell {
+    uint64_t plant_id = 0;    // 0 = unoccupied
     float water_level = 0.0f;
     float nutrient_level = 0.0f;
-    float light_level = 1.0f;
     uint16_t fire_ticks = 0;  // 0 = not on fire
-    uint64_t plant_id = 0;    // 0 = unoccupied
     CellType cell_type = CellType::Primary;  // valid only when plant_id != 0
 
     bool is_on_fire() const { return fire_ticks > 0; }
@@ -22,6 +23,7 @@ struct WorldCell {
     bool is_fireproof() const { return cell_type == CellType::Bark; }
     bool blocks_placement() const { return cell_type == CellType::Thorn; }
 };
+static_assert(sizeof(WorldCell) == 24, "WorldCell layout changed; keep it compact");
 
 class World {
 public:
@@ -44,7 +46,6 @@ public:
     bool in_bounds(const GridCoord& coord) const;
 
     // Seasons
-    void update_season();
     size_t current_season_index() const;
     const SeasonDef& current_season() const;
     float current_light_multiplier() const;
@@ -79,9 +80,6 @@ private:
     // non-zero, so this is a superset of the burning cells. Entries whose fire
     // was put out elsewhere are dropped by the next update_fire().
     std::vector<size_t> burning_;
-    // Light value last written to every cell, so update_season() only rewrites
-    // the grid when the season's light multiplier changes.
-    float applied_light_ = 0.0f;
     std::mt19937_64 rng_;
     PerlinNoise water_perlin_;
     PerlinNoise nutrient_perlin_;

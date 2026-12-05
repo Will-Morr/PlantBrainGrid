@@ -84,12 +84,10 @@ void World::initialize_terrain() {
             cell.water_level = std::max(0.0f, cell.water_level);
             cell.nutrient_level = std::max(0.0f, cell.nutrient_level);
 
-            cell.light_level = current_light_multiplier();
             cell.fire_ticks = 0;
             cell.plant_id = 0;
         }
     }
-    applied_light_ = current_light_multiplier();
     burning_.clear();
 }
 
@@ -133,15 +131,6 @@ float World::current_water_multiplier() const {
 
 float World::current_nutrient_multiplier() const {
     return current_season().nutrient_mult;
-}
-
-void World::update_season() {
-    float light = current_light_multiplier();
-    if (light == applied_light_) return;
-    applied_light_ = light;
-    for (auto& cell : cells_) {
-        cell.light_level = light;
-    }
 }
 
 void World::ignite(const GridCoord& coord) {
@@ -215,7 +204,6 @@ void World::update_fire() {
 
 void World::advance_tick() {
     ++tick_;
-    update_season();
     update_fire();
 }
 

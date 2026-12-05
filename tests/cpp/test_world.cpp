@@ -21,7 +21,6 @@ TEST_CASE("World construction", "[world]") {
                 const WorldCell& cell = world.cell_at(x, y);
                 REQUIRE(cell.water_level >= 0.0f);
                 REQUIRE(cell.nutrient_level >= 0.0f);
-                REQUIRE(cell.light_level > 0.0f);
                 REQUIRE(cell.fire_ticks == 0);
                 REQUIRE_FALSE(cell.is_occupied());
             }
@@ -158,18 +157,15 @@ TEST_CASE("World seasons", "[world]") {
         REQUIRE(world.current_light_multiplier() == cfg.seasons[0].light_mult);
     }
 
-    SECTION("update_season updates all cells") {
+    SECTION("light follows the season") {
+        float spring_light = world.current_light_multiplier();
         // Advance to Summer for a different light value
         for (uint32_t i = 0; i < 200; ++i) {
             world.advance_tick();
         }
-        float expected_light = world.current_light_multiplier();
-
-        for (int32_t y = 0; y < 10; ++y) {
-            for (int32_t x = 0; x < 10; ++x) {
-                REQUIRE(world.cell_at(x, y).light_level == expected_light);
-            }
-        }
+        REQUIRE(world.current_season().name == "Summer");
+        REQUIRE(world.current_light_multiplier() == get_config().seasons[1].light_mult);
+        REQUIRE(world.current_light_multiplier() != spring_light);
     }
 }
 
