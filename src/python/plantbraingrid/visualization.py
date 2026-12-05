@@ -179,9 +179,10 @@ class Visualizer:
         """Initialize raylib window."""
         if self._initialized:
             return
-        if fullscreen:
-            rl.set_config_flags(rl.FLAG_FULLSCREEN_MODE)
+        rl.set_config_flags(rl.FLAG_WINDOW_RESIZABLE)
         rl.init_window(self.width, self.height, self.title)
+        if fullscreen:
+            rl.toggle_borderless_windowed()
         rl.set_target_fps(60)
         self._initialized = True
         for path in _MONO_FONT_CANDIDATES:
@@ -259,8 +260,9 @@ class Visualizer:
         self.step_one = rl.is_key_pressed(rl.KEY_N)
 
         # Fullscreen toggle
+        # Borderless rather than exclusive fullscreen: mode switching is unreliable under XWayland
         if rl.is_key_pressed(rl.KEY_F):
-            rl.toggle_fullscreen()
+            rl.toggle_borderless_windowed()
 
         # Deselect
         if rl.is_key_pressed(rl.KEY_ESCAPE):
