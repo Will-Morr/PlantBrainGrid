@@ -1,5 +1,6 @@
 """Visualization module using raylib."""
 
+import contextlib
 import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -48,9 +49,6 @@ BACKGROUND_COLOR = (30, 30, 30)
 # selection outline) when a tile is at least this many pixels wide; below
 # that they come from the tile texture.
 DETAILED_PLANTS_MIN_PX = 4
-
-# Cells lie within this many tiles of their plant's primary cell
-MAX_CELL_OFFSET = 31
 
 _PALETTE = np.zeros((256, 3), dtype=np.uint8)
 for _t, _c in CELL_COLORS.items():
@@ -107,6 +105,37 @@ def compose_tile_image(view, show_water=False, show_nutrients=False,
     if show_fire:
         m = view["fire_ticks"] > 0
         if m.any():
+            rgb[m] = _blend(rgb[m], FIRE_COLOR[:3], FIRE_COLOR[3])
+    return out
+
+
+def compose_detailed_image(view, base, cell_px, show_plants=True, show_fire=True) -> np.ndarray:
+    """Upscale a compose_tile_image() result to cell_px pixels per tile, then
+    draw plant cells (with a gap on each edge not shared with the same plant)
+    and fire on top. Reads only the view, so needs no sim access."""
+    rows, cols = base.shape[:2]
+    out = np.repeat(np.repeat(base, cell_px, 0), cell_px, 1)
+    rgb = out.reshape(rows, cell_px, cols, cell_px, 4)[..., :3]
+    if show_plants:
+        pid = view["plant_id"]
+        same_l = np.zeros(pid.shape, bool); same_l[:, 1:] = pid[:, 1:] == pid[:, :-1]
+        same_r = np.zeros(pid.shape, bool); same_r[:, :-1] = same_l[:, 1:]
+        same_t = np.zeros(pid.shape, bool); same_t[1:] = pid[1:] == pid[:-1]
+        same_b = np.zeros(pid.shape, bool); same_b[:-1] = same_t[1:]
+        inset = max(1, cell_px // 6)
+        k = np.arange(cell_px)
+        lo, hi = k < inset, k >= cell_px - inset
+        # Axes: (tile row, pixel row in tile, tile col, pixel col in tile)
+        gap = ((lo[None, None, None, :] & ~same_l[:, None, :, None]) |
+               (hi[None, None, None, :] & ~same_r[:, None, :, None]) |
+               (lo[None, :, None, None] & ~same_t[:, None, :, None]) |
+               (hi[None, :, None, None] & ~same_b[:, None, :, None]))
+        paint = (pid != 0)[:, None, :, None] & ~gap
+        np.copyto(rgb, _PALETTE[view["cell_type"]][:, None, :, None, :], where=paint[..., None])
+    if show_fire:
+        fire = view["fire_ticks"] > 0
+        if fire.any():
+            m = np.broadcast_to(fire[:, None, :, None], rgb.shape[:4])
             rgb[m] = _blend(rgb[m], FIRE_COLOR[:3], FIRE_COLOR[3])
     return out
 
@@ -351,20 +380,17 @@ class Visualizer:
                             rl.Rectangle(screen_x, screen_y, cols * scale, rows * scale),
                             rl.Vector2(0, 0), 0.0, rl.WHITE)
 
-    def render_world(self, world, sim):
+    def render_world(self, world, sim, lock=contextlib.nullcontext):
         """Render the visible part of the world.
 
         Only on-screen tiles and plants are read from the simulation, so the
-        cost depends on the view, not on the size of the world.
+        cost depends on the view, not on the size of the world. `lock()` is
+        held only while reading a sim that ticks on another thread; image
+        compositing and the frame swap run outside it.
         """
         # Sync every frame so fullscreen toggle and resize are always reflected
         self.width = rl.get_render_width()
         self.height = rl.get_render_height()
-
-        self._collect_trace(world, sim)
-
-        rl.begin_drawing()
-        rl.clear_background(rl.Color(*BACKGROUND_COLOR, 255))
 
         # Cell size in screen pixels at the current zoom level
         cs = self.camera.cell_size
@@ -378,8 +404,11 @@ class Visualizer:
         end_x = min(world.width(),  int(self.camera.x + self.width  / scale) + 2)
         end_y = min(world.height(), int(self.camera.y + self.height / scale) + 2)
 
+        with lock():
+            self._collect_trace(world, sim)
+            view = world.view(start_x, start_y, max(0, end_x - start_x), max(0, end_y - start_y))
+
         # Terrain (and, zoomed out, plants and fire) as one texture
-        view = world.view(start_x, start_y, max(0, end_x - start_x), max(0, end_y - start_y))
         terrain = None
         if self.show_water or self.show_nutrients:
             # Terrain is static: blend it once per view rectangle
@@ -395,74 +424,30 @@ class Visualizer:
                                    show_plants=self.show_plants and not detailed,
                                    show_fire=self.show_fire and not detailed,
                                    terrain=terrain)
-        sx0, sy0 = self.camera.world_to_screen(view["x"], view["y"])
-        self._draw_tile_texture(image, sx0, sy0, scale)
-
+        tile_scale = scale
         if detailed:
-            if self.show_plants:
-                self._draw_plants_detailed(sim, start_x, start_y, end_x, end_y, cell_px)
-            if self.show_fire:
-                ys, xs = np.nonzero(view["fire_ticks"])
-                fire = rl.Color(*FIRE_COLOR)
-                for y, x in zip(ys.tolist(), xs.tolist()):
-                    sx, sy = self.camera.world_to_screen(view["x"] + x, view["y"] + y)
-                    rl.draw_rectangle(int(sx), int(sy), cell_px, cell_px, fire)
-        elif self.selected_plant_id is not None:
-            selected = self._find(sim, self.selected_plant_id)
-            if selected is not None:
-                outline = rl.Color(255, 255, 0, 240)
-                for cell in selected.cells():
-                    sx, sy = self.camera.world_to_screen(cell.position.x, cell.position.y)
-                    rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px, outline)
+            # Plant cells drawn per tile at cell_px resolution
+            image = compose_detailed_image(view, image, cell_px,
+                                           show_plants=self.show_plants, show_fire=self.show_fire)
+            tile_scale = scale / cell_px
+        rl.begin_drawing()
+        rl.clear_background(rl.Color(*BACKGROUND_COLOR, 255))
+        sx0, sy0 = self.camera.world_to_screen(view["x"], view["y"])
+        self._draw_tile_texture(image, sx0, sy0, tile_scale)
 
-        # Draw UI
-        self._draw_ui(world, sim)
+        with lock():
+            if self.selected_plant_id is not None:
+                selected = self._find(sim, self.selected_plant_id)
+                if selected is not None:
+                    outline = rl.Color(255, 255, 0, 240)
+                    for cell in selected.cells():
+                        sx, sy = self.camera.world_to_screen(cell.position.x, cell.position.y)
+                        rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px, outline)
+
+            # Draw UI
+            self._draw_ui(world, sim)
 
         rl.end_drawing()
-
-    def _draw_plants_detailed(self, sim, start_x, start_y, end_x, end_y, cell_px):
-        """Draw on-screen plant cells with edge insets, dimming and selection."""
-        # Inset in pixels for edges with no same-plant neighbor
-        inset = max(1, cell_px // 6)
-        r = MAX_CELL_OFFSET
-        for plant in sim.plants_in_rect(start_x - r, start_y - r, end_x + r, end_y + r):
-            if not plant.is_alive():
-                continue
-
-            is_selected = self.selected_plant_id == plant.id()
-            cells = plant.cells()
-
-            # Build set of occupied positions for fast neighbor lookup
-            occupied = {(c.position.x, c.position.y) for c in cells}
-
-            for cell in cells:
-                cx, cy = cell.position.x, cell.position.y
-                if not (start_x <= cx < end_x and start_y <= cy < end_y):
-                    continue
-                sx, sy = self.camera.world_to_screen(cx, cy)
-
-                # Compute per-edge insets
-                left   = inset if (cx - 1, cy) not in occupied else 0
-                right  = inset if (cx + 1, cy) not in occupied else 0
-                top    = inset if (cx, cy - 1) not in occupied else 0
-                bottom = inset if (cx, cy + 1) not in occupied else 0
-
-                rx = int(sx) + left
-                ry = int(sy) + top
-                rw = cell_px - left - right
-                rh = cell_px - top - bottom
-
-                color = CELL_COLORS.get(int(cell.type), (255, 0, 240))
-                if not cell.enabled:
-                    color = tuple(c // 2 for c in color)
-
-                if rw > 0 and rh > 0:
-                    rl.draw_rectangle(rx, ry, rw, rh,
-                                      rl.Color(color[0], color[1], color[2], 255))
-
-                if is_selected:
-                    rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px,
-                                            rl.Color(255, 255, 0, 240))
 
     def _draw_mono(self, text: str, x: int, y: int, size: int, color):
         """Draw text using the loaded monospaced font, or fall back to the default font."""

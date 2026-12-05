@@ -25,6 +25,9 @@ import argparse
 import os
 import random
 import sys
+import threading
+import time
+from contextlib import contextmanager
 
 # Allow running from project root without pip-installing the package
 _root = os.path.join(os.path.dirname(__file__), '..')
@@ -133,7 +136,7 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
         print(f"Start:  {n_plants} random plants at centre")
-    print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  ./,=speed  1=water  2=nutrients  click=select")
+    print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  N=step  1=water  2=nutrients  click=select")
     print()
 
     vis = Visualizer(1280, 720, "PlantBrainGrid — evolution sandbox")
@@ -148,9 +151,45 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
 
     vis.paused = True
 
-    report_every = ticks_per_frame
+    # The sim ticks nonstop on its own thread (advance_tick releases the GIL).
+    # The viewer takes `lock` only for brief reads; `want` makes the sim yield
+    # to it after the current tick instead of re-grabbing the lock first.
+    lock = threading.Lock()
+    state = {"want": False, "step": False, "stop": False}
 
-    tick = sim.tick()-1
+    @contextmanager
+    def hold():
+        state["want"] = True
+        with lock:
+            state["want"] = False
+            yield
+
+    def sim_loop():
+        while not state["stop"]:
+            if state["want"] or (vis.paused and not state["step"]):
+                time.sleep(0.001)
+                continue
+            state["step"] = False
+            with lock:
+                stats = sim.advance_tick()
+            tick = stats.tick
+            if tick % ticks_per_frame == 0:
+                print(
+                    f"  tick {tick:>6}  "
+                    f"plants={stats.plant_count:>4}  "
+                    f"seeds={stats.seed_count:>3}  "
+                    f"placed={stats.cells_placed:>3}  "
+                    f"died={stats.plants_died:>2}  "
+                )
+            if backup_every_nth > 0 and tick > 0 and tick % backup_every_nth == 0:
+                os.makedirs("sim_backup", exist_ok=True)
+                sim.save_state(f"sim_backup/{tick:016d}")
+
+    # The viewer's long Python loops would otherwise keep the GIL for up to
+    # 5 ms, stalling the sim thread before and after every tick.
+    sys.setswitchinterval(0.0002)
+    sim_thread = threading.Thread(target=sim_loop, daemon=True)
+    sim_thread.start()
 
     while not vis.should_close():
         vis.handle_input()
@@ -158,36 +197,16 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
         if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT):
             mx, my = rl.get_mouse_x(), rl.get_mouse_y()
             if my > 25:  # below status bar
-                vis.select_plant_at(mx, my, sim)
+                with hold():
+                    vis.select_plant_at(mx, my, sim)
 
-        if rl.is_key_pressed(rl.KEY_PERIOD):
-            ticks_per_frame = min(100, ticks_per_frame * 2)
-        if rl.is_key_pressed(rl.KEY_COMMA):
-            ticks_per_frame = max(1, ticks_per_frame // 2)
-
-        n_ticks = 0 if vis.paused else ticks_per_frame
         if vis.step_one:
-            n_ticks = 1
+            state["step"] = True
 
-        for _ in range(n_ticks):
-            stats = sim.advance_tick()
+        vis.render_world(sim.world(), sim, lock=hold)
 
-            tick += 1
-            if tick % report_every == 0:
-                print(
-                    f"  tick {stats.tick:>6}  "
-                    f"plants={stats.plant_count:>4}  "
-                    f"seeds={stats.seed_count:>3}  "
-                    f"placed={stats.cells_placed:>3}  "
-                    f"died={stats.plants_died:>2}  "
-                )
-
-            if backup_every_nth > 0 and tick > 0 and tick % backup_every_nth == 0:
-                os.makedirs("sim_backup", exist_ok=True)
-                sim.save_state(f"sim_backup/{tick:016d}")
-
-        vis.render_world(sim.world(), sim)
-
+    state["stop"] = True
+    sim_thread.join()
     vis.close()
     print(f"Closed — {sim.plant_count()} plants alive at tick {sim.tick()}.")
 
