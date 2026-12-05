@@ -13,6 +13,8 @@
 //                       combined into one value, for checking that two
 //                       builds produce identical simulations
 //     --genome PATH     reproducer genome (default: the assembled example)
+//     --ignite N        each tick, set fire to N random plant cells (and let
+//                       any cell burn regardless of water), to exercise fire
 //
 // Scenarios:
 //   random      random genomes, population held at --plants by auto-spawn.
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -52,6 +55,7 @@ struct Options {
     unsigned threads = 0;
     bool hash = false;
     std::string genome = PBG_REPRODUCER_BIN;
+    int ignite = 0;
 };
 
 [[noreturn]] void usage(const char* msg) {
@@ -76,6 +80,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--threads") o.threads = static_cast<unsigned>(std::atoi(next()));
         else if (a == "--hash") o.hash = true;
         else if (a == "--genome") o.genome = next();
+        else if (a == "--ignite") o.ignite = std::atoi(next());
         else usage(("unknown option " + a).c_str());
     }
     if (o.scenario != "random" && o.scenario != "reproducer") usage("unknown scenario");
@@ -123,7 +128,18 @@ int main(int argc, char** argv) {
         seed_reproducers(sim, o);
     }
 
-    for (int i = 0; i < o.warmup; ++i) sim.advance_tick();
+    if (o.ignite > 0) get_config().fire_water_threshold = 1e9f;
+    std::mt19937_64 fire_rng(o.seed);
+    auto tick = [&]() {
+        const auto& plants = sim.plants();
+        for (int k = 0; k < o.ignite && !plants.empty(); ++k) {
+            const Plant& p = plants[fire_rng() % plants.size()];
+            sim.world().ignite(p.cells()[fire_rng() % p.cells().size()].position);
+        }
+        sim.advance_tick();
+    };
+
+    for (int i = 0; i < o.warmup; ++i) tick();
 
     sim.reset_phase_timings();
     uint64_t combined = 1469598103934665603ull;
@@ -132,7 +148,7 @@ int main(int argc, char** argv) {
 
     auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < o.ticks; ++i) {
-        sim.advance_tick();
+        tick();
         plant_sum += sim.plants().size();
         seed_sum += sim.seeds().size();
         if (o.hash) {

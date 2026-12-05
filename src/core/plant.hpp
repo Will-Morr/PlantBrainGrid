@@ -69,6 +69,8 @@ public:
     Resources& resources() { return resources_; }
     const std::vector<PlantCell>& cells() const { return cells_; }
     size_t cell_count() const { return cells_.size(); }
+    // True if the plant has at least one enabled Anther cell (can father seeds)
+    bool has_enabled_anther() const { return enabled_anther_count_ > 0; }
 
     // Brain access
     Brain& brain();
@@ -125,6 +127,7 @@ private:
     Resources resources_;
     std::vector<PlantCell> cells_;
     std::unordered_set<GridCoord> cell_positions_;  // For O(1) lookup
+    uint32_t enabled_anther_count_ = 0;
 
     std::unique_ptr<Brain> brain_;
 

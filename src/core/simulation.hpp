@@ -6,6 +6,8 @@
 #include "core/brain.hpp"
 #include "core/reproduction.hpp"
 #include "core/profiling.hpp"
+#include "core/thread_pool.hpp"
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <functional>
@@ -97,6 +99,14 @@ private:
     uint64_t next_plant_id_ = 1;
     PhaseTimings timings_;
     unsigned int thread_count_;
+    std::unique_ptr<ThreadPool> pool_;
+
+    // Plant id -> index in plants_, kept in step with plants_
+    std::unordered_map<uint64_t, size_t> plant_index_;
+    void reindex_plants();
+
+    MateIndex mate_index_;
+    std::vector<uint32_t> mate_scratch_;
 
     // Callbacks
     PlantCallback on_plant_death_;

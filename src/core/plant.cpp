@@ -39,6 +39,7 @@ void Plant::add_cell_internal(const PlantCell& cell) {
     cells_.push_back(cell);
     cells_.back().plant_id = id_;
     cell_positions_.insert(cell.position);
+    if (cell.type == CellType::Anther && cell.enabled) ++enabled_anther_count_;
 }
 
 void Plant::remove_cell_internal(const GridCoord& pos) {
@@ -46,6 +47,7 @@ void Plant::remove_cell_internal(const GridCoord& pos) {
         [&pos](const PlantCell& c) { return c.position == pos; });
 
     if (it != cells_.end()) {
+        if (it->type == CellType::Anther && it->enabled) --enabled_anther_count_;
         cell_positions_.erase(pos);
         cells_.erase(it);
     }
@@ -172,6 +174,10 @@ bool Plant::toggle_cell(const GridCoord& pos, bool enabled) {
     PlantCell* cell = find_cell(pos);
     if (!cell) return false;
 
+    if (cell->type == CellType::Anther && cell->enabled != enabled) {
+        if (enabled) ++enabled_anther_count_;
+        else --enabled_anther_count_;
+    }
     cell->enabled = enabled;
     return true;
 }

@@ -40,6 +40,29 @@ struct RecombinationResult {
     std::vector<uint8_t> inactive;
 };
 
+// Spatial index of the plants that can father seeds (alive, with an enabled
+// Anther), bucketed by primary position. Built once per tick after brains run;
+// mate searches then visit only buckets within range instead of every plant.
+class MateIndex {
+public:
+    static constexpr int32_t kBucketSize = 32;
+
+    void build(const std::vector<Plant>& plants, uint32_t world_width, uint32_t world_height);
+
+    // Sets `out` to the storage indices of indexed plants whose primary lies
+    // within `radius` cells of `center` on both axes (a superset of those
+    // within Euclidean distance), in ascending index order.
+    void candidates_near(const GridCoord& center, float radius, std::vector<uint32_t>& out) const;
+
+    size_t size() const { return entries_.size(); }
+
+private:
+    int32_t buckets_x_ = 0;
+    int32_t buckets_y_ = 0;
+    std::vector<uint32_t> bucket_start_;  // CSR offsets, size buckets+1
+    std::vector<uint32_t> entries_;       // plant indices, ascending per bucket
+};
+
 class ReproductionSystem {
 public:
     // Perform mate selection for a plant based on its brain's search state
@@ -49,6 +72,17 @@ public:
         const std::vector<Plant>& all_plants,
         const MateSearchState& search_state,
         std::mt19937_64& rng);
+
+    // Same result as select_mate above, but only scores plants the index
+    // returns. Candidates are visited in storage order, as select_mate does,
+    // so ties and random draws match exactly. `scratch` is reused storage.
+    static uint64_t select_mate_indexed(
+        const Plant& mother,
+        const std::vector<Plant>& all_plants,
+        const MateIndex& index,
+        const MateSearchState& search_state,
+        std::mt19937_64& rng,
+        std::vector<uint32_t>& scratch);
 
     // Create offspring genomes using recombination.
     // Each parent randomly sends from their active or inactive byte per position.

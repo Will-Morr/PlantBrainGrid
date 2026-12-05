@@ -13,11 +13,23 @@ namespace pbg {
 Simulation::Simulation(uint32_t width, uint32_t height, uint64_t seed)
     : world_(width, height, seed)
     , thread_count_(std::max(1u, std::thread::hardware_concurrency()))
+    , pool_(std::make_unique<ThreadPool>(thread_count_))
 {
 }
 
 void Simulation::set_thread_count(unsigned int threads) {
-    thread_count_ = std::max(1u, threads);
+    threads = std::max(1u, threads);
+    if (threads == thread_count_) return;
+    thread_count_ = threads;
+    pool_ = std::make_unique<ThreadPool>(thread_count_);
+}
+
+void Simulation::reindex_plants() {
+    plant_index_.clear();
+    plant_index_.reserve(plants_.size());
+    for (size_t i = 0; i < plants_.size(); ++i) {
+        plant_index_[plants_[i].id()] = i;
+    }
 }
 
 Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& genome,
@@ -32,6 +44,7 @@ Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& g
 
     plants_.emplace_back(next_plant_id_++, pos, genome, inactive_genome);
     Plant& plant = plants_.back();
+    plant_index_[plant.id()] = plants_.size() - 1;
 
     // Register primary cell with world
     world_.cell_at(pos).plant_id = plant.id();
@@ -45,15 +58,13 @@ Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& g
 }
 
 Plant* Simulation::find_plant(uint64_t id) {
-    auto it = std::find_if(plants_.begin(), plants_.end(),
-        [id](const Plant& p) { return p.id() == id; });
-    return it != plants_.end() ? &(*it) : nullptr;
+    auto it = plant_index_.find(id);
+    return it != plant_index_.end() ? &plants_[it->second] : nullptr;
 }
 
 const Plant* Simulation::find_plant(uint64_t id) const {
-    auto it = std::find_if(plants_.begin(), plants_.end(),
-        [id](const Plant& p) { return p.id() == id; });
-    return it != plants_.end() ? &(*it) : nullptr;
+    auto it = plant_index_.find(id);
+    return it != plant_index_.end() ? &plants_[it->second] : nullptr;
 }
 
 void Simulation::remove_dead_plants() {
@@ -77,10 +88,12 @@ void Simulation::remove_dead_plants() {
     }
 
     // Remove dead plants from vector
-    plants_.erase(
-        std::remove_if(plants_.begin(), plants_.end(),
-            [](const Plant& p) { return !p.is_alive(); }),
-        plants_.end());
+    auto first_dead = std::remove_if(plants_.begin(), plants_.end(),
+        [](const Plant& p) { return !p.is_alive(); });
+    if (first_dead != plants_.end()) {
+        plants_.erase(first_dead, plants_.end());
+        reindex_plants();
+    }
 }
 
 void Simulation::add_seed(Seed seed) {
@@ -113,6 +126,7 @@ void Simulation::germinate_seeds() {
 
             // Register with world
             Plant& plant = plants_.back();
+            plant_index_[plant.id()] = plants_.size() - 1;
             world_.cell_at(plant.primary_position()).plant_id = plant.id();
             world_.cell_at(plant.primary_position()).cell_type = CellType::Primary;
 
@@ -144,27 +158,12 @@ Simulation::collect_all_actions() {
     std::vector<std::vector<QueuedAction>> plant_actions(n);
     {
     ScopedPhaseTimer timer(timings_, TickPhase::Brains);
-    const unsigned int nthreads = std::max(1u,
-        std::min(static_cast<unsigned int>(n), thread_count_));
-
-    std::atomic<size_t> next_idx{0};
-    auto worker = [&]() {
-        while (true) {
-            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= n) break;
-            auto& plant = plants_[idx];
-            if (!plant.is_alive()) continue;
-            std::mt19937_64 rng(plant_seeds[idx]);
-            plant_actions[idx] = plant.brain().execute_tick(plant, world_, rng);
-        }
-    };
-
-    std::vector<std::thread> threads;
-    threads.reserve(nthreads);
-    for (unsigned int t = 0; t < nthreads; ++t) {
-        threads.emplace_back(worker);
-    }
-    for (auto& t : threads) t.join();
+    pool_->for_each_index(n, 16, [&](size_t idx) {
+        auto& plant = plants_[idx];
+        if (!plant.is_alive()) return;
+        std::mt19937_64 rng(plant_seeds[idx]);
+        plant_actions[idx] = plant.brain().execute_tick(plant, world_, rng);
+    });
     }
 
     // Phase 1.5 (sequential): run mate selection for every alive plant that
@@ -177,6 +176,9 @@ Simulation::collect_all_actions() {
     // populated) and before action processing (selected_mate_id must be set).
     {
     ScopedPhaseTimer timer(timings_, TickPhase::MateSelection);
+    // Anther state cannot change between here and the end of mate selection
+    // (brains only queue actions), so one index serves every search.
+    mate_index_.build(plants_, world_.width(), world_.height());
     for (size_t i = 0; i < n; ++i) {
         auto& plant = plants_[i];
         if (!plant.is_alive()) continue;
@@ -184,8 +186,9 @@ Simulation::collect_all_actions() {
             plant_actions[i].begin(), plant_actions[i].end(),
             [](const QueuedAction& a) { return a.type == ActionType::LaunchSeed; });
         if (!launches_seed) continue;
-        uint64_t mate_id = ReproductionSystem::select_mate(
-            plant, plants_, plant.brain().mate_search(), world_.rng());
+        uint64_t mate_id = ReproductionSystem::select_mate_indexed(
+            plant, plants_, mate_index_, plant.brain().mate_search(), world_.rng(),
+            mate_scratch_);
         plant.brain().mate_search().selected_mate_id = mate_id;
     }
     }
@@ -193,6 +196,13 @@ Simulation::collect_all_actions() {
     // Phase 2 (sequential): process collected actions.
     std::unordered_map<GridCoord, std::vector<std::pair<uint64_t, QueuedAction>>> all_actions;
     ScopedPhaseTimer seed_timer(timings_, TickPhase::SeedCreation);
+
+    // Number of living plants with an enabled Anther, kept current as toggles
+    // are applied below, so the asexual-fallback check is O(1).
+    size_t anther_plants = 0;
+    for (const auto& p : plants_) {
+        if (p.is_alive() && p.has_enabled_anther()) ++anther_plants;
+    }
 
     for (size_t i = 0; i < n; ++i) {
         auto& plant = plants_[i];
@@ -213,7 +223,7 @@ Simulation::collect_all_actions() {
                         if (seed) {
                             add_seed(std::move(*seed));
                         }
-                    } else if (!any_plant_has_anther(plant.id())) {
+                    } else if (anther_plants - (plant.has_enabled_anther() ? 1 : 0) == 0) {
                         // Asexual fallback: no other anther-bearing plants exist
                         auto seed = ReproductionSystem::create_seed(
                             plant, plant, *action.seed_params, world_.rng());
@@ -225,7 +235,12 @@ Simulation::collect_all_actions() {
                 }
             } else {
                 if (action.type == ActionType::ToggleCell) {
+                    const bool had_anther = plant.has_enabled_anther();
                     plant.toggle_cell(action.position, action.toggle_state);
+                    if (had_anther != plant.has_enabled_anther()) {
+                        if (had_anther) --anther_plants;
+                        else ++anther_plants;
+                    }
                 }
             }
         }
@@ -360,18 +375,13 @@ void Simulation::process_fire_damage() {
     for (const GridCoord& pos : world_.burned_out_positions()) {
         const WorldCell& wc = world_.cell_at(pos);
         if (!wc.is_occupied() || wc.is_fireproof()) continue;
-        uint64_t pid = wc.plant_id;
+        Plant* plant = find_plant(wc.plant_id);
+        if (!plant || !plant->is_alive()) continue;
 
-        for (auto& plant : plants_) {
-            if (!plant.is_alive()) continue;
-            if (pid != plant.id()) continue;
-
-            if (pos == plant.primary_position()) {
-                plant.kill();
-            } else {
-                plant.remove_cell(pos, world_);
-            }
-            break;
+        if (pos == plant->primary_position()) {
+            plant->kill();
+        } else {
+            plant->remove_cell(pos, world_);
         }
     }
 }
@@ -624,9 +634,7 @@ Plant* Simulation::spawn_random_plant() {
 bool Simulation::any_plant_has_anther(uint64_t exclude_id) const {
     for (const auto& plant : plants_) {
         if (plant.id() == exclude_id || !plant.is_alive()) continue;
-        for (const auto& cell : plant.cells()) {
-            if (cell.type == CellType::Anther && cell.enabled) return true;
-        }
+        if (plant.has_enabled_anther()) return true;
     }
     return false;
 }
@@ -820,6 +828,7 @@ void Simulation::load_state(const std::string& filename) {
 
     // Clear existing state
     plants_.clear();
+    plant_index_.clear();
     seeds_.clear();
 
     // Read plants
@@ -858,6 +867,7 @@ void Simulation::load_state(const std::string& filename) {
         // Recreate plant (simplified - doesn't restore cells)
         plants_.emplace_back(id, GridCoord{px, py}, genome, inactive_genome);
         Plant& plant = plants_.back();
+        plant_index_[plant.id()] = plants_.size() - 1;
         plant.resources() = Resources{energy, water, nutrients};
         if (!alive) plant.kill();
 

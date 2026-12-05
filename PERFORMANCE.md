@@ -18,6 +18,11 @@ also prints a hash of the full state after every timed tick, combined into
 one value: two builds simulate identically exactly when the hashes match.
 `--threads N` sets the worker count (results must not depend on it).
 
+`bench/verify_hashes.sh` prints hashes for a fixed set of runs, with and
+without fire. Run it before and after a change that must not alter results.
+`bench/run_tsan.sh` builds the tests with ThreadSanitizer and runs the
+multi-threaded ones.
+
 Scenarios:
 
 | Name | What it is |
@@ -45,11 +50,24 @@ count during the timed ticks.
 | `7ae945c` | Starting point | 784 | 125 | — | — |
 | `b7af6b7` | Mate selection only for plants launching a seed | 393 | 124 | — | — |
 | `4d37304` | No full-grid scans in `World::advance_tick` | 388 | 24 | 265 (13.5k plants) | 15,943 (86k plants) |
+| Phase 1a | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 |
 
 The first two rows were measured with a scratch harness equivalent to the
-`random` scenario, before `plantbraingrid_bench` existed.
+`random` scenario, before `plantbraingrid_bench` existed. Phase 1a changes no
+results: `bench/verify_hashes.sh` gives the same hashes before and after.
 
-### Where the time goes at `4d37304`
+### Where the time goes after phase 1a
+
+- random-1k-8k: seed creation 162 ms, nearly all of it recombination and
+  mutation drawing from the one shared generator, one seed after another.
+- reproducer-512-4k: mate selection 91 ms. Every search covers at least
+  the configured 100-cell radius (about 2,000 candidates here), and every
+  candidate draws score noise from the shared generator.
+- reproducer-2k-64k: seed creation 424 ms and mate selection 345 ms, for
+  the same two reasons. Both need per-entity random streams before they can
+  run in parallel.
+
+### Where the time went at `4d37304`
 
 - random-1k-8k: seed creation 350 ms. About 2,500 seeds launch per tick and
   nearly all take the asexual path, whose `any_plant_has_anther` check scans

@@ -291,3 +291,32 @@ TEST_CASE("Plant resource management", "[plant]") {
         REQUIRE(plant.resources().energy == 100.0f);
     }
 }
+
+TEST_CASE("Enabled anther tracking", "[plant]") {
+    World world(50, 50, 1);
+    Plant plant(1, {25, 25}, std::vector<uint8_t>(16, 0));
+    world.cell_at(25, 25).plant_id = 1;
+    plant.resources() = Resources{1000.0f, 1000.0f, 1000.0f};
+    REQUIRE_FALSE(plant.has_enabled_anther());
+
+    REQUIRE(plant.place_cell(CellType::Anther, {26, 25}, world));
+    REQUIRE(plant.place_cell(CellType::Anther, {24, 25}, world));
+    REQUIRE(plant.has_enabled_anther());
+
+    plant.toggle_cell({26, 25}, false);
+    REQUIRE(plant.has_enabled_anther());
+    plant.toggle_cell({26, 25}, false);  // toggling off twice changes nothing
+    plant.toggle_cell({24, 25}, false);
+    REQUIRE_FALSE(plant.has_enabled_anther());
+
+    plant.toggle_cell({24, 25}, true);
+    REQUIRE(plant.has_enabled_anther());
+    plant.remove_cell({24, 25}, world);
+    REQUIRE_FALSE(plant.has_enabled_anther());
+
+    // A disabled anther that is removed must not underflow the count
+    plant.remove_cell({26, 25}, world);
+    REQUIRE_FALSE(plant.has_enabled_anther());
+    REQUIRE(plant.place_cell(CellType::Anther, {26, 25}, world));
+    REQUIRE(plant.has_enabled_anther());
+}

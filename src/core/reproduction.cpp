@@ -8,6 +8,64 @@
 
 namespace pbg {
 
+namespace {
+
+// Search radius for a mother: the larger of the brain's and the config's.
+float effective_mate_distance(const MateSearchState& search_state) {
+    return std::max(search_state.max_distance, get_config().max_mate_distance);
+}
+
+bool can_father(const Plant& p) {
+    return p.is_alive() && p.has_enabled_anther();
+}
+
+}  // namespace
+
+void MateIndex::build(const std::vector<Plant>& plants, uint32_t world_width, uint32_t world_height) {
+    buckets_x_ = std::max<int32_t>(1, (static_cast<int32_t>(world_width) + kBucketSize - 1) / kBucketSize);
+    buckets_y_ = std::max<int32_t>(1, (static_cast<int32_t>(world_height) + kBucketSize - 1) / kBucketSize);
+    const size_t nb = static_cast<size_t>(buckets_x_) * buckets_y_;
+
+    auto bucket_of = [&](const GridCoord& p) -> size_t {
+        int32_t bx = std::clamp(p.x / kBucketSize, 0, buckets_x_ - 1);
+        int32_t by = std::clamp(p.y / kBucketSize, 0, buckets_y_ - 1);
+        return static_cast<size_t>(by) * buckets_x_ + bx;
+    };
+
+    // Counting sort into CSR buckets; filling in index order keeps each
+    // bucket ascending.
+    bucket_start_.assign(nb + 1, 0);
+    for (const auto& p : plants) {
+        if (can_father(p)) ++bucket_start_[bucket_of(p.primary_position()) + 1];
+    }
+    for (size_t b = 0; b < nb; ++b) bucket_start_[b + 1] += bucket_start_[b];
+    entries_.resize(bucket_start_[nb]);
+    std::vector<uint32_t> fill(bucket_start_.begin(), bucket_start_.end() - 1);
+    for (size_t i = 0; i < plants.size(); ++i) {
+        if (can_father(plants[i])) {
+            entries_[fill[bucket_of(plants[i].primary_position())]++] = static_cast<uint32_t>(i);
+        }
+    }
+}
+
+void MateIndex::candidates_near(const GridCoord& center, float radius, std::vector<uint32_t>& out) const {
+    out.clear();
+    if (entries_.empty()) return;
+    const int32_t r = static_cast<int32_t>(std::ceil(radius));
+    const int32_t bx0 = std::clamp((center.x - r) / kBucketSize - (center.x - r < 0 ? 1 : 0), 0, buckets_x_ - 1);
+    const int32_t bx1 = std::clamp((center.x + r) / kBucketSize, 0, buckets_x_ - 1);
+    const int32_t by0 = std::clamp((center.y - r) / kBucketSize - (center.y - r < 0 ? 1 : 0), 0, buckets_y_ - 1);
+    const int32_t by1 = std::clamp((center.y + r) / kBucketSize, 0, buckets_y_ - 1);
+    for (int32_t by = by0; by <= by1; ++by) {
+        for (int32_t bx = bx0; bx <= bx1; ++bx) {
+            const size_t b = static_cast<size_t>(by) * buckets_x_ + bx;
+            out.insert(out.end(), entries_.begin() + bucket_start_[b],
+                       entries_.begin() + bucket_start_[b + 1]);
+        }
+    }
+    std::sort(out.begin(), out.end());
+}
+
 uint64_t ReproductionSystem::select_mate(
     const Plant& mother,
     const std::vector<Plant>& all_plants,
@@ -19,7 +77,7 @@ uint64_t ReproductionSystem::select_mate(
     // Use the larger of the brain-specified search radius and the config default.
     // This lets the distance-bias criterion always find nearby mates even when no
     // MATE_BY_* opcodes were executed.
-    float effective_max_dist = std::max(search_state.max_distance, cfg.max_mate_distance);
+    float effective_max_dist = effective_mate_distance(search_state);
 
     // If there is nothing to rank candidates by, skip mate selection entirely.
     if (search_state.criteria.empty() && cfg.mate_distance_bias <= 0.0f) {
@@ -30,24 +88,54 @@ uint64_t ReproductionSystem::select_mate(
     uint64_t best_mate_id = 0;
 
     for (const auto& candidate : all_plants) {
-        // Skip self and dead plants
-        if (candidate.id() == mother.id() || !candidate.is_alive()) {
-            continue;
-        }
-
-        // Only allow candidates that have at least one enabled Anther cell
-        bool has_anther = false;
-        for (const auto& cell : candidate.cells()) {
-            if (cell.type == CellType::Anther && cell.enabled) {
-                has_anther = true;
-                break;
-            }
-        }
-        if (!has_anther) {
+        // Skip self, dead plants, and plants without an enabled Anther cell
+        if (candidate.id() == mother.id() || !can_father(candidate)) {
             continue;
         }
 
         // Check distance
+        float dx = static_cast<float>(candidate.primary_position().x - mother.primary_position().x);
+        float dy = static_cast<float>(candidate.primary_position().y - mother.primary_position().y);
+        float distance = std::sqrt(dx * dx + dy * dy);
+
+        if (distance > effective_max_dist) {
+            continue;
+        }
+
+        float score = calculate_mate_score(mother, candidate, search_state, rng);
+
+        if (score > best_score) {
+            best_score = score;
+            best_mate_id = candidate.id();
+        }
+    }
+
+    return best_mate_id;
+}
+
+uint64_t ReproductionSystem::select_mate_indexed(
+    const Plant& mother,
+    const std::vector<Plant>& all_plants,
+    const MateIndex& index,
+    const MateSearchState& search_state,
+    std::mt19937_64& rng,
+    std::vector<uint32_t>& scratch)
+{
+    const auto& cfg = get_config();
+    float effective_max_dist = effective_mate_distance(search_state);
+
+    if (search_state.criteria.empty() && cfg.mate_distance_bias <= 0.0f) {
+        return 0;
+    }
+
+    float best_score = -std::numeric_limits<float>::infinity();
+    uint64_t best_mate_id = 0;
+
+    index.candidates_near(mother.primary_position(), effective_max_dist, scratch);
+    for (uint32_t idx : scratch) {
+        const Plant& candidate = all_plants[idx];
+        if (candidate.id() == mother.id()) continue;
+
         float dx = static_cast<float>(candidate.primary_position().x - mother.primary_position().x);
         float dy = static_cast<float>(candidate.primary_position().y - mother.primary_position().y);
         float distance = std::sqrt(dx * dx + dy * dy);

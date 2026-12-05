@@ -554,3 +554,64 @@ TEST_CASE("Landing position calculation", "[reproduction]") {
         REQUIRE(positions.size() > 5);
     }
 }
+
+TEST_CASE("Indexed mate selection matches the linear scan", "[reproduction][mate_index]") {
+    // Scatter plants over a world, about half with an anther (some disabled,
+    // some dead), and check that every mother picks the same mate, with the
+    // same random draws, through the index as through select_mate.
+    World world(300, 300, 7);
+    std::mt19937_64 layout(99);
+    std::vector<Plant> plants;
+    uint64_t id = 1;
+    for (int i = 0; i < 400; ++i) {
+        GridCoord pos{static_cast<int32_t>(layout() % 298), static_cast<int32_t>(layout() % 300)};
+        if (world.cell_at(pos).is_occupied() || world.cell_at({pos.x + 1, pos.y}).is_occupied()) continue;
+        Plant p = (layout() % 2) ? make_plant_with_anther(id, pos, world) : make_test_plant(id, pos);
+        world.cell_at(pos).plant_id = id;
+        if (p.has_enabled_anther() && layout() % 5 == 0) p.toggle_cell({pos.x + 1, pos.y}, false);
+        if (layout() % 10 == 0) p.kill();
+        plants.push_back(std::move(p));
+        ++id;
+    }
+
+    MateIndex index;
+    index.build(plants, world.width(), world.height());
+    std::vector<uint32_t> scratch;
+
+    size_t found = 0;
+    for (size_t m = 0; m < plants.size(); ++m) {
+        MateSearchState search;
+        search.max_distance = static_cast<float>(layout() % 256);
+        search.criteria.push_back({MATE_CRIT_ENERGY, static_cast<uint8_t>(layout() % 4)});
+
+        std::mt19937_64 rng_a(m), rng_b(m);
+        uint64_t linear = ReproductionSystem::select_mate(plants[m], plants, search, rng_a);
+        uint64_t indexed = ReproductionSystem::select_mate_indexed(
+            plants[m], plants, index, search, rng_b, scratch);
+        REQUIRE(linear == indexed);
+        REQUIRE(rng_a() == rng_b());  // same number of draws
+        if (linear != 0) ++found;
+    }
+    REQUIRE(found > 0);
+}
+
+TEST_CASE("Mate index only holds plants that can father seeds", "[reproduction][mate_index]") {
+    World world(100, 100, 1);
+    std::vector<Plant> plants;
+    plants.push_back(make_plant_with_anther(1, {10, 10}, world));
+    plants.push_back(make_test_plant(2, {20, 20}));               // no anther
+    plants.push_back(make_plant_with_anther(3, {30, 30}, world));
+    plants[2].toggle_cell({31, 30}, false);                        // disabled anther
+    plants.push_back(make_plant_with_anther(4, {40, 40}, world));
+    plants[3].kill();                                              // dead
+
+    MateIndex index;
+    index.build(plants, world.width(), world.height());
+    REQUIRE(index.size() == 1);
+
+    std::vector<uint32_t> out;
+    index.candidates_near({50, 50}, 100.0f, out);
+    REQUIRE(out == std::vector<uint32_t>{0});
+    index.candidates_near({99, 99}, 10.0f, out);
+    REQUIRE(out.empty());
+}
