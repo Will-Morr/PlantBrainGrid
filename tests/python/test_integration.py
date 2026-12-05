@@ -17,8 +17,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def make_genome(size: int = 1024, fill: int = 0) -> list:
-    """Create a simple genome filled with a constant value."""
+OP_HALT = 0x01
+
+
+def make_genome(size: int = 1024, fill: int = OP_HALT) -> list:
+    """Create a simple genome filled with a constant value.
+
+    The default is all HALT, an idle plant. An all-NOP genome runs into the
+    per-tick instruction limit and is charged a penalty every tick.
+    """
     return [fill] * size
 
 
@@ -30,9 +37,10 @@ def make_leaf_genome() -> list:
         HALT
     """
     genome = [0] * 1024
-    # OP_PLACE_CELL = 0x60, args: type(1), dx(1), dy(1), dir(1)
-    # SmallLeaf = 2, dx=0, dy=-1 (north), dir=0 (North)
-    i = 0
+    # OP_PLACE_CELL = 0x60, args: type(1), dx(1), dy(1)
+    # SmallLeaf = 2, dx=0, dy=-1 (north)
+    # The first 8 bytes are registers; execution starts at address 8.
+    i = 8
     genome[i] = 0x60; i += 1   # PLACE_CELL opcode
     genome[i] = 2;    i += 1   # SmallLeaf
     genome[i] = 0;    i += 1   # dx = 0
@@ -304,8 +312,12 @@ def test_plant_count_via_stats():
     sim = pbg.Simulation(100, 100, 42)
     genome = make_genome()
 
-    sim.add_plant(pbg.GridCoord(20, 20), genome)
-    sim.add_plant(pbg.GridCoord(60, 60), genome)
+    for x, y in [(20, 20), (60, 60)]:
+        plant = sim.add_plant(pbg.GridCoord(x, y), genome)
+        # Plants start with no resources and would starve on the first tick
+        plant.resources().energy = 100.0
+        plant.resources().water = 100.0
+        plant.resources().nutrients = 100.0
 
     stats = sim.advance_tick()
     assert stats.plant_count == 2

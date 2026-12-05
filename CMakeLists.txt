@@ -79,8 +79,28 @@ if(BUILD_TESTS)
         Catch2::Catch2WithMain
     )
 
+    # Assemble the example genomes the tests load (*.bin files are gitignored).
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(EXAMPLE_BIN_DIR "${CMAKE_BINARY_DIR}/examples")
+    set(EXAMPLE_BINS "")
+    foreach(_name reproducer)
+        set(_bin "${EXAMPLE_BIN_DIR}/${_name}.bin")
+        add_custom_command(
+            OUTPUT "${_bin}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${EXAMPLE_BIN_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
+                    "${CMAKE_SOURCE_DIR}/examples/${_name}.asm" -o "${_bin}"
+            DEPENDS "${CMAKE_SOURCE_DIR}/examples/${_name}.asm"
+                    "${CMAKE_SOURCE_DIR}/tools/brain_assembler.py"
+            COMMENT "Assembling examples/${_name}.asm"
+        )
+        list(APPEND EXAMPLE_BINS "${_bin}")
+    endforeach()
+    add_custom_target(example_genomes DEPENDS ${EXAMPLE_BINS})
+    add_dependencies(plantbraingrid_tests example_genomes)
+
     target_compile_definitions(plantbraingrid_tests PRIVATE
-        EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples"
+        EXAMPLES_DIR="${EXAMPLE_BIN_DIR}"
     )
 
     include(CTest)

@@ -357,14 +357,16 @@ TEST_CASE("Seasonal light affects energy", "[resources]") {
         // Spring: light_mult = 1.0
         float energy_spring = ResourceSystem::calculate_leaf_energy(plant, world);
 
-        // Advance to Summer (tick 200): light_mult = 2.0
+        // Advance to Summer (tick 200)
         for (uint32_t i = 0; i < 200; ++i) {
             world.advance_tick();
         }
+        REQUIRE(world.current_season().name == "Summer");
 
         float energy_summer = ResourceSystem::calculate_leaf_energy(plant, world);
 
-        // Summer has 2x light, so energy should be doubled
-        REQUIRE_THAT(energy_summer, WithinRel(energy_spring * 2.0f, 0.01f));
+        // Leaf energy scales with the season's light multiplier
+        float ratio = world.current_light_multiplier() / cfg.seasons[0].light_mult;
+        REQUIRE_THAT(energy_summer, WithinRel(energy_spring * ratio, 0.01f));
     }
 }

@@ -56,8 +56,8 @@ def test_cell_type_enum():
 
 
 def test_recombination_method_enum():
-    assert pbg.RecombinationMethod.MotherOnly != pbg.RecombinationMethod.FatherOnly
-    assert pbg.RecombinationMethod.HalfHalf != pbg.RecombinationMethod.RandomMix
+    assert pbg.RecombinationMethod.Mother75 != pbg.RecombinationMethod.Father75
+    assert pbg.RecombinationMethod.Alternating != pbg.RecombinationMethod.RandomMix
 
 
 # ─────────────────────────────────────────────────────────
@@ -132,12 +132,15 @@ def test_world_light_multiplier():
 
 
 def test_world_fire():
-    world = pbg.World(50, 50, 1)
-    # Set water to 0 so fire spreads
-    cell = world.cell_at(25, 25)
-    cell.water_level = 0.0
+    # Fire only ignites tiles occupied by a plant cell
+    sim = pbg.Simulation(50, 50, 1)
+    sim.add_plant(pbg.GridCoord(25, 25), [0] * 1024)
+    world = sim.world()
     world.ignite(pbg.GridCoord(25, 25))
     assert world.cell_at(25, 25).is_on_fire()
+    # An empty tile cannot catch fire
+    world.ignite(pbg.GridCoord(10, 10))
+    assert not world.cell_at(10, 10).is_on_fire()
 
 
 # ─────────────────────────────────────────────────────────
@@ -194,7 +197,8 @@ def test_plant_brain_access():
     brain = plant.brain()
     assert brain is not None
     assert brain.size() >= 1024
-    assert brain.ip() == 0
+    # Memory starts with 8 registers; execution begins after them
+    assert brain.ip() == 8
     assert not brain.is_halted()
 
 
