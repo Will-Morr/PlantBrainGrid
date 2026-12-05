@@ -51,12 +51,44 @@ count during the timed ticks.
 | `b7af6b7` | Mate selection only for plants launching a seed | 393 | 124 | — | — |
 | `4d37304` | No full-grid scans in `World::advance_tick` | 388 | 24 | 265 (13.5k plants) | 15,943 (86k plants) |
 | Phase 1a | O(1) plant lookup, anther counters, spatial mate index, persistent thread pool | 192 | 21 | 136 | 882 |
+| Phase 2 | Keyed random streams; order-independent tick; every phase on the pool | 34 | 5.3 | 31 | 109 |
 
 The first two rows were measured with a scratch harness equivalent to the
 `random` scenario, before `plantbraingrid_bench` existed. Phase 1a changes no
 results: `bench/verify_hashes.sh` gives the same hashes before and after.
 
-### Where the time goes after phase 1a
+Phase 2 changes results (see below), so its populations differ slightly
+from earlier rows: reproducer-512-4k averages 13.8k plants and
+reproducer-2k-64k 85.8k.
+
+### Behaviour changes in phase 2
+
+Everything else about the rules is unchanged.
+
+1. Random numbers come from streams keyed by (seed, tick, purpose,
+   entity) instead of one shared generator, so a given seed now produces a
+   different (but still reproducible) run than before.
+2. Placements are judged against the state at the start of the action
+   phase: a plant cannot build onto a cell it placed in the same tick.
+   Before, whether such a chain worked depended on hash-map iteration order.
+3. Mate-score noise is drawn per (mother, candidate), and equal scores go to
+   the lower plant id.
+4. When several haustoria drain one victim that runs short, they are paid
+   in thief-id order from what the victim had at the start of the phase.
+5. A toggle and the asexual-fallback check in the same tick: the check
+   sees anther state from before the tick's toggles.
+6. Fire starters ignite their neighbours after all of the tick's placements
+   are in, not partway through.
+
+### Where the time goes after phase 2
+
+- reproducer-2k-64k (109 ms): mate selection 49 ms, seed creation 21 ms,
+  seeds 16 ms, apply actions 11 ms. Mate searches still score every
+  anther-bearing plant within at least 100 cells.
+- random-1k-8k (34 ms): seeds 10 ms (germination is sequential), seed
+  creation 9 ms, brains 9 ms.
+
+### Where the time went after phase 1a
 
 - random-1k-8k: seed creation 162 ms, nearly all of it recombination and
   mutation drawing from the one shared generator, one seed after another.

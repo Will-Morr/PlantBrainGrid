@@ -4,7 +4,7 @@
 #include "core/plant.hpp"
 #include "core/brain.hpp"
 #include <vector>
-#include <random>
+#include "core/rng.hpp"
 #include <optional>
 
 namespace pbg {
@@ -65,23 +65,26 @@ private:
 
 class ReproductionSystem {
 public:
-    // Perform mate selection for a plant based on its brain's search state
-    // Returns the selected mate ID, or 0 if none found
+    // Perform mate selection for a plant based on its brain's search state.
+    // Returns the selected mate ID, or 0 if none found. Candidates must be
+    // alive, have an enabled Anther and lie within the search radius. Each
+    // candidate's score noise comes from a stream keyed by noise_key and the
+    // candidate's id, so the result does not depend on the order candidates
+    // are visited in. Equal scores go to the lower plant id.
     static uint64_t select_mate(
         const Plant& mother,
         const std::vector<Plant>& all_plants,
         const MateSearchState& search_state,
-        std::mt19937_64& rng);
+        uint64_t noise_key);
 
-    // Same result as select_mate above, but only scores plants the index
-    // returns. Candidates are visited in storage order, as select_mate does,
-    // so ties and random draws match exactly. `scratch` is reused storage.
+    // Same result as select_mate, scoring only the plants the index returns.
+    // `scratch` is reused storage.
     static uint64_t select_mate_indexed(
         const Plant& mother,
         const std::vector<Plant>& all_plants,
         const MateIndex& index,
         const MateSearchState& search_state,
-        std::mt19937_64& rng,
+        uint64_t noise_key,
         std::vector<uint32_t>& scratch);
 
     // Create offspring genomes using recombination.
@@ -94,26 +97,26 @@ public:
         const std::vector<uint8_t>& father_active,
         const std::vector<uint8_t>& father_inactive,
         RecombinationMethod method,
-        std::mt19937_64& rng);
+        Rng& rng);
 
     // Apply mutations to a genome
     static void apply_mutations(
         std::vector<uint8_t>& genome,
         float mutation_rate,
-        std::mt19937_64& rng);
+        Rng& rng);
 
     // Create a seed from reproduction parameters (father required for sexual reproduction)
     static std::optional<Seed> create_seed(
         Plant& mother,
         const Plant& father,
         const QueuedAction::SeedParams& params,
-        std::mt19937_64& rng);
+        Rng& rng);
 
     // Calculate landing position for a seed
     static GridCoord calculate_landing_position(
         const GridCoord& launch_pos,
         const QueuedAction::SeedParams& params,
-        std::mt19937_64& rng);
+        Rng& rng);
 
     // Update seed position (for in-flight seeds)
     static void update_seed_flight(Seed& seed);
@@ -131,7 +134,7 @@ private:
         const Plant& mother,
         const Plant& candidate,
         const MateSearchState& search_state,
-        std::mt19937_64& rng);
+        uint64_t noise_key);
 
     // Get criterion value from a plant
     static float get_criterion_value(

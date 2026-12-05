@@ -5,7 +5,7 @@
 
 namespace pbg {
 
-ResourceTickResult ResourceSystem::process_tick(Plant& plant, World& world) {
+ResourceTickResult ResourceSystem::process_tick(Plant& plant, const World& world) {
     ResourceTickResult result;
 
     if (!plant.is_alive()) {
@@ -20,7 +20,7 @@ ResourceTickResult ResourceSystem::process_tick(Plant& plant, World& world) {
     // Primary cell draws a small amount of water from its position
     const auto& cfg_tick = get_config();
     if (world.in_bounds(plant.primary_position())) {
-        WorldCell& pwc = world.cell_at(plant.primary_position());
+        const WorldCell& pwc = world.cell_at(plant.primary_position());
         result.water_extracted += pwc.water_level * cfg_tick.primary_water_rate
                                  * world.current_water_multiplier();
     }
@@ -69,7 +69,7 @@ float ResourceSystem::calculate_leaf_energy(const Plant& plant, const World& wor
     return total_energy;
 }
 
-float ResourceSystem::calculate_root_water(const Plant& plant, World& world) {
+float ResourceSystem::calculate_root_water(const Plant& plant, const World& world) {
     const auto& cfg = get_config();
     float total_water = 0.0f;
     float water_mult = world.current_water_multiplier();
@@ -79,12 +79,12 @@ float ResourceSystem::calculate_root_water(const Plant& plant, World& world) {
 
         if (cell.type == CellType::FiberRoot) {
             if (world.in_bounds(cell.position)) {
-                WorldCell& wc = world.cell_at(cell.position);
+                const WorldCell& wc = world.cell_at(cell.position);
                 total_water += wc.water_level * cfg.fiber_root_water_rate * water_mult;
             }
         } else if (cell.type == CellType::TapRoot) {
             if (world.in_bounds(cell.position)) {
-                WorldCell& wc = world.cell_at(cell.position);
+                const WorldCell& wc = world.cell_at(cell.position);
                 total_water += wc.water_level * cfg.tap_root_water_rate * water_mult;
             }
         }
@@ -93,7 +93,7 @@ float ResourceSystem::calculate_root_water(const Plant& plant, World& world) {
     return total_water;
 }
 
-float ResourceSystem::calculate_root_nutrients(const Plant& plant, World& world) {
+float ResourceSystem::calculate_root_nutrients(const Plant& plant, const World& world) {
     const auto& cfg = get_config();
     float total_nutrients = 0.0f;
     float nutrient_mult = world.current_nutrient_multiplier();
@@ -103,7 +103,7 @@ float ResourceSystem::calculate_root_nutrients(const Plant& plant, World& world)
         if (cell.type != CellType::FiberRoot) continue;  // TapRoot does not draw nutrients
 
         if (world.in_bounds(cell.position)) {
-            WorldCell& wc = world.cell_at(cell.position);
+            const WorldCell& wc = world.cell_at(cell.position);
             float extract = wc.nutrient_level * cfg.fiber_root_nutrient_rate * nutrient_mult;
             total_nutrients += extract;
         }

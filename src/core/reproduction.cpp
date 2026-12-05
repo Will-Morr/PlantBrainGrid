@@ -4,6 +4,7 @@
 #include "core/brain_ops.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace pbg {
@@ -70,7 +71,7 @@ uint64_t ReproductionSystem::select_mate(
     const Plant& mother,
     const std::vector<Plant>& all_plants,
     const MateSearchState& search_state,
-    std::mt19937_64& rng)
+    uint64_t noise_key)
 {
     const auto& cfg = get_config();
 
@@ -102,9 +103,9 @@ uint64_t ReproductionSystem::select_mate(
             continue;
         }
 
-        float score = calculate_mate_score(mother, candidate, search_state, rng);
+        float score = calculate_mate_score(mother, candidate, search_state, noise_key);
 
-        if (score > best_score) {
+        if (score > best_score || (score == best_score && candidate.id() < best_mate_id)) {
             best_score = score;
             best_mate_id = candidate.id();
         }
@@ -118,7 +119,7 @@ uint64_t ReproductionSystem::select_mate_indexed(
     const std::vector<Plant>& all_plants,
     const MateIndex& index,
     const MateSearchState& search_state,
-    std::mt19937_64& rng,
+    uint64_t noise_key,
     std::vector<uint32_t>& scratch)
 {
     const auto& cfg = get_config();
@@ -144,9 +145,9 @@ uint64_t ReproductionSystem::select_mate_indexed(
             continue;
         }
 
-        float score = calculate_mate_score(mother, candidate, search_state, rng);
+        float score = calculate_mate_score(mother, candidate, search_state, noise_key);
 
-        if (score > best_score) {
+        if (score > best_score || (score == best_score && candidate.id() < best_mate_id)) {
             best_score = score;
             best_mate_id = candidate.id();
         }
@@ -159,7 +160,7 @@ float ReproductionSystem::calculate_mate_score(
     const Plant& mother,
     const Plant& candidate,
     const MateSearchState& search_state,
-    std::mt19937_64& rng)
+    uint64_t noise_key)
 {
     const auto& cfg = get_config();
     float score = 0.0f;
@@ -199,10 +200,10 @@ float ReproductionSystem::calculate_mate_score(
     score -= distance * cfg.mate_distance_bias;
 
     // Add small random noise to break ties and introduce selection stochasticity
+    // Keyed by candidate, so the draw does not depend on visiting order.
     if (cfg.mate_selection_noise > 0.0f) {
-        std::uniform_real_distribution<float> noise_dist(-cfg.mate_selection_noise,
-                                                          cfg.mate_selection_noise);
-        score += noise_dist(rng);
+        Rng rng(mix64(noise_key ^ mix64(candidate.id())));
+        score += cfg.mate_selection_noise * (2.0f * rng.uniform() - 1.0f);
     }
 
     return score;
@@ -244,7 +245,7 @@ RecombinationResult ReproductionSystem::recombine_genomes(
     const std::vector<uint8_t>& father_active,
     const std::vector<uint8_t>& father_inactive,
     RecombinationMethod method,
-    std::mt19937_64& rng)
+    Rng& rng)
 {
     size_t size = std::max({mother_active.size(), mother_inactive.size(),
                            father_active.size(), father_inactive.size()});
@@ -256,31 +257,35 @@ RecombinationResult ReproductionSystem::recombine_genomes(
         return (i < v.size()) ? v[i] : 0;
     };
 
-    std::uniform_real_distribution<float> prob(0.0f, 1.0f);
-
+    // Coin flips come 64 at a time from one draw each:
+    //   m_src / f_src: which copy (active or inactive) each parent sends
+    //   pick:          whether the mother's byte goes to the active genome
+    // Mother75 picks the mother with probability 3/4 (a OR b), Father75 with
+    // probability 1/4 (a AND b), RandomMix with 1/2.
+    uint64_t m_src = 0, f_src = 0, pick_a = 0, pick_b = 0;
     for (size_t i = 0; i < size; ++i) {
-        // Each parent randomly sends from their active or inactive copy
-        uint8_t m_byte = (prob(rng) < 0.5f)
+        const unsigned bit = i % 64;
+        if (bit == 0) {
+            m_src = rng();
+            f_src = rng();
+            pick_a = rng();
+            pick_b = (method == RecombinationMethod::Mother75 ||
+                      method == RecombinationMethod::Father75) ? rng() : 0;
+        }
+
+        uint8_t m_byte = ((m_src >> bit) & 1)
             ? safe_get(mother_active, i) : safe_get(mother_inactive, i);
-        uint8_t f_byte = (prob(rng) < 0.5f)
+        uint8_t f_byte = ((f_src >> bit) & 1)
             ? safe_get(father_active, i) : safe_get(father_inactive, i);
 
-        // Recombination method picks which parent's byte goes to active;
-        // the other goes to inactive.
+        const bool a = (pick_a >> bit) & 1;
+        const bool b = (pick_b >> bit) & 1;
         bool pick_mother = true;
         switch (method) {
-            case RecombinationMethod::Mother75:
-                pick_mother = prob(rng) < 0.75f;
-                break;
-            case RecombinationMethod::Father75:
-                pick_mother = prob(rng) < 0.25f;
-                break;
-            case RecombinationMethod::RandomMix:
-                pick_mother = prob(rng) < 0.5f;
-                break;
-            case RecombinationMethod::Alternating:
-                pick_mother = (i % 2 == 0);
-                break;
+            case RecombinationMethod::Mother75:   pick_mother = a || b; break;
+            case RecombinationMethod::Father75:   pick_mother = a && b; break;
+            case RecombinationMethod::RandomMix:  pick_mother = a; break;
+            case RecombinationMethod::Alternating: pick_mother = (i % 2 == 0); break;
         }
 
         if (pick_mother) {
@@ -298,48 +303,50 @@ RecombinationResult ReproductionSystem::recombine_genomes(
 void ReproductionSystem::apply_mutations(
     std::vector<uint8_t>& genome,
     float mutation_rate,
-    std::mt19937_64& rng)
+    Rng& rng)
 {
     if (genome.empty()) return;
 
     const auto& cfg = get_config();
-    std::uniform_real_distribution<float> prob(0.0f, 1.0f);
-    std::uniform_int_distribution<int> byte_dist(0, 255);
+    const size_t genome_size = genome.size();
 
-    // Per-byte point mutations
-    for (auto& byte : genome) {
-        if (prob(rng) < mutation_rate) {
-            byte = static_cast<uint8_t>(byte_dist(rng));
+    // Per-byte point mutations: each byte is replaced by a random byte with
+    // probability mutation_rate. Rather than drawing once per byte, jump
+    // straight to the next mutated byte; the gap is geometrically distributed.
+    if (mutation_rate >= 1.0f) {
+        for (auto& byte : genome) byte = static_cast<uint8_t>(rng());
+    } else if (mutation_rate > 0.0f) {
+        const double log_keep = std::log1p(-static_cast<double>(mutation_rate));
+        auto gap = [&]() -> size_t {
+            // u in (0, 1]
+            const double u = (static_cast<double>(rng() >> 11) + 1.0) * (1.0 / 9007199254740992.0);
+            const double g = std::floor(std::log(u) / log_keep);
+            return g >= static_cast<double>(genome_size) ? genome_size : static_cast<size_t>(g);
+        };
+        for (size_t pos = gap(); pos < genome_size; pos += 1 + gap()) {
+            genome[pos] = static_cast<uint8_t>(rng());
         }
     }
 
     // Block mutation: every seed gets one contiguous block either randomized
     // or copied from another location within the genome.
-    size_t genome_size = genome.size();
     size_t min_block = static_cast<size_t>(cfg.mutation_block_min_size);
     size_t max_block = std::min(static_cast<size_t>(cfg.mutation_block_max_size), genome_size);
     min_block = std::min(min_block, max_block);
 
-    std::uniform_int_distribution<uint32_t> size_dist(
-        static_cast<uint32_t>(min_block),
-        static_cast<uint32_t>(max_block));
-    size_t block_size = static_cast<size_t>(size_dist(rng));
+    const size_t block_size = min_block + rng.below(static_cast<uint32_t>(max_block - min_block + 1));
+    const uint32_t positions = static_cast<uint32_t>(genome_size - block_size + 1);
+    const size_t dest = rng.below(positions);
 
-    std::uniform_int_distribution<uint32_t> pos_dist(
-        0u, static_cast<uint32_t>(genome_size - block_size));
-    size_t dest = static_cast<size_t>(pos_dist(rng));
-
-    if (prob(rng) < 0.5f) {
+    if (rng() & 1) {
         // Randomize the block
         for (size_t i = 0; i < block_size; ++i) {
-            genome[dest + i] = static_cast<uint8_t>(byte_dist(rng));
+            genome[dest + i] = static_cast<uint8_t>(rng());
         }
     } else {
-        // Copy from another location (use temp buffer to handle overlap)
-        size_t src = static_cast<size_t>(pos_dist(rng));
-        std::vector<uint8_t> tmp(genome.begin() + src,
-                                 genome.begin() + src + block_size);
-        std::copy(tmp.begin(), tmp.end(), genome.begin() + dest);
+        // Copy from another location (memmove handles overlap)
+        const size_t src = rng.below(positions);
+        std::memmove(genome.data() + dest, genome.data() + src, block_size);
     }
 }
 
@@ -347,7 +354,7 @@ std::optional<Seed> ReproductionSystem::create_seed(
     Plant& mother,
     const Plant& father,
     const QueuedAction::SeedParams& params,
-    std::mt19937_64& rng)
+    Rng& rng)
 {
     const auto& cfg = get_config();
 
@@ -418,18 +425,15 @@ std::optional<Seed> ReproductionSystem::create_seed(
 GridCoord ReproductionSystem::calculate_landing_position(
     const GridCoord& launch_pos,
     const QueuedAction::SeedParams& params,
-    std::mt19937_64& rng)
+    Rng& rng)
 {
     const auto& cfg = get_config();
     float max_distance = static_cast<float>(params.launch_power) * cfg.seed_launch_distance_per_energy;
 
     if (params.placement_mode == SeedPlacementMode::Random) {
         // Random position within radius
-        std::uniform_real_distribution<float> angle_dist(0.0f, 2.0f * 3.14159265f);
-        std::uniform_real_distribution<float> dist_dist(0.0f, max_distance);
-
-        float angle = angle_dist(rng);
-        float distance = dist_dist(rng);
+        float angle = rng.uniform() * (2.0f * 3.14159265f);
+        float distance = rng.uniform() * max_distance;
 
         int dx = static_cast<int>(std::round(distance * std::cos(angle)));
         int dy = static_cast<int>(std::round(distance * std::sin(angle)));

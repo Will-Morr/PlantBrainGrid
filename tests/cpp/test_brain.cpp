@@ -19,7 +19,7 @@ static Plant make_test_plant(const std::vector<uint8_t>& genome) {
 }
 
 // Shared test RNG — seeded deterministically
-static std::mt19937_64 test_rng(12345);
+static Rng test_rng(12345);
 
 TEST_CASE("Brain construction", "[brain]") {
     SECTION("Constructs from genome") {

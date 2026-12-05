@@ -19,6 +19,9 @@ make -j$(nproc)
 # Run all C++ tests
 ctest --output-on-failure
 
+# Determinism and thread-count invariance
+./plantbraingrid_tests "[determinism],[threads],[rules]"
+
 # Run specific test category
 ./plantbraingrid_tests "[brain]"
 ./plantbraingrid_tests "[world]"
@@ -33,6 +36,12 @@ pip install -e ..
 # Run Python tests (when bindings available)
 pytest tests/python/ -v
 ```
+
+## Performance
+
+See `PERFORMANCE.md`. `plantbraingrid_bench` times each tick phase;
+`bench/verify_hashes.sh` checks a change leaves results identical;
+`bench/run_tsan.sh` runs the threaded tests under ThreadSanitizer.
 
 ## Architecture
 
@@ -57,11 +66,11 @@ Brain execution: `opcode = memory[ip] % NUM_OPCODES`, then execute with args fro
 
 ## Key Design Decisions
 
-1. **Determinism**: All randomness uses seeded RNG; same seed = identical simulation
+1. **Determinism**: All randomness comes from streams keyed by (seed, tick, purpose, entity) (`rng.hpp`); same seed = identical simulation, for any thread count
 2. **Xylem flow**: Automatic each tick when enabled, costs resources per hop
 3. **Plant death**: When primary cell is destroyed, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death.
 4. **Mate selection**: Brain iteratively adds weighted criteria (variable length), then selects best match
-5. **Parallel brain execution**: All brains run in parallel, building action queues. Conflicting placements cancel out.
+5. **Parallel tick**: Every phase runs on a thread pool. Brains build action queues; placements are judged against the state at the start of the action phase (no chaining within a tick); conflicting placements cancel out. See "Tick pipeline and threading" in `ARCHITECTURE.md`.
 6. **Non-fatal errors**: Out-of-bounds memory and instruction limits incur resource penalties, not death
 7. **Cell direction**: Specified at placement time (not separate instruction)
 8. **Reproduction**: Fixed-order arguments in LAUNCH_SEED (8 bytes), only mate weighting is variable length

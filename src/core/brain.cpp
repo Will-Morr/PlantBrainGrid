@@ -40,10 +40,11 @@ void Brain::write(uint16_t addr, uint8_t value) {
     // OOB writes are silently ignored
 }
 
-void Brain::randomize_range(uint16_t start, uint16_t length, std::mt19937_64& rng) {
-    std::uniform_int_distribution<uint16_t> dist(0, 255);
+void Brain::randomize_range(uint16_t start, uint16_t length, Rng& rng) {
+    uint64_t bits = 0;
     for (uint16_t i = 0; i < length && (start + i) < memory_.size(); ++i) {
-        memory_[start + i] = static_cast<uint8_t>(dist(rng));
+        if (i % 8 == 0) bits = rng();
+        memory_[start + i] = static_cast<uint8_t>(bits >> (8 * (i % 8)));
     }
 }
 
@@ -104,7 +105,7 @@ int8_t Brain::read_offset_arg() {
     return std::clamp(val, static_cast<int8_t>(-31), static_cast<int8_t>(31));
 }
 
-std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, std::mt19937_64& rng) {
+std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, Rng& rng) {
     const auto& cfg = get_config();
     std::vector<QueuedAction> actions;
 
@@ -151,7 +152,7 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
     return actions;
 }
 
-bool Brain::execute_instruction(Plant& plant, const World& world, std::mt19937_64& rng, std::vector<QueuedAction>& actions) {
+bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std::vector<QueuedAction>& actions) {
     const auto& cfg = get_config();
 
     // Fetch and decode

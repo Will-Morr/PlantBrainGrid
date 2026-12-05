@@ -7,9 +7,8 @@
 #include "core/reproduction.hpp"
 #include "core/profiling.hpp"
 #include "core/thread_pool.hpp"
-#include <memory>
 #include <vector>
-#include <unordered_map>
+#include <memory>
 #include <functional>
 
 namespace pbg {
@@ -31,6 +30,15 @@ struct TickStats {
 using PlantCallback = std::function<void(const Plant&)>;
 using SeedCallback = std::function<void(const Seed&)>;
 
+// The simulation loop.
+//
+// Every tick phase is written so that its result does not depend on the
+// order plants are processed in: phases either touch only one plant's own
+// state, or read a snapshot and then commit changes grouped by the tile or
+// plant they belong to, in a fixed order. That is what lets the phases run on
+// several threads while giving bit-identical results for any thread count.
+// All randomness comes from streams keyed by (seed, tick, purpose, entity);
+// see rng.hpp.
 class Simulation {
 public:
     Simulation(uint32_t width, uint32_t height, uint64_t seed);
@@ -38,6 +46,7 @@ public:
     // Accessors
     World& world() { return world_; }
     const World& world() const { return world_; }
+    // Plants in ascending id order
     const std::vector<Plant>& plants() const { return plants_; }
     const std::vector<Seed>& seeds() const { return seeds_; }
     uint64_t tick() const { return tick_; }
@@ -68,7 +77,8 @@ public:
     bool auto_spawn_enabled() const { return auto_spawn_enabled_; }
     size_t auto_spawn_min_population() const { return auto_spawn_min_population_; }
 
-    // Event callbacks
+    // Event callbacks. They run on the calling thread, after the parallel
+    // phases, in plant-id or seed order.
     void on_plant_death(PlantCallback callback) { on_plant_death_ = callback; }
     void on_plant_birth(PlantCallback callback) { on_plant_birth_ = callback; }
     void on_seed_launch(SeedCallback callback) { on_seed_launch_ = callback; }
@@ -93,20 +103,10 @@ public:
 
 private:
     World world_;
-    std::vector<Plant> plants_;
+    std::vector<Plant> plants_;  // ascending id order (ids are never reused)
     std::vector<Seed> seeds_;
     uint64_t tick_ = 0;
     uint64_t next_plant_id_ = 1;
-    PhaseTimings timings_;
-    unsigned int thread_count_;
-    std::unique_ptr<ThreadPool> pool_;
-
-    // Plant id -> index in plants_, kept in step with plants_
-    std::unordered_map<uint64_t, size_t> plant_index_;
-    void reindex_plants();
-
-    MateIndex mate_index_;
-    std::vector<uint32_t> mate_scratch_;
 
     // Callbacks
     PlantCallback on_plant_death_;
@@ -120,44 +120,34 @@ private:
     float auto_spawn_water_ = 50.0f;
     float auto_spawn_nutrients_ = 30.0f;
 
-    // Process brain actions for all plants
-    // Returns map of position -> list of (plant_id, action)
-    std::unordered_map<GridCoord, std::vector<std::pair<uint64_t, QueuedAction>>>
-        collect_all_actions();
+    PhaseTimings timings_;
+    unsigned int thread_count_;
+    std::unique_ptr<ThreadPool> pool_;
 
-    // Resolve conflicts and apply actions
-    TickStats apply_actions(
-        std::unordered_map<GridCoord, std::vector<std::pair<uint64_t, QueuedAction>>>& actions);
+    // Per-tick scratch, reused across ticks
+    std::vector<std::vector<QueuedAction>> plant_actions_;  // by plant index
+    std::vector<std::vector<Seed>> plant_seeds_;            // by plant index
+    MateIndex mate_index_;
 
-    // Process resource flow for all plants
-    void process_resources();
+    size_t index_of(uint64_t id) const;  // plants_.size() if absent
 
-    // Check for plant deaths (primary cell destroyed)
-    void check_plant_deaths();
-
-    // Process fire damage to plant cells
+    // Tick phases, in order
     void process_fire_damage();
-
-    // Thorns damage adjacent cells belonging to other plants
+    void process_upkeep();        // primary check, resources, starvation
+    void run_brains();
+    void select_mates();
+    size_t create_seeds();        // also applies toggles and ages; returns seeds launched
+    void check_old_age();
+    TickStats apply_actions();
+    void check_starvation();
     void process_thorn_damage();
-
-    // Haustoria steal resources from adjacent enemy plants
     void process_haustorium();
 
-    // Kill plants that have run out of energy or water
-    void check_starvation();
-
-    // Kill plants/cells that have reached max age
-    void check_old_age();
-
     // Spawn a plant with a randomized genome at a random empty position
-    Plant* spawn_random_plant();
+    Plant* spawn_random_plant(uint64_t attempt_key);
 
     // Check if auto-spawn should fire and do so
     void check_auto_spawn();
-
-    // Returns true if any living plant (other than the given one) has an enabled Anther cell
-    bool any_plant_has_anther(uint64_t exclude_id = 0) const;
 };
 
 }  // namespace pbg

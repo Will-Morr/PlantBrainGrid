@@ -6,7 +6,7 @@
 using namespace pbg;
 
 TEST_CASE("Mutation full randomization", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
 
     SECTION("Mutated bytes are fully random, not small deltas") {
         // Fill genome with a distinctive pattern

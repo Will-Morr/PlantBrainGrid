@@ -84,6 +84,19 @@ public:
     bool remove_cell(const GridCoord& pos, World& world);
     bool toggle_cell(const GridCoord& pos, bool enabled);
 
+    // Change only the plant's own cell list, not the world grid. The
+    // simulation uses these when it commits a tick's actions, writing the grid
+    // and the plants in separate passes.
+    void add_cell_entry(CellType type, const GridCoord& pos);
+    bool remove_cell_entry(const GridCoord& pos);
+
+    // Placement checks without side effects: type, bounds, an empty target,
+    // adjacency to this plant's cells and thorn blocking. If target_cleared is
+    // true the target tile is treated as empty (its occupant is being
+    // displaced).
+    bool placement_shape_ok(CellType type, const GridCoord& pos, const World& world,
+                            bool target_cleared) const;
+
     // Force-deduct placement cost regardless of current resources (may go negative)
     void force_deduct_placement_cost(CellType type);
 

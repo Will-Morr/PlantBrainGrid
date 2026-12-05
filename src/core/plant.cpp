@@ -94,12 +94,29 @@ bool Plant::is_blocked_by_thorn(const GridCoord& pos, const World& world, uint64
 }
 
 bool Plant::place_cell_shape_ok(CellType type, const GridCoord& pos, const World& world) const {
+    return placement_shape_ok(type, pos, world, false);
+}
+
+bool Plant::placement_shape_ok(CellType type, const GridCoord& pos, const World& world,
+                               bool target_cleared) const {
     if (!alive_) return false;
     if (!is_valid_placeable_cell(type)) return false;
     if (!world.in_bounds(pos)) return false;
-    if (world.cell_at(pos).is_occupied()) return false;
+    if (!target_cleared && world.cell_at(pos).is_occupied()) return false;
     if (!is_adjacent_to_plant(pos)) return false;
     if (is_blocked_by_thorn(pos, world, id_)) return false;
+    return true;
+}
+
+void Plant::add_cell_entry(CellType type, const GridCoord& pos) {
+    PlantCell cell(type, pos);
+    cell.plant_id = id_;
+    add_cell_internal(cell);
+}
+
+bool Plant::remove_cell_entry(const GridCoord& pos) {
+    if (pos == primary_pos_ || !find_cell(pos)) return false;
+    remove_cell_internal(pos);
     return true;
 }
 
@@ -157,11 +174,14 @@ bool Plant::remove_cell(const GridCoord& pos, World& world) {
     PlantCell* cell = find_cell(pos);
     if (!cell) return false;
 
-    // Clear world grid reference and extinguish fire
+    // Clear world grid reference and extinguish fire, if the tile is still
+    // ours (never touch a tile another plant now owns)
     if (world.in_bounds(pos)) {
         WorldCell& wc = world.cell_at(pos);
-        wc.plant_id = 0;
-        wc.fire_ticks = 0;
+        if (wc.plant_id == id_ || wc.plant_id == 0) {
+            wc.plant_id = 0;
+            wc.fire_ticks = 0;
+        }
     }
 
     remove_cell_internal(pos);

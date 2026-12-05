@@ -1,0 +1,240 @@
+// Rules that make a tick independent of processing order (see the tick
+// description in simulation.hpp): placements judged against the state at the
+// start of the action phase, haustorium payouts in thief-id order, mate ties
+// to the lower id, and the statistics of the bit-sliced genetics.
+
+#include <catch2/catch_test_macros.hpp>
+#include "core/simulation.hpp"
+#include "core/reproduction.hpp"
+#include "core/brain_ops.hpp"
+#include "core/config.hpp"
+
+#include <array>
+#include <cmath>
+#include <vector>
+
+using namespace pbg;
+
+namespace {
+
+// Genome that places the given cells (type, dx, dy) in order and halts; the
+// next tick it jumps back and does the same again.
+std::vector<uint8_t> placer(std::initializer_list<std::array<int, 3>> cells) {
+    std::vector<uint8_t> g(1024, OP_HALT);
+    size_t ip = NUM_REGISTERS;
+    for (const auto& c : cells) {
+        g[ip++] = OP_PLACE_CELL;
+        g[ip++] = static_cast<uint8_t>(c[0]);
+        g[ip++] = static_cast<uint8_t>(static_cast<int8_t>(c[1]));
+        g[ip++] = static_cast<uint8_t>(static_cast<int8_t>(c[2]));
+    }
+    g[ip++] = OP_HALT;
+    g[ip++] = OP_JUMP;  // execution resumes here next tick
+    g[ip++] = NUM_REGISTERS;
+    g[ip++] = 0;
+    return g;
+}
+
+constexpr int kLeaf = static_cast<int>(CellType::SmallLeaf);
+constexpr int kRoot = static_cast<int>(CellType::FiberRoot);
+
+Plant* rich_plant(Simulation& sim, GridCoord pos, const std::vector<uint8_t>& genome) {
+    Plant* p = sim.add_plant(pos, genome);
+    REQUIRE(p != nullptr);
+    p->resources() = Resources{250.0f, 250.0f, 250.0f};
+    return p;
+}
+
+}  // namespace
+
+TEST_CASE("A plant cannot build onto a cell placed in the same tick", "[rules]") {
+    Simulation sim(40, 40, 1);
+    sim.set_thread_count(2);
+    rich_plant(sim, {20, 20}, placer({{kLeaf, 1, 0}, {kLeaf, 2, 0}}));
+
+    sim.advance_tick();
+    const Plant& p = sim.plants()[0];
+    REQUIRE(p.find_cell({21, 20}) != nullptr);
+    // (22,20) was not adjacent to the plant when the tick's actions started
+    REQUIRE(p.find_cell({22, 20}) == nullptr);
+    REQUIRE_FALSE(sim.world().cell_at(22, 20).is_occupied());
+
+    // Next tick it is adjacent, so the same program now places it
+    sim.advance_tick();
+    REQUIRE(sim.plants()[0].find_cell({22, 20}) != nullptr);
+    REQUIRE(sim.world().cell_at(22, 20).plant_id == sim.plants()[0].id());
+}
+
+TEST_CASE("The order of a plant's actions on different tiles does not matter", "[rules]") {
+    auto run = [](std::vector<uint8_t> genome) {
+        Simulation sim(40, 40, 3);
+        rich_plant(sim, {20, 20}, genome);
+        sim.advance_tick();
+        sim.advance_tick();
+        const Plant& p = sim.plants()[0];
+        std::vector<std::pair<int, int>> cells;
+        for (const auto& c : p.cells()) cells.push_back({c.position.x, c.position.y});
+        std::sort(cells.begin(), cells.end());
+        return std::make_tuple(cells, p.resources().energy, p.resources().water,
+                               p.resources().nutrients);
+    };
+    auto a = run(placer({{kLeaf, 1, 0}, {kRoot, -1, 0}, {kLeaf, 0, 1}, {kRoot, 5, 5}}));
+    auto b = run(placer({{kRoot, 5, 5}, {kLeaf, 0, 1}, {kRoot, -1, 0}, {kLeaf, 1, 0}}));
+    REQUIRE(std::get<0>(a) == std::get<0>(b));
+    REQUIRE(std::get<0>(a).size() == 4);  // primary + three adjacent cells
+    REQUIRE(std::get<1>(a) == std::get<1>(b));
+    REQUIRE(std::get<2>(a) == std::get<2>(b));
+    REQUIRE(std::get<3>(a) == std::get<3>(b));
+}
+
+TEST_CASE("Conflicting placements cancel and charge both plants", "[rules]") {
+    Simulation sim(40, 40, 1);
+    // Both plants target (20,20) from opposite sides
+    rich_plant(sim, {19, 20}, placer({{kLeaf, 1, 0}}));
+    rich_plant(sim, {21, 20}, placer({{kLeaf, -1, 0}}));
+    TickStats stats = sim.advance_tick();
+    REQUIRE(stats.placements_cancelled == 2);
+    REQUIRE_FALSE(sim.world().cell_at(20, 20).is_occupied());
+    REQUIRE(sim.plants()[0].cell_count() == 1);
+    REQUIRE(sim.plants()[1].cell_count() == 1);
+    // Both paid the leaf's build cost; their resources stay equal
+    REQUIRE(sim.plants()[0].resources().energy == sim.plants()[1].resources().energy);
+}
+
+TEST_CASE("Haustoria drain a poor victim in thief-id order", "[rules]") {
+    auto& cfg = get_config();
+    const float rate = cfg.haustorium_steal_rate;
+    std::vector<uint8_t> idle(1024, OP_HALT);
+
+    Simulation sim(30, 30, 1);
+    // Thieves either side of the victim's primary at (10,10). Look plants up
+    // after adding them all: adding can move earlier ones.
+    rich_plant(sim, {12, 10}, idle);
+    rich_plant(sim, {8, 10}, idle);
+    REQUIRE(sim.add_plant({10, 10}, idle) != nullptr);
+    Plant* t1 = sim.find_plant(1);
+    Plant* t2 = sim.find_plant(2);
+    Plant* victim = sim.find_plant(3);
+    REQUIRE(t1->place_cell(CellType::Haustorium, {11, 10}, sim.world()));
+    REQUIRE(t2->place_cell(CellType::Haustorium, {9, 10}, sim.world()));
+    t1->resources() = Resources{100.0f, 100.0f, 100.0f};
+    t2->resources() = Resources{100.0f, 100.0f, 100.0f};
+
+    // Give the victim less energy than two thieves can take. Upkeep charges
+    // the primary's maintenance before haustoria run.
+    const float maintenance = cfg.primary_costs.maintain_energy;
+    victim->resources() = Resources{maintenance + rate * 1.5f, 100.0f, 100.0f};
+
+    sim.advance_tick();
+    const Plant* a = sim.find_plant(1);
+    const Plant* b = sim.find_plant(2);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    // Same cells, same upkeep: the difference is what each one stole.
+    const float diff = a->resources().energy - b->resources().energy;
+    REQUIRE(diff > rate * 0.45f);   // the lower id got the full rate,
+    REQUIRE(diff < rate * 0.55f);   // the higher id the remaining half
+    REQUIRE(sim.find_plant(3)->resources().energy == 0.0f);
+}
+
+TEST_CASE("Equal mate scores go to the lower plant id", "[rules][reproduction]") {
+    auto& cfg = get_config();
+    const float saved_noise = cfg.mate_selection_noise;
+    cfg.mate_selection_noise = 0.0f;
+
+    World world(100, 100, 1);
+    auto with_anther = [&](uint64_t id, GridCoord pos) {
+        Plant p(id, pos, std::vector<uint8_t>(16, 0));
+        p.resources() = Resources{100.0f, 100.0f, 100.0f};
+        world.cell_at(pos).plant_id = id;
+        REQUIRE(p.place_cell(CellType::Anther, {pos.x, pos.y + 1}, world));
+        p.resources() = Resources{100.0f, 100.0f, 100.0f};
+        return p;
+    };
+    std::vector<Plant> plants;
+    plants.emplace_back(1, GridCoord{50, 50}, std::vector<uint8_t>(16, 0));
+    // Two identical candidates at the same distance; storage order reversed
+    plants.push_back(with_anther(9, {55, 50}));
+    plants.push_back(with_anther(4, {45, 50}));
+
+    MateSearchState search;
+    search.criteria.push_back({MATE_CRIT_ENERGY, 1});
+    REQUIRE(ReproductionSystem::select_mate(plants[0], plants, search, 0) == 4);
+
+    cfg.mate_selection_noise = saved_noise;
+}
+
+TEST_CASE("Recombination methods pick the mother at the documented rates", "[rules][reproduction]") {
+    const size_t n = 64 * 400;
+    std::vector<uint8_t> mother(n, 1), father(n, 2);
+    auto mother_share = [&](RecombinationMethod m) {
+        Rng rng(5);
+        auto r = ReproductionSystem::recombine_genomes(mother, mother, father, father, m, rng);
+        size_t from_mother = 0;
+        for (size_t i = 0; i < n; ++i) {
+            REQUIRE(r.active[i] != r.inactive[i]);  // one byte from each parent
+            if (r.active[i] == 1) ++from_mother;
+        }
+        return static_cast<double>(from_mother) / n;
+    };
+    REQUIRE(std::abs(mother_share(RecombinationMethod::Mother75) - 0.75) < 0.02);
+    REQUIRE(std::abs(mother_share(RecombinationMethod::Father75) - 0.25) < 0.02);
+    REQUIRE(std::abs(mother_share(RecombinationMethod::RandomMix) - 0.50) < 0.02);
+    REQUIRE(mother_share(RecombinationMethod::Alternating) == 0.5);
+}
+
+TEST_CASE("Each parent sends its active or inactive byte with equal odds", "[rules][reproduction]") {
+    const size_t n = 64 * 400;
+    std::vector<uint8_t> m_active(n, 10), m_inactive(n, 11), f_active(n, 20), f_inactive(n, 21);
+    Rng rng(6);
+    auto r = ReproductionSystem::recombine_genomes(m_active, m_inactive, f_active, f_inactive,
+                                                   RecombinationMethod::RandomMix, rng);
+    size_t m_active_sent = 0, f_active_sent = 0;
+    for (size_t i = 0; i < n; ++i) {
+        for (uint8_t b : {r.active[i], r.inactive[i]}) {
+            if (b == 10) ++m_active_sent;
+            if (b == 20) ++f_active_sent;
+        }
+    }
+    REQUIRE(std::abs(static_cast<double>(m_active_sent) / n - 0.5) < 0.02);
+    REQUIRE(std::abs(static_cast<double>(f_active_sent) / n - 0.5) < 0.02);
+}
+
+TEST_CASE("Point mutations hit bytes at the configured rate", "[rules][reproduction]") {
+    const size_t n = 200000;
+    for (float rate : {0.001f, 0.05f}) {
+        std::vector<uint8_t> genome(n, 0x5A), original = genome;
+        Rng rng(7);
+        ReproductionSystem::apply_mutations(genome, rate, rng);
+        size_t changed = 0;
+        for (size_t i = 0; i < n; ++i) changed += genome[i] != original[i];
+        // A mutated byte keeps its value 1/256 of the time; the block
+        // mutation adds at most mutation_block_max_size more.
+        const double expected = n * rate * 255.0 / 256.0;
+        const double sigma = std::sqrt(n * rate);
+        INFO("rate=" << rate << " changed=" << changed << " expected=" << expected);
+        REQUIRE(std::abs(changed - expected) < 5 * sigma + get_config().mutation_block_max_size);
+    }
+}
+
+TEST_CASE("Random streams are keyed, not shared", "[rules]") {
+    // Same key, same stream; any differing input, an unrelated stream.
+    Rng a(rng_key(1, 2, RngPurpose::Seed, 3, 4));
+    Rng b(rng_key(1, 2, RngPurpose::Seed, 3, 4));
+    for (int i = 0; i < 10; ++i) REQUIRE(a() == b());
+    const uint64_t base = rng_key(1, 2, RngPurpose::Seed, 3, 4);
+    REQUIRE(rng_key(0, 2, RngPurpose::Seed, 3, 4) != base);
+    REQUIRE(rng_key(1, 0, RngPurpose::Seed, 3, 4) != base);
+    REQUIRE(rng_key(1, 2, RngPurpose::Brain, 3, 4) != base);
+    REQUIRE(rng_key(1, 2, RngPurpose::Seed, 0, 4) != base);
+    REQUIRE(rng_key(1, 2, RngPurpose::Seed, 3, 0) != base);
+
+    // Uniform helpers stay in range
+    Rng r(9);
+    for (int i = 0; i < 10000; ++i) {
+        float u = r.uniform();
+        REQUIRE(u >= 0.0f);
+        REQUIRE(u < 1.0f);
+        REQUIRE(r.below(7) < 7u);
+    }
+}

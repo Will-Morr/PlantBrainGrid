@@ -28,7 +28,7 @@ World
 ├── width, height (configurable)
 ├── cells[width * height]
 ├── season_tick (current position in season cycle)
-├── rng (seeded random generator for determinism)
+├── seed (all simulation randomness is keyed from it; see rng.hpp)
 └── perlin generators for water/nutrients
 ```
 
@@ -99,7 +99,10 @@ Brain execution is parallelizable across all plants. Actions (cell placements, t
 1. Collect all placement/update queues
 2. Detect conflicts (multiple plants placing at same tile)
 3. **Conflicting placements cancel out** - none go through
-4. Apply non-conflicting actions atomically
+4. Judge every other placement against the state at the start of the action phase (adjacency, occupancy, thorn blocking), so a plant cannot build onto a cell it placed in the same tick
+5. Apply the accepted actions together
+
+See [Tick pipeline and threading](#tick-pipeline-and-threading) for how every phase runs in parallel.
 
 **Error Handling (Non-Fatal):**
 - **Out-of-bounds memory access**: Incurs resource penalty (configurable energy cost), returns 0 for reads, ignores writes
@@ -367,14 +370,34 @@ All state must be serializable to binary format. Loading a state with the same R
 1. **Grid Access**: Use flat array with `index = y * width + x`
 2. **Plant Cell Lookup**: Each plant maintains cell list; world grid has back-pointers
 3. **Brain Execution**: Limit instructions per tick (configurable, default 1000)
-4. **Parallel Brain Execution**:
-   - All plant brains execute independently in parallel
-   - Each brain builds a queue of actions (placements, toggles, removals)
-   - After all brains complete, action queues are merged
-   - Conflicting placements (same tile) cancel out entirely
-   - Non-conflicting actions applied atomically
+4. **Parallel tick**: every phase runs on a persistent thread pool; see below.
 5. **Memory**: Avoid allocations in hot loop; pre-allocate pools
 6. **Visualization**: Only render visible tiles; use spatial culling
+
+### Tick pipeline and threading
+
+`Simulation::advance_tick` (`src/core/simulation.cpp`) runs these phases in order. Each one either touches only one plant's own state, or reads a snapshot and then commits changes grouped by the tile or plant they belong to, in a fixed order. Results are bit-identical for any thread count (`Simulation::set_thread_count`), which `tests/cpp/test_determinism.cpp` checks every tick.
+
+| Phase | Parallel over | Notes |
+|---|---|---|
+| World update | — | Seasons rewrite light only when it changes; fire visits only burning cells |
+| Fire damage | — | Cells whose fire burned out this tick |
+| Upkeep | plants | Primary check, resource income and maintenance, starvation |
+| Brains | plants | Queue actions; `RANDOMIZE` uses the plant's own stream |
+| Mate selection | launching plants | `MateIndex` buckets anther-bearing plants by position (32-cell buckets) |
+| Seed creation | plants | Toggles, seeds, ageing; a mother only reads her mate's genome |
+| Old age | plants | A plant only removes its own cells |
+| Apply actions | target tiles, then plants | Decide each tile from the snapshot; commit grid writes, then plant effects sorted by (plant, tile) |
+| Thorns | attackers, then victims | Hits found from current state, applied per victim |
+| Haustoria | thieves, victims, thieves | Victims pay thieves in thief-id order from what they had; thieves then collect |
+| Seeds | seeds | Flight in parallel; germination in launch order (first seed on a free tile wins) |
+| Bookkeeping | — | Remove dead plants, auto-spawn, callbacks |
+
+**Randomness** (`src/core/rng.hpp`): there is no shared generator. Every draw comes from a SplitMix64 stream keyed by `(world seed, tick, purpose, entity...)`: brains by plant id, mate-score noise by (mother, candidate), seed genetics by (mother, launch index), auto-spawn by attempt. Nothing depends on the order entities are visited in.
+
+**Plants** are stored in ascending id order (ids are never reused), so `find_plant` is a binary search and "storage order" and "id order" are the same thing. Ties are broken by lower id.
+
+`ThreadPool` (`src/core/thread_pool.hpp`) hands out fixed-size chunks of an index range. A loop that emits variable-length output writes one buffer per chunk, and buffers are concatenated in chunk order, so the merged result does not depend on which thread ran which chunk.
 
 ---
 

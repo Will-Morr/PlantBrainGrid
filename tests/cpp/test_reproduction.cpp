@@ -18,7 +18,7 @@ static Plant make_test_plant(uint64_t id, const GridCoord& pos) {
 }
 
 TEST_CASE("Genome recombination", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
 
     // Set both active and inactive to same value per parent so the
     // random active/inactive pick doesn't affect these method-focused tests.
@@ -144,23 +144,37 @@ TEST_CASE("Genome recombination", "[reproduction]") {
 }
 
 TEST_CASE("Mutation application", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
 
     SECTION("Zero mutation rate still applies one block mutation") {
-        // Per-byte mutations are suppressed, but a block mutation always fires.
-        std::vector<uint8_t> genome(100, 42);
-        std::vector<uint8_t> original = genome;
+        // Per-byte mutations are suppressed, but a block mutation always
+        // fires: either random bytes or a copy from elsewhere in the genome.
+        // Either way the changed bytes form one block of at most
+        // mutation_block_max_size bytes. (A copy onto itself, or random bytes
+        // equal to the old ones, can leave the genome unchanged, so check over
+        // many seeds.)
+        const auto& cfg = get_config();
+        std::vector<uint8_t> original(100);
+        for (size_t i = 0; i < original.size(); ++i) original[i] = static_cast<uint8_t>(i * 7);
 
-        ReproductionSystem::apply_mutations(genome, 0.0f, rng);
+        int changed_runs = 0;
+        for (uint64_t k = 0; k < 50; ++k) {
+            Rng r(k);
+            std::vector<uint8_t> genome = original;
+            ReproductionSystem::apply_mutations(genome, 0.0f, r);
 
-        // The block mutation must have changed at least one byte
-        REQUIRE(genome != original);
-        // But not all bytes should have changed (block << whole genome)
-        int unchanged = 0;
-        for (size_t i = 0; i < genome.size(); ++i) {
-            if (genome[i] == original[i]) ++unchanged;
+            size_t first = genome.size(), last = 0;
+            for (size_t i = 0; i < genome.size(); ++i) {
+                if (genome[i] != original[i]) {
+                    first = std::min(first, i);
+                    last = i;
+                }
+            }
+            if (first == genome.size()) continue;
+            ++changed_runs;
+            REQUIRE(last - first + 1 <= cfg.mutation_block_max_size);
         }
-        REQUIRE(unchanged > 0);
+        REQUIRE(changed_runs >= 45);
     }
 
     SECTION("High mutation rate changes genome") {
@@ -190,6 +204,7 @@ TEST_CASE("Mutation application", "[reproduction]") {
 }
 
 TEST_CASE("Seed creation", "[reproduction]") {
+    Rng rng(42);
     World world(100, 100, 42);
     auto mother = make_test_plant(1, {50, 50});
     auto father = make_test_plant(2, {60, 60});
@@ -207,7 +222,7 @@ TEST_CASE("Seed creation", "[reproduction]") {
 
         float initial_energy = mother.resources().energy;
 
-        auto seed = ReproductionSystem::create_seed(mother, father, params, world.rng());
+        auto seed = ReproductionSystem::create_seed(mother, father, params, rng);
 
         REQUIRE(seed.has_value());
         REQUIRE(mother.resources().energy < initial_energy);
@@ -223,7 +238,7 @@ TEST_CASE("Seed creation", "[reproduction]") {
         params.launch_power = 10;
         params.recomb_method = RecombinationMethod::RandomMix;
 
-        auto seed = ReproductionSystem::create_seed(mother, father, params, world.rng());
+        auto seed = ReproductionSystem::create_seed(mother, father, params, rng);
 
         // create_seed always produces a seed; costs are clamped to available resources
         REQUIRE(seed.has_value());
@@ -313,7 +328,7 @@ static Plant make_plant_with_anther(uint64_t id, const GridCoord& pos, World& wo
 }
 
 TEST_CASE("Mate selection", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
 
     SECTION("Selects mate within distance") {
         World world(200, 200, 42);
@@ -331,7 +346,7 @@ TEST_CASE("Mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         // Should select candidate1 (within range), not candidate2 (out of range)
         REQUIRE(selected == 2);
@@ -348,7 +363,7 @@ TEST_CASE("Mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         REQUIRE(selected == 0);
     }
@@ -369,7 +384,7 @@ TEST_CASE("Mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_DISTANCE, 10});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         REQUIRE(selected == 2);  // Should select closer mate
     }
@@ -396,7 +411,7 @@ TEST_CASE("Mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         // Closer plant selected purely due to default distance bias
         REQUIRE(selected == 2);
@@ -407,7 +422,7 @@ TEST_CASE("Mate selection", "[reproduction]") {
 }
 
 TEST_CASE("Anther gate in mate selection", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
 
     SECTION("Plant without anther cannot be selected as mate") {
         auto mother = make_test_plant(1, {50, 50});
@@ -422,7 +437,7 @@ TEST_CASE("Anther gate in mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         REQUIRE(selected == 0);  // No eligible mate
     }
@@ -446,7 +461,7 @@ TEST_CASE("Anther gate in mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         REQUIRE(selected == 2);  // Selects the plant with anther
     }
@@ -470,7 +485,7 @@ TEST_CASE("Anther gate in mate selection", "[reproduction]") {
         search.criteria.push_back({MATE_CRIT_SIZE, 1});
 
         uint64_t selected = ReproductionSystem::select_mate(
-            all_plants[0], all_plants, search, rng);
+            all_plants[0], all_plants, search, /*noise_key=*/42);
 
         REQUIRE(selected == 0);  // Disabled anther doesn't count
     }
@@ -509,9 +524,9 @@ TEST_CASE("MATE_BY_CELL_COUNT selects by cell type count", "[reproduction]") {
     search.criteria.push_back({MATE_CRIT_CELL_COUNT, 10,
                                 static_cast<uint8_t>(CellType::SmallLeaf), 3});
 
-    std::mt19937_64 rng(42);
+    Rng rng(42);
     uint64_t selected = ReproductionSystem::select_mate(
-        all_plants[0], all_plants, search, rng);
+        all_plants[0], all_plants, search, /*noise_key=*/42);
 
     REQUIRE(selected == 2);  // candidate with matching leaf count wins
 
@@ -520,7 +535,7 @@ TEST_CASE("MATE_BY_CELL_COUNT selects by cell type count", "[reproduction]") {
 }
 
 TEST_CASE("Landing position calculation", "[reproduction]") {
-    std::mt19937_64 rng(42);
+    Rng rng(42);
     GridCoord launch{50, 50};
 
     SECTION("Exact mode respects direction") {
@@ -557,8 +572,8 @@ TEST_CASE("Landing position calculation", "[reproduction]") {
 
 TEST_CASE("Indexed mate selection matches the linear scan", "[reproduction][mate_index]") {
     // Scatter plants over a world, about half with an anther (some disabled,
-    // some dead), and check that every mother picks the same mate, with the
-    // same random draws, through the index as through select_mate.
+    // some dead), and check that every mother picks the same mate through the
+    // index as through select_mate.
     World world(300, 300, 7);
     std::mt19937_64 layout(99);
     std::vector<Plant> plants;
@@ -584,12 +599,10 @@ TEST_CASE("Indexed mate selection matches the linear scan", "[reproduction][mate
         search.max_distance = static_cast<float>(layout() % 256);
         search.criteria.push_back({MATE_CRIT_ENERGY, static_cast<uint8_t>(layout() % 4)});
 
-        std::mt19937_64 rng_a(m), rng_b(m);
-        uint64_t linear = ReproductionSystem::select_mate(plants[m], plants, search, rng_a);
+        uint64_t linear = ReproductionSystem::select_mate(plants[m], plants, search, m);
         uint64_t indexed = ReproductionSystem::select_mate_indexed(
-            plants[m], plants, index, search, rng_b, scratch);
+            plants[m], plants, index, search, m, scratch);
         REQUIRE(linear == indexed);
-        REQUIRE(rng_a() == rng_b());  // same number of draws
         if (linear != 0) ++found;
     }
     REQUIRE(found > 0);

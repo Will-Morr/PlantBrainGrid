@@ -4,7 +4,7 @@
 #include <vector>
 #include <cstdint>
 #include <optional>
-#include <random>
+#include "core/rng.hpp"
 
 namespace pbg {
 
@@ -82,7 +82,7 @@ public:
     // Memory access (active brain)
     uint8_t read(uint16_t addr) const;
     void write(uint16_t addr, uint8_t value);
-    void randomize_range(uint16_t start, uint16_t length, std::mt19937_64& rng);
+    void randomize_range(uint16_t start, uint16_t length, Rng& rng);
 
     // Active memory inspection
     const std::vector<uint8_t>& memory() const { return memory_; }
@@ -104,9 +104,9 @@ public:
 
     // Execute one tick of brain logic
     // Returns queued actions and modifies plant resources on errors.
-    // rng is used for the RANDOMIZE instruction; pass a per-plant RNG for
-    // thread-safe parallel execution.
-    std::vector<QueuedAction> execute_tick(Plant& plant, const World& world, std::mt19937_64& rng);
+    // rng is used for the RANDOMIZE instruction; the simulation passes a
+    // stream keyed by (tick, plant id), so brains can run in parallel.
+    std::vector<QueuedAction> execute_tick(Plant& plant, const World& world, Rng& rng);
 
     // Execution trace for debugging/visualization
     void enable_tracing(bool enable) { trace_enabled_ = enable; }
@@ -141,7 +141,7 @@ private:
     uint16_t resolve_address(uint16_t addr);
 
     // Execute a single instruction, returns true if should continue
-    bool execute_instruction(Plant& plant, const World& world, std::mt19937_64& rng, std::vector<QueuedAction>& actions);
+    bool execute_instruction(Plant& plant, const World& world, Rng& rng, std::vector<QueuedAction>& actions);
 
     // Read argument bytes from memory (advances ip)
     uint8_t read_arg();
