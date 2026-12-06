@@ -1417,6 +1417,130 @@ def _runs(mask):
 
 
 # ---------------------------------------------------------------------------
+# Run history from checkpoints: plant ages over the whole run
+# ---------------------------------------------------------------------------
+
+AGE_BIN = 50  # ticks per age bin in the lifespan heatmap
+
+
+
+def max_plant_age() -> int:
+    sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
+    import _plantbraingrid as pbg
+    return pbg.get_config().max_plant_age
+
+
+def checkpoint_age_history(run_dir: str) -> dict:
+    """{tick: {"hist": plants per AGE_BIN-tick age bin, "median": ..., "p90": ...}}
+    for every checkpoint of a big_sim.sh run. Cached in
+    analysis/age_history.json, so only new checkpoints are read."""
+    sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
+    import _plantbraingrid as pbg
+    import time
+    cache_path = os.path.join(run_dir, "analysis", "age_history.json")
+    cache = {}
+    if os.path.exists(cache_path):
+        with open(cache_path) as f:
+            cache = json.load(f)
+    backup_dir = os.path.join(run_dir, "sim_backup")
+    names = sorted(n for n in os.listdir(backup_dir) if not n.startswith("."))
+    changed = False
+    for n in names:
+        path = os.path.join(backup_dir, n)
+        if n in cache or time.time() - os.path.getmtime(path) < 10:  # may be mid-write
+            continue
+        try:
+            sim, _ = load_snapshot(path)
+        except Exception as e:  # noqa: BLE001 — skip unreadable checkpoints
+            print(f"[WARN] Skipping {path}: {e}")
+            continue
+        ages = np.array([p.age() for p in sim.plants()], dtype=np.int64)
+        hist = np.bincount(ages // AGE_BIN) if len(ages) else np.zeros(1, dtype=np.int64)
+        cache[n] = {"hist": hist.tolist(),
+                    "median": float(np.median(ages)) if len(ages) else 0.0,
+                    "p90": float(np.percentile(ages, 90)) if len(ages) else 0.0}
+        changed = True
+    if changed:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(cache_path, "w") as f:
+            json.dump(cache, f)
+    return {int(k): v for k, v in cache.items()}
+
+
+def replay_death_ages(run_dir: str, min_age: int = 100) -> dict:
+    """{start tick: median age at death of plants that died aged min_age+ during
+    that checkpoint's replay} for every replay already logged for the run."""
+    out = {}
+    adir = os.path.join(run_dir, "analysis")
+    if not os.path.isdir(adir):
+        return out
+    for n in sorted(os.listdir(adir)):
+        path = os.path.join(adir, n, "logs", "plant_events.parquet")
+        if not n.isdigit() or not os.path.exists(path):
+            continue
+        e = pq.read_table(path, columns=["event", "age"]).to_pydict()
+        ages = [a for ev, a in zip(e["event"], e["age"]) if ev == "death" and a >= min_age]
+        if ages:
+            out[int(n)] = float(np.median(ages))
+    return out
+
+
+def plot_lifespan_heatmap(history: dict, death_ages: dict, img_dir: str, mark_tick=None,
+                          columns: int = 60) -> str:
+    """Ages of living plants over the run: tick across, age up, colour = share
+    of plants at that age (log scale). Checkpoints are pooled into about
+    `columns` windows, which averages out where in the season each one fell."""
+    from matplotlib.colors import LogNorm
+    ticks = sorted(history)
+    if len(ticks) < 2:
+        return ""
+    per = max(1, len(ticks) // columns)
+    groups = [ticks[i:i + per] for i in range(0, len(ticks), per)]
+    n_bins = max(len(history[t]["hist"]) for t in ticks)
+    H = np.zeros((n_bins, len(groups)))
+    for j, g in enumerate(groups):
+        for t in g:
+            h = history[t]["hist"]
+            H[:len(h), j] += h
+    totals = H.sum(axis=0)
+    share = H / np.maximum(totals, 1)
+    centres = [np.mean(g) for g in groups]
+
+    def pct(col, q):
+        c = np.cumsum(col)
+        return (np.searchsorted(c, q * c[-1]) + 0.5) * AGE_BIN if c[-1] else 0
+
+    width = (groups[0][-1] - groups[0][0]) + (ticks[1] - ticks[0])
+    fig, ax = plt.subplots(figsize=(10, 4))
+    im = ax.imshow(np.where(share > 0, share, np.nan), origin="lower", aspect="auto",
+                   cmap="magma", norm=LogNorm(vmin=1e-4, vmax=max(share.max(), 1e-3)),
+                   extent=[centres[0] - width / 2, centres[-1] + width / 2, 0, n_bins * AGE_BIN],
+                   interpolation="nearest")
+    ax.plot(centres, [pct(H[:, j], 0.5) for j in range(len(groups))], color="#4fc3f7",
+            linewidth=1.2, label="median age of living plants")
+    ax.plot(centres, [pct(H[:, j], 0.9) for j in range(len(groups))], color="#4fc3f7",
+            linewidth=0.9, linestyle="--", label="90th percentile")
+    if death_ages:
+        dt = sorted(death_ages)
+        ax.scatter(dt, [death_ages[t] for t in dt], color="#aed581", s=24, zorder=3,
+                   edgecolors="black", linewidths=0.5,
+                   label="median age at death, plants that lived 100+ ticks (replays)")
+    if mark_tick is not None:
+        ax.axvline(mark_tick, color="white", linestyle=":", linewidth=0.8)
+    ax.set_xlabel("Tick")
+    ax.set_ylabel("Age (ticks)")
+    ax.set_facecolor("black")
+    ax.set_title(f"Plant ages over the run ({len(ticks)} checkpoints, {per} pooled per column)",
+                 fontsize=10)
+    ax.legend(fontsize=7, loc="upper left", framealpha=0.6)
+    fig.colorbar(im, ax=ax, label="share of plants (log scale)", pad=0.01)
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "lifespan_history.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/lifespan_history.png"
+
+
+# ---------------------------------------------------------------------------
 # --run: pick a run's checkpoint and replay it with logging
 # ---------------------------------------------------------------------------
 
@@ -1506,6 +1630,7 @@ def main():
     args = parser.parse_args()
 
     out_dir = args.output
+    run_dir = os.path.abspath(args.run) if args.run else None
     if args.run:
         log_dir, snap, sim_log, run_out = prepare_run(os.path.abspath(args.run),
                                                       args.snapshot_tick, args.replay_ticks)
@@ -1645,6 +1770,23 @@ def main():
             md("## Population Over the Whole Run")
             md()
             md(f"![Run history]({hist_img})")
+            md()
+    if run_dir and os.path.isdir(os.path.join(run_dir, "sim_backup")):
+        print("Reading plant ages from every checkpoint...")
+        history = checkpoint_age_history(run_dir)
+        life_img = plot_lifespan_heatmap(history, replay_death_ages(run_dir), img_dir,
+                                         mark_tick=snap_stats["tick"] if snap_stats else None)
+        if life_img:
+            md("## Lifespan Over the Whole Run")
+            md()
+            md("Ages of the plants alive at the checkpoints (every "
+               f"{sorted(history)[1] - sorted(history)[0]:,} ticks), neighbouring checkpoints "
+               "pooled so the seasons average out. The band along the bottom is "
+               "seedlings; the upper band shows how long established plants live (they die of "
+               f"old age at {max_plant_age():,} ticks). Dots are the median age at death of "
+               "plants that lived 100+ ticks, from each replay analysed so far.")
+            md()
+            md(f"![Lifespan history]({life_img})")
             md()
     pop_img = plot_population(tick_stats, img_dir, metadata=metadata)
     md("## Population During the Replay Window")
