@@ -232,7 +232,7 @@ float ReproductionSystem::get_criterion_value(const MateCandidate& candidate, co
             return std::min(255.0f, candidate.resources.nutrients * cfg.resource_sense_scale);
         case MATE_CRIT_CELL_COUNT: {
             // Count cells of the requested type; score peaks when count == target
-            CellType target_type = static_cast<CellType>(criterion.param1 % 10);
+            CellType target_type = static_cast<CellType>(criterion.param1 % kNumCellTypes);
             size_t count = 0;
             for (const auto& cell : plant.cells()) {
                 if (cell.type == target_type) ++count;

@@ -65,6 +65,10 @@ enum class CellType : uint8_t {
     Haustorium = 13
 };
 
+// Brains name a cell type with a byte, taken modulo this (PLACE_CELL,
+// MATE_BY_CELL_COUNT)
+constexpr uint8_t kNumCellTypes = static_cast<uint8_t>(CellType::Haustorium) + 1;
+
 inline bool is_valid_placeable_cell(CellType type) {
     return type != CellType::Empty && type != CellType::Primary;
 }

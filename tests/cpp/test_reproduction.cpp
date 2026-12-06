@@ -564,6 +564,44 @@ TEST_CASE("MATE_BY_CELL_COUNT selects by cell type count", "[reproduction]") {
     cfg.mate_selection_noise = orig_noise;
 }
 
+TEST_CASE("MATE_BY_CELL_COUNT can target every cell type", "[reproduction]") {
+    // The type byte maps to a cell type as in PLACE_CELL (byte % 14), so
+    // types 10-13 (stores, Haustorium) can be targeted; 27 = 13 + 14.
+    auto& cfg = get_config();
+    float orig_bias  = cfg.mate_distance_bias;
+    float orig_noise = cfg.mate_selection_noise;
+    cfg.mate_distance_bias  = 0.0f;
+    cfg.mate_selection_noise = 0.0f;
+
+    for (uint8_t type_byte : {uint8_t{13}, uint8_t{27}}) {
+        World world(200, 200, 42);
+        auto mother = make_test_plant(1, {50, 50});
+        // Candidate 2 has no Haustorium. Equal scores go to the lower id, so
+        // it wins unless the Haustorium count is what's actually compared.
+        auto other = make_plant_with_anther(2, {40, 50}, world);
+        // Candidate 3 has exactly the target of 2 Haustoria
+        auto match = make_plant_with_anther(3, {60, 50}, world);
+        match.place_cell(CellType::Haustorium, {60, 51}, world);
+        match.place_cell(CellType::Haustorium, {60, 49}, world);
+        REQUIRE(match.cell_count() == 4);
+
+        std::vector<Plant> all_plants;
+        all_plants.push_back(std::move(mother));
+        all_plants.push_back(std::move(other));
+        all_plants.push_back(std::move(match));
+
+        MateSearchState search;
+        search.max_distance = 50.0f;
+        search.criteria.push_back({MATE_CRIT_CELL_COUNT, 10, type_byte, 2});
+
+        INFO("type byte " << int(type_byte));
+        REQUIRE(ReproductionSystem::select_mate(all_plants[0], all_plants, search, 42) == 3);
+    }
+
+    cfg.mate_distance_bias  = orig_bias;
+    cfg.mate_selection_noise = orig_noise;
+}
+
 TEST_CASE("Landing position calculation", "[reproduction]") {
     Rng rng(42);
     GridCoord launch{50, 50};

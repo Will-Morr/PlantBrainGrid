@@ -646,7 +646,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             int8_t dx = read_offset_arg<Trace>();
             int8_t dy = read_offset_arg<Trace>();
 
-            CellType type = static_cast<CellType>(type_byte % 14);
+            CellType type = static_cast<CellType>(type_byte % kNumCellTypes);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             QueuedAction action;
