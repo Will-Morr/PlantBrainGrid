@@ -40,7 +40,7 @@ else
 fi
 source "$ROOT/venv/bin/activate"
 
-# Separate release build dir so setup.sh's Debug/Release switching never forces a full rebuild
+# Own release build dir, so it never reconfigures setup.sh's build/ or build-python/
 if [[ ! -f "$ROOT/build-sim/CMakeCache.txt" ]]; then
     cmake -S "$ROOT" -B "$ROOT/build-sim" -DCMAKE_BUILD_TYPE=Release -DBUILD_PYTHON_BINDINGS=ON \
         -DBUILD_TESTS=OFF -DPython3_EXECUTABLE="$(command -v python3)" -Wno-dev > "$RUN/build.log" 2>&1

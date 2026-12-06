@@ -570,8 +570,14 @@ TEST_CASE("Reproducer colonises world", "[simulation]") {
     plant->resources().water     = 300.0f;
     plant->resources().nutrients = 200.0f;
 
-    sim.run(10000);
-
+    // Stop as soon as the colony is established (about 1800 ticks); running
+    // on would only simulate a large population for no extra coverage.
+    uint64_t ticks = 0;
+    while (sim.plants().size() < 50 && ticks < 10000) {
+        sim.advance_tick();
+        ++ticks;
+    }
+    INFO("ticks run: " << ticks);
     REQUIRE(sim.plants().size() >= 50);
 }
 

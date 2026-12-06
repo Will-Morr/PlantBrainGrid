@@ -16,8 +16,12 @@ mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Debug -DBUILD_PYTHON_BINDINGS=OFF
 make -j$(nproc)
 
-# Run all C++ tests
-ctest --output-on-failure
+# Run all C++ tests (in parallel; a few seconds)
+ctest --output-on-failure -j$(nproc)
+
+# Slow, exhaustive variants hidden from the default run ([.][slow]); run them
+# after changing the brain VM or loop skipping
+./plantbraingrid_tests "[slow]"
 
 # Determinism and thread-count invariance
 ./plantbraingrid_tests "[determinism],[threads],[rules]"
@@ -28,9 +32,10 @@ ctest --output-on-failure
 ./plantbraingrid_tests "[plant]"
 ./plantbraingrid_tests "[perlin]"
 
-# Build with Python bindings (requires python3-dev)
-cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_PYTHON_BINDINGS=ON
-make -j$(nproc)
+# Build with Python bindings (requires python3-dev), in its own directory so
+# it never reconfigures build/. ./setup.sh --test does both builds and suites.
+cmake -S .. -B ../build-python -DCMAKE_BUILD_TYPE=Release -DBUILD_PYTHON_BINDINGS=ON -DBUILD_TESTS=OFF
+make -C ../build-python -j$(nproc) _plantbraingrid
 pip install -e ..
 
 # Run Python tests (when bindings available)

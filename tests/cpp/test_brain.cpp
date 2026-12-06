@@ -770,13 +770,16 @@ TEST_CASE("Loops with effects run in full", "[brain][loops]") {
     }
 }
 
-TEST_CASE("Loop skipping never changes what a brain does (random genomes)", "[brain][loops]") {
-    std::mt19937_64 gen(2024);
+namespace {
+
+// Runs random genomes with and without loop skipping and requires identical
+// results. Half the genomes are biased toward control flow so loops are common.
+void check_random_genomes_loop_skipping(uint64_t seed, int count) {
+    std::mt19937_64 gen(seed);
     uint64_t skipped_total = 0;
-    for (int i = 0; i < 3000; ++i) {
+    for (int i = 0; i < count; ++i) {
         std::vector<uint8_t> g(1024);
         for (auto& b : g) b = static_cast<uint8_t>(gen());
-        // Bias half the genomes toward control flow so loops are common
         if (i % 2) {
             for (size_t k = 0; k < g.size(); k += 3) {
                 if (gen() % 2) g[k] = static_cast<uint8_t>(gen() % 0x0B);
@@ -784,9 +787,22 @@ TEST_CASE("Loop skipping never changes what a brain does (random genomes)", "[br
         }
         auto fast = run_brain(g, false, 4, i);
         auto full = run_brain(g, true, 4, i);
-        INFO("genome " << i);
+        INFO("seed " << seed << " genome " << i);
         require_same(fast, full);
         skipped_total += fast.skipped;
     }
     REQUIRE(skipped_total > 0);
+}
+
+}  // namespace
+
+TEST_CASE("Loop skipping never changes what a brain does (random genomes)", "[brain][loops]") {
+    check_random_genomes_loop_skipping(2024, 300);
+}
+
+// Ten times as many genomes. Hidden from the default run; run it after
+// changing the brain VM or loop skipping: ./plantbraingrid_tests "[slow]"
+TEST_CASE("Loop skipping never changes what a brain does (many random genomes)",
+          "[.][slow][brain][loops]") {
+    check_random_genomes_loop_skipping(2024, 3000);
 }

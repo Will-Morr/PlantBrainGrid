@@ -133,7 +133,7 @@ python -m plantbraingrid --auto-spawn --seed 42
 
 ```bash
 cd build
-ctest --output-on-failure         # Run all tests
+ctest --output-on-failure -j$(nproc)  # Run all tests
 ./plantbraingrid_tests "[brain]"  # Brain VM tests only
 ./plantbraingrid_tests "[world]"  # World grid tests only
 ./plantbraingrid_tests "[plant]"  # Plant tests only

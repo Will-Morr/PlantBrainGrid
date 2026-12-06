@@ -27,7 +27,7 @@ step()  { echo -e "\n${BOLD}━━━  $*  ━━━${RESET}"; }
 # ─── Incremental build helpers ────────────────────────────────────────────────
 # run_cmake_if_needed STAMP ARGS...
 #   Runs cmake ARGS only when needed:
-#     - build/CMakeCache.txt is missing
+#     - CMakeCache.txt (next to STAMP) is missing or newer than STAMP
 #     - STAMP is missing or its stored args-hash differs from current args
 #     - Any CMakeLists.txt or .cmake file is newer than STAMP
 #   On success, writes the args-hash to STAMP.
@@ -37,16 +37,20 @@ run_cmake_if_needed() {
     args_hash=$(printf '%s\0' "$@" | md5sum | cut -d' ' -f1)
 
     local need=0
-    [[ ! -f "$SCRIPT_DIR/build/CMakeCache.txt" ]] && need=1
+    [[ ! -f "$(dirname "$stamp")/CMakeCache.txt" ]] && need=1
     [[ $need -eq 0 && ! -f "$stamp" ]]            && need=1
     [[ $need -eq 0 && "$(cat "$stamp" 2>/dev/null)" != "$args_hash" ]] && need=1
+    # Someone else configured this tree since (e.g. an older setup.sh that
+    # shared build/ between the C++ and Python builds)
+    [[ $need -eq 0 && "$(dirname "$stamp")/CMakeCache.txt" -nt "$stamp" ]] && need=1
 
     if [[ $need -eq 0 ]]; then
         while IFS= read -r f; do
             if [[ "$f" -nt "$stamp" ]]; then need=1; break; fi
         done < <(find "$SCRIPT_DIR" \
                      \( -name "CMakeLists.txt" -o -name "*.cmake" \) \
-                     -not -path "$SCRIPT_DIR/build/*" 2>/dev/null)
+                     -not -path "$SCRIPT_DIR/build/*" \
+                     -not -path "$SCRIPT_DIR/build-*/*" 2>/dev/null)
     fi
 
     if [[ $need -eq 0 ]]; then
@@ -94,14 +98,16 @@ done
 # ─── Clean ───────────────────────────────────────────────────────────────────
 if [[ $CLEAN -eq 1 ]]; then
     step "Cleaning build artefacts"
-    rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/venv"
+    rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/build-python" "$SCRIPT_DIR/venv"
     rm -f  "$SCRIPT_DIR"/_plantbraingrid*.so
     rm -f  "$SCRIPT_DIR/src/python/plantbraingrid/"_plantbraingrid*.so
     ok "Clean complete"
 fi
 
+# The C++ tests (Debug) and the Python bindings (Release) build in separate
+# directories, so neither reconfigures and recompiles the other's tree.
 STAMP_CPP="$SCRIPT_DIR/build/.stamp_cpp"
-STAMP_PYTHON="$SCRIPT_DIR/build/.stamp_python"
+STAMP_PYTHON="$SCRIPT_DIR/build-python/.stamp_python"
 
 # ─── 1. Prerequisites ─────────────────────────────────────────────────────────
 step "Checking prerequisites"
@@ -142,7 +148,7 @@ ok "C++ build complete"
 
 if [[ $RUN_TESTS -eq 1 ]]; then
     step "Running C++ tests"
-    ctest --output-on-failure
+    ctest --output-on-failure -j"$(nproc)"
     ok "All C++ tests passed"
 fi
 
@@ -264,8 +270,8 @@ fi
 # ─── 5. Python bindings ───────────────────────────────────────────────────────
 step "Building Python bindings (_plantbraingrid)"
 
-mkdir -p "$SCRIPT_DIR/build"
-cd "$SCRIPT_DIR/build"
+mkdir -p "$SCRIPT_DIR/build-python"
+cd "$SCRIPT_DIR/build-python"
 
 run_cmake_if_needed "$STAMP_PYTHON" .. \
     -DCMAKE_BUILD_TYPE=Release \
@@ -310,7 +316,7 @@ if [[ $INSTALL_RAYLIB -eq 1 ]]; then
     echo
 fi
 echo "Run tests (or re-run setup with --test):"
-echo "  C++:    cd build && ctest --output-on-failure"
+echo "  C++:    cd build && ctest --output-on-failure -j\$(nproc)"
 echo "  Python: PYTHONPATH=$SCRIPT_DIR:$SCRIPT_DIR/src/python $VENV/bin/pytest tests/python/ -v"
 echo
 echo "Assemble a brain:"

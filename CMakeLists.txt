@@ -72,6 +72,12 @@ if(BUILD_PYTHON_BINDINGS)
             FetchContent_MakeAvailable(pybind11)
         endif()
 
+        # pybind11 enables LTO for Release modules unless this is set. The core
+        # library is not built with LTO, so it would only optimise the binding
+        # glue, yet it re-optimises that glue on every relink (~15 s per edit).
+        if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+            set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+        endif()
         pybind11_add_module(_plantbraingrid src/bindings/module.cpp)
         target_link_libraries(_plantbraingrid PRIVATE plantbraingrid_core)
         # Add parent of Python include dir for multi-arch pyconfig.h support
