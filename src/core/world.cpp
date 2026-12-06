@@ -1,6 +1,7 @@
 #include "core/world.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace pbg {
@@ -54,6 +55,7 @@ const WorldCell& World::cell_at(const GridCoord& coord) const {
 
 void World::initialize_terrain() {
     const auto& cfg = get_config();
+    float raw_water_min = std::numeric_limits<float>::max();
 
     for (uint32_t y = 0; y < height_; ++y) {
         for (uint32_t x = 0; x < width_; ++x) {
@@ -66,11 +68,7 @@ void World::initialize_terrain() {
                 cfg.water_base,
                 cfg.water_amplitude
             );
-            
-            // Set minimum water level
-            if (cell.water_level < cfg.water_min) {
-                cell.water_level = cfg.water_min;
-            }
+            raw_water_min = std::min(raw_water_min, cell.water_level);
 
             cell.nutrient_level = nutrient_perlin_.scaled_noise(
                 static_cast<float>(x),
@@ -80,12 +78,22 @@ void World::initialize_terrain() {
                 cfg.nutrient_amplitude
             );
 
-            // Clamp to non-negative values
-            cell.water_level = std::max(0.0f, cell.water_level);
+            // Clamp to non-negative values (water is rescaled below instead)
             cell.nutrient_level = std::max(0.0f, cell.nutrient_level);
 
             cell.fire_ticks = 0;
             cell.plant_id = 0;
+        }
+    }
+
+    // water_min is an inflection point: water above it is unchanged, water below it
+    // is rescaled linearly so the driest tile on the map becomes 0
+    if (raw_water_min < cfg.water_min) {
+        const float span = cfg.water_min - raw_water_min;
+        for (WorldCell& cell : cells_) {
+            if (cell.water_level < cfg.water_min) {
+                cell.water_level = cfg.water_min * (cell.water_level - raw_water_min) / span;
+            }
         }
     }
     burning_.clear();

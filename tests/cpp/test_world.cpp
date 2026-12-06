@@ -102,6 +102,15 @@ TEST_CASE("World terrain generation", "[world]") {
         REQUIRE(max_nutrient - min_nutrient > 1.0f);
     }
 
+    SECTION("Water below water_min is rescaled so the driest tile is dry") {
+        World world(100, 100, 42);
+        float min_water = 1e9f;
+        for (int32_t y = 0; y < 100; ++y)
+            for (int32_t x = 0; x < 100; ++x)
+                min_water = std::min(min_water, world.cell_at(x, y).water_level);
+        REQUIRE(min_water == 0.0f);
+    }
+
     SECTION("regenerate_terrain restores initial state") {
         World world(50, 50, 999);
 
