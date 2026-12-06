@@ -93,7 +93,7 @@ Brain execution: `opcode = memory[ip] % NUM_OPCODES`, then execute with args fro
 
 1. **Determinism**: All randomness comes from streams keyed by (seed, tick, purpose, entity) (`rng.hpp`); same seed = identical simulation, for any thread count
 2. **Xylem flow**: Automatic each tick when enabled, costs resources per hop
-3. **Plant death**: When primary cell is destroyed, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death.
+3. **Plant death**: When primary cell is destroyed, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death. Cells cut off from the primary cell (by fire, age, displacement, REMOVE_CELL or thorns) die.
 4. **Mate selection**: Brain iteratively adds weighted criteria (variable length), then selects best match
 5. **Parallel tick**: Every phase runs on a thread pool. Brains build action queues; placements are judged against the state at the start of the action phase (no chaining within a tick); conflicting placements cancel out. See "Tick pipeline and threading" in `ARCHITECTURE.md`.
 6. **Non-fatal errors**: Out-of-bounds memory and instruction limits incur resource penalties, not death

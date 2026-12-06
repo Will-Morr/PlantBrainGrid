@@ -12,6 +12,11 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <set>
+#include <string>
 
 using namespace pbg;
 
@@ -401,4 +406,135 @@ TEST_CASE("Launches that cannot make a viable seed are counted and dropped", "[r
     REQUIRE(sim.plants().size() == 1);  // no doomed seedling either
     // The mother still paid the launch
     REQUIRE(sim.plants()[0].resources().energy < energy_before);
+}
+
+// ─── A plant's body stays connected to its primary cell ─────────────────────
+
+namespace {
+
+// Cells of living plants that cannot be reached from their plant's primary
+// cell through that plant's own cells (4-neighbour).
+size_t detached_cells(const Simulation& sim) {
+    size_t detached = 0;
+    for (const Plant& p : sim.plants()) {
+        if (!p.is_alive()) continue;
+        std::set<std::pair<int, int>> own, seen;
+        for (const auto& c : p.cells()) own.insert({c.position.x, c.position.y});
+        std::vector<std::pair<int, int>> stack{{p.primary_position().x, p.primary_position().y}};
+        seen.insert(stack.back());
+        while (!stack.empty()) {
+            auto [x, y] = stack.back();
+            stack.pop_back();
+            for (auto [dx, dy] : {std::pair{0, 1}, {1, 0}, {0, -1}, {-1, 0}}) {
+                std::pair<int, int> n{x + dx, y + dy};
+                if (own.count(n) && seen.insert(n).second) stack.push_back(n);
+            }
+        }
+        detached += own.size() - seen.size();
+    }
+    return detached;
+}
+
+uint8_t off(int d) { return static_cast<uint8_t>(static_cast<int8_t>(d)); }
+
+}  // namespace
+
+TEST_CASE("Removing a cell kills the cells it cut off", "[rules]") {
+    // P A B in a row; the brain removes A and builds onto B in the same tick.
+    std::vector<uint8_t> g(1024, OP_HALT);
+    size_t ip = NUM_REGISTERS;
+    for (uint8_t b : {OP_REMOVE_CELL, off(1), off(0),
+                      OP_PLACE_CELL, static_cast<uint8_t>(kLeaf), off(3), off(0), OP_HALT}) {
+        g[ip++] = b;
+    }
+    Simulation sim(40, 40, 1);
+    Plant* p = rich_plant(sim, {20, 20}, g);
+    REQUIRE(p->place_cell_free(CellType::SmallLeaf, {21, 20}, sim.world()));
+    REQUIRE(p->place_cell_free(CellType::SmallLeaf, {22, 20}, sim.world()));
+
+    sim.advance_tick();
+    const Plant& after = sim.plants()[0];
+    REQUIRE(after.cell_count() == 1);
+    for (int x : {21, 22, 23}) {
+        INFO("x=" << x);
+        REQUIRE(after.find_cell({x, 20}) == nullptr);
+        REQUIRE_FALSE(sim.world().cell_at(x, 20).is_occupied());
+    }
+}
+
+TEST_CASE("Losing a cell to an enemy thorn kills the cells beyond it", "[rules]") {
+    std::vector<uint8_t> idle(1024, OP_HALT);
+    Simulation sim(40, 40, 1);
+    Plant* victim = rich_plant(sim, {20, 20}, idle);
+    const uint64_t victim_id = victim->id();
+    for (int x : {21, 22, 23}) {
+        REQUIRE(victim->place_cell_free(CellType::SmallLeaf, {x, 20}, sim.world()));
+    }
+    Plant* enemy = rich_plant(sim, {21, 22}, idle);
+    REQUIRE(enemy->place_cell_free(CellType::Thorn, {21, 21}, sim.world()));
+
+    sim.advance_tick();
+    const Plant* v = sim.find_plant(victim_id);
+    REQUIRE(v != nullptr);
+    REQUIRE(v->cell_count() == 1);  // only the primary is left
+    for (int x : {21, 22, 23}) REQUIRE_FALSE(sim.world().cell_at(x, 20).is_occupied());
+}
+
+TEST_CASE("No plant keeps cells detached from its primary", "[rules]") {
+    // Plants grow long arms into each other (displacement), then random
+    // cells burn and the inner arm cells die of age first, cutting arms off.
+    struct AgeGuard {
+        uint32_t saved = get_config().max_cell_age;
+        ~AgeGuard() { get_config().max_cell_age = saved; }
+    } guard;
+    get_config().max_cell_age = 25;
+
+    // One block per tick for the first 7 ticks, each trying every arm cell
+    // (only those next to the plant succeed), then nothing: arms are built
+    // once and never repaired.
+    std::vector<uint8_t> genome(1024, OP_HALT);
+    {
+        size_t ip = NUM_REGISTERS;
+        for (int block = 0; block < 7; ++block) {
+            for (int d = 1; d <= 7; ++d) {
+                for (auto [dx, dy] : {std::pair{d, 0}, {0, d}, {-d, 0}, {0, -d}}) {
+                    for (uint8_t b : {OP_PLACE_CELL,
+                                      static_cast<uint8_t>(d % 2 ? kLeaf : kRoot),
+                                      off(dx), off(dy)}) {
+                        genome[ip++] = b;
+                    }
+                }
+            }
+            genome[ip++] = OP_HALT;  // the next tick resumes after this
+        }
+        REQUIRE(ip < genome.size());
+    }
+
+    Simulation sim(80, 80, 64);
+    sim.set_thread_count(3);
+    for (int y = 5; y < 80; y += 10) {
+        for (int x = 5; x < 80; x += 10) {
+            Plant* p = sim.add_plant({x, y}, genome);
+            REQUIRE(p != nullptr);
+        }
+    }
+    std::mt19937 rng(64);
+    size_t burned = 0;
+    for (int t = 0; t < 40; ++t) {
+        // Keep the plants fed: every placement attempt is charged
+        std::vector<uint64_t> ids;
+        for (const Plant& p : sim.plants()) ids.push_back(p.id());
+        for (uint64_t id : ids) sim.find_plant(id)->resources() = Resources{300.0f, 300.0f, 300.0f};
+        const auto& plants = sim.plants();
+        for (int k = 0; k < 2 && !plants.empty(); ++k) {
+            const Plant& p = plants[rng() % plants.size()];
+            const GridCoord pos = p.cells()[rng() % p.cells().size()].position;
+            if (pos != p.primary_position()) sim.world().ignite(pos);
+        }
+        sim.advance_tick();
+        burned += sim.world().burned_out_positions().size();
+        INFO("tick " << t);
+        REQUIRE(detached_cells(sim) == 0);
+    }
+    REQUIRE(burned > 20);
 }

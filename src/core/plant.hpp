@@ -81,6 +81,11 @@ public:
     // Place cell without affordability check or cost payment (cost must be pre-paid externally)
     bool place_cell_free(CellType type, const GridCoord& pos, World& world);
     bool remove_cell(const GridCoord& pos, World& world);
+    // Remove every cell not connected to the primary cell through a chain of
+    // this plant's cells (4-neighbour). A plant's body must stay in one piece:
+    // anything cut off (by age, fire, thorns, displacement or REMOVE_CELL)
+    // dies. Returns the number of cells removed.
+    size_t prune_detached_cells(World& world);
     bool toggle_cell(const GridCoord& pos, bool enabled);
 
     // Change only the plant's own cell list, not the world grid. The
@@ -130,7 +135,7 @@ public:
 
     // Remove non-primary cells that have reached max_cell_age.
     // The primary cell is exempt — plant-level death is handled via max_plant_age.
-    void cull_old_cells(uint32_t max_cell_age, World& world);
+    size_t cull_old_cells(uint32_t max_cell_age, World& world);
 
     // Pay resource cost
     bool pay_cost(const CellCosts& cost);

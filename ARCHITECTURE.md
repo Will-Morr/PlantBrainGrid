@@ -101,6 +101,9 @@ Brain execution is parallelizable across all plants. Actions (cell placements, t
 3. **Conflicting placements cancel out** - none go through
 4. Judge every other placement against the state at the start of the action phase (adjacency, occupancy, thorn blocking), so a plant cannot build onto a cell it placed in the same tick
 5. Apply the accepted actions together
+6. A plant that lost cells this phase (REMOVE_CELL, or displaced by an enemy) then drops every cell no longer connected to its primary cell, including cells placed this tick next to a cell removed this tick
+
+**A plant's body stays in one piece:** every cell must reach the primary cell through the plant's own cells (4-neighbour). Whenever cells are lost (fire, cell age, displacement, REMOVE_CELL, thorns), the cells cut off from the primary die with them (`Plant::prune_detached_cells`). Since every remaining cell is connected, "adjacent to one of the plant's cells" in the placement rule means adjacent to the connected body. `load_state` applies the same pruning to older saves.
 
 See [Tick pipeline and threading](#tick-pipeline-and-threading) for how every phase runs in parallel.
 

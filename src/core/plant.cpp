@@ -195,6 +195,52 @@ bool Plant::remove_cell(const GridCoord& pos, World& world) {
     return true;
 }
 
+size_t Plant::prune_detached_cells(World& world) {
+    if (cells_.size() <= 1) return 0;
+    auto key = [](const GridCoord& c) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(c.y)) << 32) |
+               static_cast<uint32_t>(c.x);
+    };
+    // Sorted (key, index) pairs so neighbours are found by binary search.
+    std::vector<std::pair<uint64_t, uint32_t>> index;
+    index.reserve(cells_.size());
+    for (uint32_t i = 0; i < cells_.size(); ++i) index.push_back({key(cells_[i].position), i});
+    std::sort(index.begin(), index.end());
+    auto lookup = [&](const GridCoord& c) -> int64_t {
+        auto it = std::lower_bound(index.begin(), index.end(),
+                                   std::make_pair(key(c), uint32_t{0}));
+        return (it != index.end() && it->first == key(c)) ? static_cast<int64_t>(it->second) : -1;
+    };
+
+    const int64_t root = lookup(primary_pos_);
+    if (root < 0) return 0;  // primary gone: the plant dies in upkeep
+    std::vector<uint8_t> reached(cells_.size(), 0);
+    std::vector<uint32_t> stack{static_cast<uint32_t>(root)};
+    reached[root] = 1;
+    size_t reached_count = 1;
+    static const GridCoord offsets[] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
+    while (!stack.empty()) {
+        const GridCoord at = cells_[stack.back()].position;
+        stack.pop_back();
+        for (const auto& off : offsets) {
+            const int64_t n = lookup(at + off);
+            if (n >= 0 && !reached[n]) {
+                reached[n] = 1;
+                ++reached_count;
+                stack.push_back(static_cast<uint32_t>(n));
+            }
+        }
+    }
+    if (reached_count == cells_.size()) return 0;
+
+    std::vector<GridCoord> detached;
+    for (size_t i = 0; i < cells_.size(); ++i) {
+        if (!reached[i]) detached.push_back(cells_[i].position);
+    }
+    for (const auto& pos : detached) remove_cell(pos, world);
+    return detached.size();
+}
+
 bool Plant::toggle_cell(const GridCoord& pos, bool enabled) {
     if (!alive_) return false;
 
@@ -230,7 +276,7 @@ bool Plant::pay_cost(float energy, float water, float nutrients) {
     return true;
 }
 
-void Plant::cull_old_cells(uint32_t max_cell_age, World& world) {
+size_t Plant::cull_old_cells(uint32_t max_cell_age, World& world) {
     // Primary cell is exempt from cell-age death (whole-plant lifespan is
     // governed by max_plant_age, not per-cell age).
     std::vector<GridCoord> to_remove;
@@ -246,6 +292,7 @@ void Plant::cull_old_cells(uint32_t max_cell_age, World& world) {
     for (const auto& pos : to_remove) {
         remove_cell(pos, world);
     }
+    return to_remove.size();
 }
 
 }  // namespace pbg

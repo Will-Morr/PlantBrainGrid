@@ -261,6 +261,7 @@ void Simulation::copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32
 
 void Simulation::process_fire_damage() {
     // Only destroy cells where fire just burned out this tick (fire_ticks hit 0)
+    std::vector<Plant*> damaged;
     for (const GridCoord& pos : world_.burned_out_positions()) {
         const WorldCell& wc = world_.cell_at(pos);
         if (!wc.is_occupied() || wc.is_fireproof()) continue;
@@ -271,7 +272,14 @@ void Simulation::process_fire_damage() {
             plant->kill();
         } else {
             plant->remove_cell(pos, world_);
+            damaged.push_back(plant);
         }
+    }
+    // Cells the fire cut off from their primary die with it.
+    std::sort(damaged.begin(), damaged.end());
+    damaged.erase(std::unique(damaged.begin(), damaged.end()), damaged.end());
+    for (Plant* plant : damaged) {
+        if (plant->is_alive()) plant->prune_detached_cells(world_);
     }
 }
 
@@ -409,7 +417,9 @@ void Simulation::check_old_age() {
 
         // Cell-level age limit (primary cell is exempt)
         if (cfg.max_cell_age > 0) {
-            plant.cull_old_cells(cfg.max_cell_age, world_);
+            if (plant.cull_old_cells(cfg.max_cell_age, world_) > 0) {
+                plant.prune_detached_cells(world_);
+            }
         }
     });
 }
@@ -644,6 +654,7 @@ TickStats Simulation::apply_actions() {
     pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t pi) {
         if (plant_start[pi] == plant_start[pi + 1]) return;
         Plant& plant = plants_[pi];
+        bool lost_cell = false;
         for (size_t i = plant_start[pi]; i < plant_start[pi + 1]; ++i) {
             const PlantEffect& ef = effects[i];
             switch (ef.kind) {
@@ -661,13 +672,17 @@ TickStats Simulation::apply_actions() {
                     plant.add_cell_entry(ef.type, ef.pos);
                     break;
                 case PlantEffect::RemoveCell:
-                    plant.remove_cell_entry(ef.pos);
+                    lost_cell |= plant.remove_cell_entry(ef.pos);
                     break;
                 case PlantEffect::Kill:
                     plant.kill();
                     break;
             }
         }
+        // Removals and displacements can cut cells off from the primary,
+        // including cells placed this tick next to a cell removed this tick.
+        // The plant only clears its own tiles, so this is safe in parallel.
+        if (lost_cell && plant.is_alive()) plant.prune_detached_cells(world_);
     });
 
     // Fire starters ignite their neighbours once all placements are in.
@@ -738,6 +753,7 @@ void Simulation::process_thorn_damage() {
                 victim.remove_cell(hits[i].pos, world_);
             }
         }
+        if (victim.is_alive()) victim.prune_detached_cells(world_);
     });
 }
 
@@ -1336,6 +1352,12 @@ void Simulation::load_state(const std::string& filename) {
             wc.plant_id = plant.id();
             wc.cell_type = cell.type;
         }
+    }
+
+    // Saves from before detached cells were pruned can hold cells cut off
+    // from their primary; drop them so the loaded state is valid.
+    for (auto& plant : plants_) {
+        if (plant.is_alive()) plant.prune_detached_cells(world_);
     }
 }
 
