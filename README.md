@@ -171,6 +171,17 @@ python tools/brain_probe.py probe --genome examples/reproducer.asm --json
 python tools/brain_probe.py disasm runs/<run> --plant 123456
 ```
 
+It also renders bodies to PNG (needs matplotlib): `body` draws one plant's
+layout, cell counts and income and upkeep, plus its growth with `--ticks N`;
+`species --render` draws each species' representative; `probe --render`
+draws how the body changed while it was traced.
+
+```bash
+python tools/brain_probe.py body runs/<run> --species 1 --ticks 300 --isolate 30 -o sp1.png
+python tools/brain_probe.py body --genome examples/root_farmer.asm -o root_farmer.png
+python tools/brain_probe.py species runs/<run> --top 10 --render species.png
+```
+
 ### Brain Assembler
 
 Converts human-readable assembly into 1024-byte brain bytecodes. Supports labels, `.define`, `.org`, `.db`, and `.fill` directives.
@@ -384,6 +395,7 @@ src/python/plantbraingrid/
   visualization.py  raylib renderer
   brain_viewer.py   Hex dump and disassembler (pure Python)
   brain_probe.py    Traced brain execution reports (tools/brain_probe.py)
+  body_render.py    Plant body cards, galleries and growth timelines (PNG)
 
 tools/
   brain_assembler.py      .asm → bytecode

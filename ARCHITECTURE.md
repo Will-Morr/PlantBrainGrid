@@ -161,7 +161,8 @@ PlantBrainGrid/
 │   ├── main.py, __main__.py    # python -m plantbraingrid
 │   ├── visualization.py        # raylib viewer (run_viewer)
 │   ├── brain_viewer.py         # disassembler, hex dump
-│   └── brain_probe.py          # traced reports of what a brain runs and changes
+│   ├── brain_probe.py          # traced reports of what a brain runs and changes
+│   └── body_render.py          # body cards, galleries, growth timelines (PNG)
 ├── bench/                      # plantbraingrid_bench, verify_hashes.sh, run_tsan.sh
 ├── tests/cpp/                  # Catch2
 ├── tests/python/               # pytest

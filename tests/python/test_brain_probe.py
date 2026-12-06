@@ -177,3 +177,32 @@ def test_examples_assemble_and_grow():
         for a in r["actions"]:
             if a["action"].startswith("PlaceCell"):
                 assert set(a["outcomes"]) <= {"placed"}, (path, a)
+
+
+def test_body_rendering(tmp_path, capsys):
+    pytest.importorskip("matplotlib")
+    from plantbraingrid.body_render import economics, layout_of, render_card, render_gallery
+    from plantbraingrid.brain_probe import load_genome, main, probe, sandbox
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..", "..")
+    asm = os.path.join(root, "examples", "simple_leaf_grower.asm")
+
+    sim, pid = sandbox(load_genome(asm), energy=100, water=100, nutrients=50)
+    r = probe(sim, pid, ticks=30)
+    # Start plus one entry per placed cell
+    assert [len(lay) for _, lay in r["body_history"]] == [0, 1, 2, 3, 4]
+    plant = sim.find_plant(pid)
+    layout = layout_of(plant)
+    assert sorted((n, dx, dy) for n, dx, dy, _ in layout) == [
+        ("FiberRoot", 0, 1), ("SmallLeaf", -1, 0), ("SmallLeaf", 0, -1), ("SmallLeaf", 1, 0)]
+    econ = economics(layout)
+    assert econ["build"][0] == 38.0 and econ["income"][0] == 3.0
+    assert os.path.getsize(render_card(layout, str(tmp_path / "c.png"), sim=sim, plant=plant))
+    assert os.path.getsize(render_gallery([("a", layout), ("b", [])], str(tmp_path / "g.png")))
+
+    out = tmp_path / "body.png"
+    main(["body", "--genome", asm, "--energy", "100", "--water", "100", "--nutrients", "50",
+          "--ticks", "30", "-o", str(out)])
+    text = capsys.readouterr().out
+    assert "5 cells: 3 SmallLeaf, 1 FiberRoot" in text
+    assert out.exists() and (tmp_path / "body_growth.png").exists()

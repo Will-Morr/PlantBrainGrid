@@ -356,6 +356,7 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
     mem_start = bytes(brain.memory())
     primary = (plant.primary_position().x, plant.primary_position().y)
 
+    from plantbraingrid.body_render import layout_of
     report = {
         "plant_id": plant_id,
         "start_tick": sim.world().tick(),
@@ -367,6 +368,8 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
         "genome_sha1": hashlib.sha1(mem_start).hexdigest()[:12],
         "inactive_differs_bytes": sum(a != b for a, b in zip(mem_start, bytes(brain.inactive_memory()))),
         "ticks": [],
+        # (tick, layout) at the start and after every tick that changed the body
+        "body_history": [[sim.world().tick(), layout_of(plant)]],
     }
 
     seeds_this_tick = []
@@ -490,6 +493,9 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
                 entry["steps"] = [dict(st, args=list(st["args"])) for st in steps]
                 entry["action_list"] = trace["actions"]
             report["ticks"].append(entry)
+            body = layout_of(plant)
+            if sorted(body) != sorted(report["body_history"][-1][1]):
+                report["body_history"].append([sim.world().tick(), body])
             if not plant.is_alive():
                 report["died_during_tick"] = tick
                 break
@@ -799,6 +805,54 @@ def _select(args) -> Tuple[object, int, dict]:
     return sim, sp["representative"], ctx
 
 
+def render_body_command(sim, pid: int, ctx: dict, args) -> None:
+    """`body`: optionally run ticks (recording the body after each), then
+    render the plant's card and, if it changed, its growth timeline."""
+    from plantbraingrid.body_render import (body_key, economics, layout_of, render_card,
+                                            render_timeline, sample_frames)
+    ticks = args.ticks if args.ticks is not None else (300 if args.genome else 0)
+    if args.isolate is not None and not args.genome:
+        removed = isolate(sim, pid, args.isolate)
+        ctx["source"] += f"; isolated (removed {removed} plants farther than {args.isolate})"
+    start = sim.world().tick()
+    history = [(start, layout_of(sim.find_plant(pid)))]
+    died = None
+    for _ in range(ticks):
+        sim.advance_tick()
+        p = sim.find_plant(pid)
+        if p is None or not p.is_alive():
+            died = sim.world().tick() - 1
+            break
+        body = layout_of(p)
+        if sorted(body) != sorted(history[-1][1]):
+            history.append((sim.world().tick(), body))
+    out = args.output or f"body_{pid}.png"
+    stem = os.path.splitext(out)[0]
+    print(ctx["source"])
+    if died is not None:
+        print(f"plant {pid} died in tick {died}")
+    p = sim.find_plant(pid)
+    if p is not None and p.is_alive():
+        layout = layout_of(p)
+        pos = p.primary_position()
+        header = f"plant {pid} at ({pos.x},{pos.y}), age {p.age()}"
+        econ = economics(layout, sim, p)
+        render_card(layout, out, title=f"{header}, tick {sim.world().tick()}: {body_key(layout)}",
+                    header=header, econ=econ)
+        print(f"{header}: {len(layout) + 1} cells: {body_key(layout)}")
+        if econ:
+            names = ("energy", "water", "nutrients")
+            print("income/upkeep/net per tick now: " + "; ".join(
+                f"{n} {econ['income'][i]:.2f}/{econ['upkeep'][i]:.2f}/{econ['net'][i]:+.2f}"
+                for i, n in enumerate(names)))
+        print(f"rendered {out}")
+    if len(history) > 1:
+        frames = [(f"+{t - start} ticks", lay) for t, lay in sample_frames(history, args.frames)]
+        growth = render_timeline(frames, f"{stem}_growth.png",
+                                 title=f"Plant {pid} from tick {start}: body after each change")
+        print(f"body changed {len(history) - 1} times in {ticks} ticks; rendered {growth}")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(
         prog="brain_probe",
@@ -815,6 +869,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="Plants sampled to find species leaders (default 4000)")
     sp.add_argument("--top", type=int, default=20)
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--render", metavar="PNG",
+                    help="Also render each top species' representative body to this PNG")
 
     pp = sub.add_parser("probe", help="Trace a plant for N ticks and report what ran and changed")
     _add_source_args(pp)
@@ -828,6 +884,19 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="With --json: include every executed step (large)")
     pp.add_argument("--full", action="store_true", help="Text: don't cap long tables")
     pp.add_argument("--threads", type=int, default=0, help="Sim threads (0 = default)")
+    pp.add_argument("--render", metavar="PNG",
+                    help="Also render the body's changes over the probe to this PNG")
+
+    bp = sub.add_parser("body", help="Render a plant's body (and its growth) to PNG")
+    _add_source_args(bp)
+    bp.add_argument("-o", "--output", default=None,
+                    help="PNG path (default body_<plant id>.png); growth goes to <stem>_growth.png")
+    bp.add_argument("--ticks", type=int, default=None,
+                    help="Run this many ticks first and render the growth "
+                         "(default: 300 for --genome, 0 for a save)")
+    bp.add_argument("--frames", type=int, default=8, help="Max panels in the growth timeline")
+    bp.add_argument("--isolate", type=int, metavar="R",
+                    help="First remove plants more than R tiles away (fast long runs)")
 
     dp = sub.add_parser("disasm", help="Static disassembly of a plant's (or genome's) memory")
     _add_source_args(dp)
@@ -847,6 +916,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         else:
             print(f"save {path} (tick {sim.world().tick()})")
             print(format_census(census, sim.plant_count(), args.top, args.threshold))
+        if args.render:
+            from plantbraingrid.body_render import layout_of, render_gallery
+            items = []
+            for s in census[:args.top]:
+                if "representative" not in s:
+                    break
+                p = sim.find_plant(s["representative"])
+                items.append((f"#{s['rank']}: {s['size']} plants\nplant {p.id()}", layout_of(p)))
+            out = render_gallery(items, args.render,
+                                 title=f"Representative body of each species, tick {sim.world().tick()}")
+            print(f"rendered {out}", file=sys.stderr if args.json else sys.stdout)
         return
 
     if args.cmd == "disasm" and args.genome and not args.inactive:
@@ -858,6 +938,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     plant = sim.find_plant(pid)
     if plant is None:
         sys.exit(f"brain_probe: no plant with id {pid}")
+
+    if args.cmd == "body":
+        render_body_command(sim, pid, ctx, args)
+        return
 
     if args.cmd == "disasm":
         b = plant.brain()
@@ -877,6 +961,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     else:
         print(ctx["source"])
         print(format_report(report, full=args.full))
+    if args.render:
+        from plantbraingrid.body_render import render_timeline, sample_frames
+        frames = [(f"tick {t}", lay) for t, lay in sample_frames(report["body_history"], 10)]
+        out = render_timeline(frames, args.render,
+                              title=f"Plant {pid}: body at the start and after each change")
+        print(f"rendered {out}", file=sys.stderr if args.json else sys.stdout)
 
 
 if __name__ == "__main__":

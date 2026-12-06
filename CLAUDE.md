@@ -87,6 +87,28 @@ ticks are cheap) covers a whole pass. In Python, `Brain.enable_tracing(True)`
 then `last_trace()` gives the same per-step data (args, reads, writes,
 next_ip, action) for one tick.
 
+## Rendering plant bodies
+
+Whenever you describe plants, species or a brain's behaviour, render the
+bodies and look at the PNG (Read it) instead of describing cells from
+numbers alone; show the user the image too. All take the same plant
+selection as `probe` (`--plant`, `--species`, `--at`, `--genome`) and need
+matplotlib (`pip install matplotlib` in the venv):
+
+```bash
+tools/brain_probe.py body runs/<run> --species 1 -o sp1.png   # body card: layout, counts, income/upkeep
+tools/brain_probe.py body runs/<run> --plant ID --ticks 300 --isolate 30 -o p.png  # + p_growth.png
+tools/brain_probe.py body --genome examples/root_farmer.asm -o rf.png   # grows 300 ticks in a sandbox
+tools/brain_probe.py species runs/<run> --top 10 --render species.png   # gallery, one per species
+tools/brain_probe.py probe runs/<run> --plant ID --ticks 200 --render body.png  # body changes while traced
+```
+
+In Python, `plantbraingrid.body_render` has `layout_of(plant)`,
+`economics(layout, sim, plant)` (costs and income from the live config),
+`render_card`, `render_gallery`, `render_timeline` and `draw_body` (one
+matplotlib axes). `tools/generate_overview.py` draws its body plans with the
+same code, so fix or restyle bodies there.
+
 ## Testing the viewer
 
 Never open viewer windows on the user's desktop. Run them on a virtual display

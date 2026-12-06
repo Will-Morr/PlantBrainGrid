@@ -67,12 +67,11 @@ _SRC_DIR = os.path.join(_SCRIPT_DIR, "..", "src", "python")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-try:
-    from plantbraingrid.brain_viewer import OPCODES, NUM_OPCODES, CELL_TYPE_NAMES
-except ImportError:
-    NUM_OPCODES = 0xA0
-    OPCODES = {}
-    CELL_TYPE_NAMES = {}
+from plantbraingrid.brain_viewer import OPCODES, NUM_OPCODES, CELL_TYPE_NAMES  # noqa: E402
+# Body drawing and costs (from the live config) are shared with brain_probe
+from plantbraingrid.body_render import (  # noqa: E402
+    CELL_NAME_TO_ID, cell_rgb, draw_body, frame, render_card)
+from plantbraingrid.visualization import CELL_COLORS as CELL_COLORS_RGB  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Opcode table for arg counts
@@ -86,37 +85,6 @@ for raw_op, (name, n_args) in OPCODES.items():
 # Default arg count: 0 for unknown opcodes
 def _op_info(opcode: int):
     return OPCODE_TABLE.get(opcode, (f"OP_0x{opcode:02X}", 0))
-
-
-# ---------------------------------------------------------------------------
-# Cell type costs (mirroring config.hpp defaults)
-# ---------------------------------------------------------------------------
-
-# (build_energy, build_water, build_nutrients, maint_energy, maint_water, maint_nutrients)
-CELL_COSTS = {
-    "Primary":        (10,  0,  0,  0.1,  0,     0),
-    "SmallLeaf":      (10,  0,  0,  0,    0.2,   0),
-    "BigLeaf":        (25,  0,  10, 0,    0.4,   0.3),
-    "FiberRoot":      (8,   0,  0,  0.2,  0,     0),
-    "TapRoot":        (12,  0,  0,  0.1,  0,     0),
-    "Anther":         (10,  0,  0,  0.2,  0,     0),
-    "Bark":           (0,   1,  1,  0,    0.01,  0.01),
-    "Thorn":          (5,   0,  0,  0,    0.01,  0),
-    "FireStarter":    (30,  0,  0,  0,    0,     0),
-    "StoreEnergy":    (10,  0,  0,  0,    0.02,  0),
-    "StoreWater":     (10,  0,  0,  0,    0.02,  0),
-    "StoreNutrients": (10,  0,  0,  0,    0.02,  0),
-    "Haustorium":     (10,  0,  0,  0.1,  0,     0),
-}
-
-# Income per cell per tick (energy, water, nutrients); mirrors config.hpp rates
-CELL_INCOME = {
-    "SmallLeaf":  (1.0, 0,   0),
-    "BigLeaf":    (5.0, 0,   0),
-    "Primary":    (0,   0.2, 0),
-    "FiberRoot":  (0,   1.2, 2.5),
-    "TapRoot":    (0,   3.5, 0),
-}
 
 
 # ---------------------------------------------------------------------------
@@ -376,152 +344,13 @@ def plot_lifespan_histogram(lifespans, cluster_id, color, img_dir) -> str:
     return f"images/{fname}"
 
 
-# Cell name -> cell type ID (for colour lookup)
-CELL_NAME_TO_ID = {v: k for k, v in CELL_TYPE_NAMES.items()}
-
-# Visualizer-matching RGB colours (0-255)
-CELL_COLORS_RGB = {
-    0: (50, 50, 50),       1: (139, 69, 19),     2: (34, 139, 34),
-    3: (0, 100, 0),        4: (139, 90, 43),      5: (255, 220, 50),
-    6: (101, 67, 33),      7: (128, 128, 128),    8: (255, 69, 0),
-    9: (110, 55, 90),      10: (255, 200, 50),    11: (50, 150, 255),
-    12: (180, 120, 60),    13: (200, 0, 0),
-}
-
-
-def _compute_body_costs(plan: dict[str, int]):
-    """Return (total_build, total_income, total_maint) each [energy, water, nutrients]."""
-    total_build = [0.0, 0.0, 0.0]
-    total_income = [0.0, 0.0, 0.0]
-    total_maint = [0.0, 0.0, 0.0]
-    for name, count in plan.items():
-        costs = CELL_COSTS.get(name, (0, 0, 0, 0, 0, 0))
-        income = CELL_INCOME.get(name, (0, 0, 0))
-        total_build[0] += costs[0] * count
-        total_build[1] += costs[1] * count
-        total_build[2] += costs[2] * count
-        total_maint[0] += costs[3] * count
-        total_maint[1] += costs[4] * count
-        total_maint[2] += costs[5] * count
-        total_income[0] += income[0] * count
-        total_income[1] += income[1] * count
-        total_income[2] += income[2] * count
-    return total_build, total_income, total_maint
-
-
 def plot_body_plan(layout: list[tuple[str, int, int]], plan: dict[str, int],
                    plan_key: str, cluster_id: int, plan_idx: int,
                    img_dir: str, count: int = 0, pct: float = 0.0) -> str:
-    """Render body plan as a self-contained image with grid, cell legend, stats, and cost table."""
-    import matplotlib.gridspec as gridspec
-    from matplotlib.patches import Rectangle
-
-    # Build cell grid: primary at (0,0) plus all PLACE_CELL offsets
-    cells: dict[tuple[int, int], str] = {(0, 0): "Primary"}
-    for name, dx, dy in layout:
-        cells[(dx, dy)] = name
-
-    if not cells:
-        return ""
-
-    all_x = [p[0] for p in cells]
-    all_y = [p[1] for p in cells]
-    min_x, max_x = min(all_x) - 1, max(all_x) + 1
-    min_y, max_y = min(all_y) - 1, max(all_y) + 1
-    grid_h = max_y - min_y + 1
-
-    # 3 columns: grid | cell legend | cost table
-    fig = plt.figure(figsize=(10, max(3.5, grid_h * 0.4 + 1.5)))
-    gs = gridspec.GridSpec(1, 3, width_ratios=[3, 2, 2.5], wspace=0.3)
-
-    # ── Left: visual grid ────────────────────────────────────────────────────
-    ax_grid = fig.add_subplot(gs[0])
-    ax_grid.set_xlim(min_x - 0.5, max_x + 0.5)
-    ax_grid.set_ylim(min_y - 0.5, max_y + 0.5)
-    ax_grid.set_aspect("equal")
-    ax_grid.set_facecolor("black")
-    ax_grid.set_title("Body Layout", fontsize=9)
-
-    for (cx, cy), name in cells.items():
-        cid_cell = CELL_NAME_TO_ID.get(name, 0)
-        r, g, b = CELL_COLORS_RGB.get(cid_cell, (255, 0, 240))
-        ax_grid.add_patch(Rectangle(
-            (cx - 0.45, cy - 0.45), 0.9, 0.9,
-            facecolor=(r / 255, g / 255, b / 255),
-            edgecolor=(0.3, 0.3, 0.3), linewidth=0.5,
-        ))
-
-    ax_grid.tick_params(labelsize=6)
-    ax_grid.invert_yaxis()
-
-    # ── Middle: cell count legend ────────────────────────────────────────────
-    ax_legend = fig.add_subplot(gs[1])
-    ax_legend.axis("off")
-
-    sorted_cells = sorted(plan.items(), key=lambda x: -x[1])
-    sorted_cells.insert(0, ("Primary", 1))
-
-    # Header with count and percentage
-    ax_legend.text(0.0, 1.0, f"{count} plants ({pct:.1f}%)",
-                   fontsize=9, color="white", fontweight="bold",
-                   va="top", transform=ax_legend.transAxes)
-
-    y_pos = 0.90
-    for name, cnt in sorted_cells:
-        cid_cell = CELL_NAME_TO_ID.get(name, 0)
-        r, g, b = CELL_COLORS_RGB.get(cid_cell, (255, 0, 240))
-        color = (r / 255, g / 255, b / 255)
-        ax_legend.add_patch(Rectangle(
-            (0.0, y_pos - 0.03), 0.06, 0.04,
-            facecolor=color, edgecolor="white", linewidth=0.5,
-            transform=ax_legend.transAxes, clip_on=False,
-        ))
-        ax_legend.text(0.09, y_pos - 0.01, f"{cnt}x {name}",
-                       fontsize=8, color="white", va="center",
-                       transform=ax_legend.transAxes)
-        y_pos -= 0.07
-
-    # ── Right: cost table ────────────────────────────────────────────────────
-    ax_table = fig.add_subplot(gs[2])
-    ax_table.axis("off")
-
-    total_build, total_income, total_maint = _compute_body_costs(plan)
-
-    def fmt(v):
-        return f"{v:.2f}" if v != 0 else "—"
-
-    table_data = [
-        ["Energy",    fmt(total_build[0]), fmt(total_income[0]), fmt(total_maint[0])],
-        ["Water",     fmt(total_build[1]), fmt(total_income[1]), fmt(total_maint[1])],
-        ["Nutrients", fmt(total_build[2]), fmt(total_income[2]), fmt(total_maint[2])],
-    ]
-    col_labels = ["", "Build", "Income/t", "Maint/t"]
-
-    tbl = ax_table.table(
-        cellText=table_data, colLabels=col_labels,
-        loc="upper center", cellLoc="center",
-    )
-    tbl.auto_set_font_size(False)
-    tbl.set_fontsize(7)
-    tbl.scale(1.0, 1.3)
-    # Style table cells for dark background
-    for (row, col), cell in tbl.get_celld().items():
-        cell.set_edgecolor("gray")
-        cell.set_text_props(color="white")
-        if row == 0:
-            cell.set_facecolor("#333333")
-        else:
-            cell.set_facecolor("#1a1a1a")
-
-    ax_table.set_title("Resource Costs", fontsize=9, pad=8)
-
-    fig.suptitle(plan_key, fontsize=9, y=1.01)
-    plt.tight_layout()
-
+    """Body card (layout, cell counts, costs) via plantbraingrid.body_render."""
     fname = f"cluster_{cluster_id}_body_{plan_idx}.png"
-    path = os.path.join(img_dir, fname)
-    fig.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    render_card(layout, os.path.join(img_dir, fname), title=plan_key,
+                header=f"{count} plants ({pct:.1f}%)")
     return f"images/{fname}"
 
 
@@ -848,25 +677,7 @@ def typical_bodies(pop, idx, n, min_age=200):
 
 
 def _draw_body(ax, layout):
-    from matplotlib.patches import Rectangle
-    cells = {(0, 0): "Primary"}
-    for name, dx, dy in layout:
-        cells[(dx, dy)] = name
-    for (cx, cy), name in cells.items():
-        r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
-        ax.add_patch(Rectangle((cx - 0.45, cy - 0.45), 0.9, 0.9,
-                               facecolor=(r / 255, g / 255, b / 255),
-                               edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
-    xs = [p[0] for p in cells]
-    ys = [p[1] for p in cells]
-    span = max(max(xs) - min(xs), max(ys) - min(ys), 2) / 2 + 1
-    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-    ax.set_xlim(cx - span, cx + span)
-    ax.set_ylim(cy + span, cy - span)
-    ax.set_aspect("equal")
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_facecolor("black")
+    draw_body(ax, layout)
 
 
 def plot_species_bodies(pop, labels, palette, img_dir, n_species, per_species=4) -> str:
@@ -1118,9 +929,7 @@ def family_consensus(members: list, plans: PlantPlans) -> dict:
     return out
 
 
-def _cell_rgb(name):
-    r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
-    return (r / 255, g / 255, b / 255)
+_cell_rgb = cell_rgb
 
 
 def _draw_consensus(ax, cons: dict, min_share=0.2):
@@ -1142,17 +951,7 @@ def _draw_consensus(ax, cons: dict, min_share=0.2):
     return {name for name, _, _ in shown.values()}
 
 
-def _frame_cells(ax, pts):
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    span = max(max(xs) - min(xs), max(ys) - min(ys), 2) / 2 + 1
-    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-    ax.set_xlim(cx - span, cx + span)
-    ax.set_ylim(cy + span, cy - span)
-    ax.set_aspect("equal")
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_facecolor("black")
+_frame_cells = frame
 
 
 def _cell_legend(fig, used):

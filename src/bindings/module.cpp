@@ -259,6 +259,7 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("fiber_root_nutrient_rate", &Config::fiber_root_nutrient_rate)
         .def_readwrite("tap_root_water_rate", &Config::tap_root_water_rate)
         .def_readwrite("tap_root_nutrient_rate", &Config::tap_root_nutrient_rate)
+        .def_readwrite("primary_water_rate", &Config::primary_water_rate)
         .def_readwrite("big_leaf_energy_rate", &Config::big_leaf_energy_rate)
         .def_readwrite("base_resource_cap", &Config::base_resource_cap)
         .def_readwrite("brain_size", &Config::brain_size)
