@@ -258,25 +258,25 @@ def read_save_header(path: str) -> dict:
 # Stage 1: Simulate — run each save file and log to Parquet
 # ---------------------------------------------------------------------------
 
-_PLACEMENT_KEYS = ["plant_id", "dx", "dy", "cell_type", "outcome", "adjacent"]
+_ACTION_KEYS = ["plant_id", "kind", "dx", "dy", "cell_type", "outcome", "adjacent", "state"]
 
 
-def _aggregate_placements(tables: list) -> "pa.Table":
-    """Merge per-chunk placement aggregates: one row per (plant, offset, type,
-    outcome, adjacent) with attempt count and first/last tick."""
+def _aggregate_actions(tables: list) -> "pa.Table":
+    """Merge per-chunk cell action aggregates: one row per (plant, kind,
+    offset, type, outcome, adjacent, state) with count and first/last tick."""
     t = pa.concat_tables(tables)
-    g = t.group_by(_PLACEMENT_KEYS).aggregate(
+    g = t.group_by(_ACTION_KEYS).aggregate(
         [("count", "sum"), ("first_tick", "min"), ("last_tick", "max")])
     return g.rename_columns([{"count_sum": "count", "first_tick_min": "first_tick",
                               "last_tick_max": "last_tick"}.get(c, c) for c in g.column_names])
 
 
-def _placement_chunk(log: dict) -> "pa.Table | None":
-    """Aggregate one take_placement_log() result."""
+def _action_chunk(log: dict) -> "pa.Table | None":
+    """Aggregate one take_cell_action_log() result."""
     if len(log["tick"]) == 0:
         return None
-    t = pa.table({k: log[k] for k in _PLACEMENT_KEYS + ["tick"]})
-    g = t.group_by(_PLACEMENT_KEYS).aggregate([("tick", "count"), ("tick", "min"), ("tick", "max")])
+    t = pa.table({k: log[k] for k in _ACTION_KEYS + ["tick"]})
+    g = t.group_by(_ACTION_KEYS).aggregate([("tick", "count"), ("tick", "min"), ("tick", "max")])
     return g.rename_columns([{"tick_count": "count", "tick_min": "first_tick",
                               "tick_max": "last_tick"}.get(c, c) for c in g.column_names])
 
@@ -285,8 +285,9 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
                  body_every: int = 50) -> str:
     """Run a single simulation from a save file, logging to out_dir.
 
-    Besides the event logs, writes placements.parquet (every cell placement
-    brains attempted, aggregated per plant, offset, type and outcome),
+    Besides the event logs, writes cell_actions.parquet (every cell placement,
+    removal and toggle brains attempted, aggregated per plant, kind, offset,
+    type and outcome),
     bodies.parquet (every plant's cells every body_every ticks) and
     coverage.parquet (which brain addresses each plant executed as code during
     the replay, recorded when it dies or at the end).
@@ -486,8 +487,8 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
                                        dy=c.position.y - pos.y, cell_type=int(c.type),
                                        enabled=bool(c.enabled))
 
-    sim.enable_placement_log(True)
-    placement_chunks = []
+    sim.enable_cell_action_log(True)
+    action_chunks = []
     sample_bodies()
 
     for i in range(ticks):
@@ -514,16 +515,20 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
         if body_every and (i + 1) % body_every == 0:
             sample_bodies()
         if (i + 1) % 100 == 0 or i == ticks - 1:
-            chunk = _placement_chunk(sim.take_placement_log())
+            chunk = _action_chunk(sim.take_cell_action_log())
             if chunk is not None:
-                placement_chunks.append(chunk)
+                action_chunks.append(chunk)
 
     for p in sim.plants():
         record_coverage(p, sim.tick())
 
-    if placement_chunks:
-        pq.write_table(_aggregate_placements(placement_chunks),
-                       os.path.join(out_dir, "placements.parquet"), compression="snappy")
+    actions = _aggregate_actions(action_chunks) if action_chunks else pa.table(
+        {k: pa.array([], type=t) for k, t in [
+            ("plant_id", pa.uint64()), ("kind", pa.uint8()), ("dx", pa.int8()), ("dy", pa.int8()),
+            ("cell_type", pa.uint8()), ("outcome", pa.uint8()), ("adjacent", pa.bool_()),
+            ("state", pa.bool_()), ("count", pa.int64()), ("first_tick", pa.uint64()),
+            ("last_tick", pa.uint64())]})
+    pq.write_table(actions, os.path.join(out_dir, "cell_actions.parquet"), compression="snappy")
 
     for sink in sinks.values():
         sink.close()

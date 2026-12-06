@@ -983,14 +983,30 @@ def save_terrain_maps(water, nutrients, img_dir) -> tuple[str, str]:
 # Body plans over time: what each plant builds and tries to build
 # ---------------------------------------------------------------------------
 
-# PlacementRecord::Outcome (src/core/simulation.hpp)
-OUT_PLACED, OUT_CONFLICT, OUT_OWN, OUT_REJECTED, OUT_OOB = range(5)
+# CellActionRecord::Kind and ::Outcome (src/core/simulation.hpp)
+KIND_PLACE, KIND_REMOVE, KIND_TOGGLE = range(3)
+(OUT_PLACED, OUT_CONFLICT, OUT_OWN, OUT_REJECTED, OUT_OOB,
+ OUT_REMOVED, OUT_NO_CELL, OUT_SWITCHED, OUT_ALREADY_SET) = range(9)
+
+
+def load_cell_actions(log_dir: str):
+    """cell_actions.parquet as a dict of columns (older logs: placements.parquet,
+    which held placements only), or None."""
+    path = os.path.join(log_dir, "cell_actions.parquet")
+    if os.path.exists(path):
+        return pq.read_table(path).to_pydict()
+    path = os.path.join(log_dir, "placements.parquet")
+    if os.path.exists(path):
+        t = pq.read_table(path).to_pydict()
+        t["kind"] = [KIND_PLACE] * len(t["plant_id"])
+        return t
+    return None
 _PLACEABLE_IDS = set(range(2, 14))  # every CellType but Empty and Primary
 
 
 class PlantPlans:
-    """Per-plant body plans over a replay window, from placements.parquet and
-    bodies.parquet.
+    """Per-plant body plans over a replay window, from the placements in
+    cell_actions.parquet and from bodies.parquet.
 
     A plant's plan is every offset (relative to its primary) where it held a
     cell or attempted a placement at a valid adjacent location (placed,
@@ -1013,11 +1029,11 @@ class PlantPlans:
             if held:
                 self.held.setdefault(pid, set()).add(off)
 
-        t = pq.read_table(os.path.join(log_dir, "placements.parquet")).to_pydict()
-        for pid, dx, dy, ct, oc, adj, cnt, ft in zip(
-                t["plant_id"], t["dx"], t["dy"], t["cell_type"], t["outcome"], t["adjacent"],
-                t["count"], t["first_tick"]):
-            if ct not in _PLACEABLE_IDS or oc == OUT_OOB:
+        t = load_cell_actions(log_dir)
+        for kind, pid, dx, dy, ct, oc, adj, cnt, ft in zip(
+                t["kind"], t["plant_id"], t["dx"], t["dy"], t["cell_type"], t["outcome"],
+                t["adjacent"], t["count"], t["first_tick"]):
+            if kind != KIND_PLACE or ct not in _PLACEABLE_IDS or oc == OUT_OOB:
                 continue
             if oc in (OUT_CONFLICT, OUT_REJECTED) and not adj:
                 continue
@@ -1263,6 +1279,67 @@ def plot_family_plan(members, plans, sp, fam_idx, img_dir, n_tracked) -> str:
                           pct=len(members) / max(n_tracked, 1) * 100)
 
 # ---------------------------------------------------------------------------
+# Cell actions: do removes and toggles do anything?
+# ---------------------------------------------------------------------------
+
+_KIND_NAMES = {KIND_PLACE: "Place", KIND_REMOVE: "Remove", KIND_TOGGLE: "Toggle"}
+_EFFECTIVE = {KIND_PLACE: {OUT_PLACED}, KIND_REMOVE: {OUT_REMOVED}, KIND_TOGGLE: {OUT_SWITCHED}}
+_OUTCOME_NAMES = {OUT_PLACED: "placed", OUT_CONFLICT: "conflict", OUT_OWN: "own cell already",
+                  OUT_REJECTED: "rejected", OUT_OOB: "off the world", OUT_REMOVED: "removed",
+                  OUT_NO_CELL: "no cell of its own there", OUT_SWITCHED: "switched",
+                  OUT_ALREADY_SET: "already in that state"}
+
+
+def cell_action_table(actions: dict, n_plants: int) -> list:
+    """Markdown rows: per action kind, plants using it, attempts, share that
+    changed something, and the commonest outcomes."""
+    by_kind: dict = {}
+    for kind, pid, oc, cnt in zip(actions["kind"], actions["plant_id"], actions["outcome"],
+                                  actions["count"]):
+        k = by_kind.setdefault(kind, {"plants": set(), "eff_plants": set(), "n": 0, "eff": 0,
+                                      "outcomes": Counter()})
+        k["plants"].add(pid)
+        k["n"] += cnt
+        k["outcomes"][oc] += cnt
+        if oc in _EFFECTIVE[kind]:
+            k["eff"] += cnt
+            k["eff_plants"].add(pid)
+    rows = ["| Action | Plants using it | Attempts | Changed something | "
+            "Plants it ever changed something for | Outcomes |",
+            "|---|---|---|---|---|---|"]
+    for kind in (KIND_PLACE, KIND_REMOVE, KIND_TOGGLE):
+        k = by_kind.get(kind)
+        if not k:
+            rows.append(f"| {_KIND_NAMES[kind]} | 0 | 0 | — | 0 | |")
+            continue
+        outs = ", ".join(f"{_OUTCOME_NAMES.get(o, o)} {c / k['n'] * 100:.0f}%"
+                         for o, c in k["outcomes"].most_common(4))
+        rows.append(f"| {_KIND_NAMES[kind]} | {len(k['plants']):,} "
+                    f"({len(k['plants']) / max(n_plants, 1) * 100:.0f}%) | {k['n']:,} | "
+                    f"{k['eff'] / k['n'] * 100:.1f}% | {len(k['eff_plants']):,} | {outs} |")
+    return rows
+
+
+def disabled_cell_share(log_dir: str):
+    """(ticks, share of plants with a switched-off cell, share of cells off)
+    from the body samples."""
+    b = pq.read_table(os.path.join(log_dir, "bodies.parquet"),
+                      columns=["tick", "plant_id", "enabled"]).to_pydict()
+    per_tick: dict = {}
+    for tick, pid, en in zip(b["tick"], b["plant_id"], b["enabled"]):
+        d = per_tick.setdefault(tick, {"plants": set(), "off_plants": set(), "cells": 0, "off": 0})
+        d["plants"].add(pid)
+        d["cells"] += 1
+        if not en:
+            d["off"] += 1
+            d["off_plants"].add(pid)
+    ticks = sorted(per_tick)
+    return (ticks,
+            [len(per_tick[t]["off_plants"]) / max(len(per_tick[t]["plants"]), 1) for t in ticks],
+            [per_tick[t]["off"] / max(per_tick[t]["cells"], 1) for t in ticks])
+
+
+# ---------------------------------------------------------------------------
 # Brain usage: which genome addresses brains actually execute
 # ---------------------------------------------------------------------------
 
@@ -1363,7 +1440,7 @@ def prepare_run(run_dir: str, snapshot_tick, replay_ticks: int):
     log_dir = os.path.join(work, "logs")
     # Re-replay caches from before placement tracking existed
     if not all(os.path.exists(os.path.join(log_dir, f))
-               for f in ("tick_stats.parquet", "placements.parquet", "bodies.parquet",
+               for f in ("tick_stats.parquet", "cell_actions.parquet", "bodies.parquet",
                          "coverage.parquet")):
         sys.path.insert(0, _SCRIPT_DIR)
         from tree_of_life import _run_one_sim
@@ -1591,6 +1668,29 @@ def main():
     md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, seed=args.seed)})")
     md()
 
+    # ── Cell actions ─────────────────────────────────────────────────────────
+    actions = load_cell_actions(log_dir)
+    if actions is not None and "kind" in actions:
+        print("Summarising cell actions...")
+        n_seen = len(set(events["plant_id"]))
+        md("### Cell actions")
+        md()
+        md(f"Every PLACE_CELL, REMOVE_CELL and TOGGLE_CELL brains ran during the replay, and "
+           f"what came of it ({n_seen:,} plants seen). *Changed something* means a cell was "
+           f"added, removed or switched on/off.")
+        md()
+        for row in cell_action_table(actions, n_seen):
+            md(row)
+        md()
+        if os.path.exists(os.path.join(log_dir, "bodies.parquet")):
+            ticks_b, plants_off, cells_off = disabled_cell_share(log_dir)
+            if ticks_b:
+                md(f"Switched-off cells in the body samples: up to "
+                   f"{max(plants_off) * 100:.1f}% of plants had one "
+                   f"(mean {np.mean(plants_off) * 100:.1f}%); up to "
+                   f"{max(cells_off) * 100:.2f}% of all cells were off.")
+                md()
+
     # ── Brain usage and executed-region relatedness ──────────────────────────
     coverage = load_coverage(log_dir)
     exec_frac = None
@@ -1637,8 +1737,8 @@ def main():
     md()
     shown = min(n_species, args.max_species_sections)
     plans = None
-    if sim is not None and all(os.path.exists(os.path.join(log_dir, f))
-                               for f in ("placements.parquet", "bodies.parquet")):
+    if sim is not None and os.path.exists(os.path.join(log_dir, "bodies.parquet")) and \
+            load_cell_actions(log_dir) is not None:
         print("Building body plans from placements...")
         _, b_ticks, d_ticks = _event_lookups(events)
         plans = PlantPlans(log_dir, b_ticks, d_ticks, final_tick)

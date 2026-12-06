@@ -358,6 +358,8 @@ size_t Simulation::create_seeds(size_t& discarded) {
     // Each plant applies its own toggles and creates its own seeds; fathers'
     // genomes are only read.
     const uint64_t seed = world_.seed();
+    const bool log_toggles = cell_action_log_enabled_;
+    if (log_toggles) plant_toggle_log_.resize(n);
     pool_->for_each_index(n, 8, [&](size_t i) {
         Plant& plant = plants_[i];
         plant_seeds_[i].clear();
@@ -367,6 +369,17 @@ size_t Simulation::create_seeds(size_t& discarded) {
 
         for (auto& action : plant_actions_[i]) {
             if (action.type == ActionType::ToggleCell) {
+                if (log_toggles) {
+                    const PlantCell* c = plant.find_cell(action.position);
+                    const GridCoord rel = action.position - plant.primary_position();
+                    plant_toggle_log_[i].push_back(
+                        {tick_, plant.id(), CellActionRecord::Toggle, static_cast<int8_t>(rel.x),
+                         static_cast<int8_t>(rel.y), c ? c->type : CellType::Empty,
+                         !c ? CellActionRecord::NoCell
+                            : c->enabled == action.toggle_state ? CellActionRecord::AlreadySet
+                                                                : CellActionRecord::Switched,
+                         false, action.toggle_state});
+                }
                 plant.toggle_cell(action.position, action.toggle_state);
             } else if (action.type == ActionType::LaunchSeed && action.seed_params) {
                 Rng rng(rng_key(seed, tick_, RngPurpose::Seed, plant.id(), launch_index++));
@@ -387,6 +400,13 @@ size_t Simulation::create_seeds(size_t& discarded) {
         plant.advance_age();
         plant.advance_cell_ages();
     });
+
+    if (log_toggles) {
+        for (auto& list : plant_toggle_log_) {
+            cell_action_log_.insert(cell_action_log_.end(), list.begin(), list.end());
+            list.clear();
+        }
+    }
 
     discarded = 0;
     for (uint32_t d : plant_discarded_) discarded += d;
@@ -465,7 +485,7 @@ struct ActionOutput {
     std::vector<GridWrite> grid;
     std::vector<PlantEffect> effects;
     std::vector<GridCoord> ignitions;
-    std::vector<PlacementRecord> placements;  // only with the placement log on
+    std::vector<CellActionRecord> records;  // only with the cell action log on
     size_t placed = 0;
     size_t removed = 0;
     size_t cancelled = 0;
@@ -528,15 +548,23 @@ TickStats Simulation::apply_actions() {
     group_start.push_back(refs.size());
     const size_t groups = group_start.size() - 1;
 
-    const bool log_placements = placement_log_enabled_;
-    auto log_placement = [&](ActionOutput& out, const Plant& plant, const QueuedAction& a,
-                             PlacementRecord::Outcome outcome) {
-        if (!log_placements) return;
+    const bool log_actions = cell_action_log_enabled_;
+    auto log_action = [&](ActionOutput& out, const Plant& plant, const QueuedAction& a,
+                          CellActionRecord::Outcome outcome) {
+        if (!log_actions) return;
         const GridCoord rel = a.position - plant.primary_position();
-        const bool adjacent = world_.in_bounds(a.position) &&
+        const bool place = a.type == ActionType::PlaceCell;
+        CellType type = a.cell_type;
+        if (!place) {
+            const PlantCell* c = plant.find_cell(a.position);
+            type = c ? c->type : CellType::Empty;
+        }
+        const bool adjacent = place && world_.in_bounds(a.position) &&
                               plant.is_adjacent_to_plant(a.position, world_);
-        out.placements.push_back({tick_, plant.id(), static_cast<int8_t>(rel.x),
-                                  static_cast<int8_t>(rel.y), a.cell_type, outcome, adjacent});
+        out.records.push_back({tick_, plant.id(),
+                               place ? CellActionRecord::Place : CellActionRecord::Remove,
+                               static_cast<int8_t>(rel.x), static_cast<int8_t>(rel.y), type,
+                               outcome, adjacent, false});
     };
 
     auto outputs = parallel_chunks<ActionOutput>(*pool_, groups, kGroupGrain,
@@ -558,10 +586,11 @@ TickStats Simulation::apply_actions() {
                     if (r > b && refs[r].plant == refs[r - 1].plant) continue;
                     const Plant& p = plants_[refs[r].plant];
                     if (!p.is_alive()) continue;
+                    log_action(out, p, plant_actions_[refs[r].plant][refs[r].ordinal],
+                               CellActionRecord::Conflict);
                     for (size_t q = r; q < e && refs[q].plant == refs[r].plant; ++q) {
                         const QueuedAction& a = plant_actions_[refs[q].plant][refs[q].ordinal];
                         if (a.type == ActionType::PlaceCell) {
-                            log_placement(out, p, a, PlacementRecord::Conflict);
                             out.effects.push_back({refs[r].plant, key, PlantEffect::Charge,
                                                    a.cell_type, a.position});
                             break;
@@ -581,9 +610,12 @@ TickStats Simulation::apply_actions() {
 
             if (action.type == ActionType::RemoveCell) {
                 if (pos != plant.primary_position() && plant.find_cell(pos)) {
+                    log_action(out, plant, action, CellActionRecord::Removed);
                     if (world_.in_bounds(pos)) out.grid.push_back({pos, 0, CellType::Empty, true});
                     out.effects.push_back({pi, key, PlantEffect::RemoveCell, CellType::Empty, pos});
                     ++out.removed;
+                } else {
+                    log_action(out, plant, action, CellActionRecord::NoCell);
                 }
                 continue;
             }
@@ -592,14 +624,14 @@ TickStats Simulation::apply_actions() {
             if (!world_.in_bounds(pos)) {
                 // Out-of-bounds placement: charge full cost but don't place
                 out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
-                log_placement(out, plant, action, PlacementRecord::OutOfBounds);
+                log_action(out, plant, action, CellActionRecord::OutOfBounds);
                 continue;
             }
             const WorldCell& wc = world_.cell_at(pos);
             if (wc.is_occupied() && wc.plant_id == plant.id()) {
                 // Placing on own existing cell: charge 10% of build cost
                 out.effects.push_back({pi, key, PlantEffect::Penalty, action.cell_type, pos});
-                log_placement(out, plant, action, PlacementRecord::OwnCell);
+                log_action(out, plant, action, CellActionRecord::OwnCell);
                 continue;
             }
 
@@ -626,10 +658,10 @@ TickStats Simulation::apply_actions() {
                 out.effects.push_back({pi, key, PlantEffect::AddCell, action.cell_type, pos});
                 if (action.cell_type == CellType::FireStarter) out.ignitions.push_back(pos);
                 ++out.placed;
-                log_placement(out, plant, action, PlacementRecord::Placed);
+                log_action(out, plant, action, CellActionRecord::Placed);
             } else {
                 if (displaced) out.grid.push_back({pos, 0, CellType::Empty, true});
-                log_placement(out, plant, action, PlacementRecord::Rejected);
+                log_action(out, plant, action, CellActionRecord::Rejected);
             }
         }
     });
@@ -642,7 +674,7 @@ TickStats Simulation::apply_actions() {
         std::vector<std::vector<PlantEffect>> e;
         std::vector<std::vector<GridCoord>> f;
         for (auto& o : outputs) {
-            placement_log_.insert(placement_log_.end(), o.placements.begin(), o.placements.end());
+            cell_action_log_.insert(cell_action_log_.end(), o.records.begin(), o.records.end());
             stats.cells_placed += o.placed;
             stats.cells_removed += o.removed;
             stats.placements_cancelled += o.cancelled;

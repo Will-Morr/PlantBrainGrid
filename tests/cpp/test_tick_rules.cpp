@@ -541,10 +541,10 @@ TEST_CASE("No plant keeps cells detached from its primary", "[rules]") {
     REQUIRE(burned > 20);
 }
 
-TEST_CASE("The placement log records each attempt and its outcome", "[rules][placement_log]") {
-    using R = PlacementRecord;
+TEST_CASE("The cell action log records each placement and its outcome", "[rules][cell_action_log]") {
+    using R = CellActionRecord;
     Simulation sim(40, 40, 1);
-    sim.enable_placement_log(true);
+    sim.enable_cell_action_log(true);
     // Plant A: one valid leaf, one leaf two tiles out (not adjacent yet), one
     // on its own primary, and one off the west edge of the world
     rich_plant(sim, {1, 20}, placer({{kLeaf, 1, 0}, {kLeaf, 0, 2}, {kLeaf, 0, 0}, {kLeaf, -3, 0}}));
@@ -553,8 +553,8 @@ TEST_CASE("The placement log records each attempt and its outcome", "[rules][pla
     rich_plant(sim, {21, 20}, placer({{kLeaf, -1, 0}}));
     sim.advance_tick();
 
-    auto log = sim.take_placement_log();
-    REQUIRE(sim.take_placement_log().empty());  // taking clears it
+    auto log = sim.take_cell_action_log();
+    REQUIRE(sim.take_cell_action_log().empty());  // taking clears it
     const uint64_t a = sim.plants()[0].id();
     std::map<std::pair<int, int>, R> mine;
     size_t conflicts = 0;
@@ -580,7 +580,7 @@ TEST_CASE("The placement log records each attempt and its outcome", "[rules][pla
 
     // Next tick the leaf at (+1,0) is its own cell
     sim.advance_tick();
-    log = sim.take_placement_log();
+    log = sim.take_cell_action_log();
     bool saw_own = false;
     for (const R& r : log) {
         if (r.plant_id == a && r.dx == 1 && r.dy == 0) {
@@ -591,26 +591,27 @@ TEST_CASE("The placement log records each attempt and its outcome", "[rules][pla
     }
     REQUIRE(saw_own);
 
-    sim.enable_placement_log(false);
+    sim.enable_cell_action_log(false);
     sim.advance_tick();
-    REQUIRE(sim.take_placement_log().empty());
+    REQUIRE(sim.take_cell_action_log().empty());
 }
 
-TEST_CASE("The placement log only observes and is thread-count invariant",
-          "[rules][placement_log][threads]") {
+TEST_CASE("The cell action log only observes and is thread-count invariant",
+          "[rules][cell_action_log][threads]") {
     auto run = [](bool log_on, unsigned threads) {
         Simulation sim(64, 64, 11);
         sim.set_thread_count(threads);
         sim.enable_auto_spawn(true, 40);
-        sim.enable_placement_log(log_on);
+        sim.enable_cell_action_log(log_on);
         std::vector<uint64_t> hashes;
-        std::vector<std::tuple<uint64_t, uint64_t, int, int, int, int, bool>> records;
+        std::vector<std::tuple<uint64_t, uint64_t, int, int, int, int, int, bool, bool>> records;
         for (int t = 0; t < 40; ++t) {
             sim.advance_tick();
             hashes.push_back(sim.state_hash());
-            for (const auto& r : sim.take_placement_log()) {
-                records.emplace_back(r.tick, r.plant_id, r.dx, r.dy, static_cast<int>(r.type),
-                                     static_cast<int>(r.outcome), r.adjacent);
+            for (const auto& r : sim.take_cell_action_log()) {
+                records.emplace_back(r.tick, r.plant_id, static_cast<int>(r.kind), r.dx, r.dy,
+                                     static_cast<int>(r.type), static_cast<int>(r.outcome),
+                                     r.adjacent, r.state);
             }
         }
         return std::make_pair(hashes, records);
@@ -666,4 +667,46 @@ TEST_CASE("Brain coverage only observes", "[rules][coverage][threads]") {
     const auto off = run(false, 4);
     REQUIRE(run(true, 1) == off);
     REQUIRE(run(true, 8) == off);
+}
+
+TEST_CASE("The cell action log records removes and toggles and their outcomes",
+          "[rules][cell_action_log]") {
+    using R = CellActionRecord;
+    // Toggle (+1,0) off twice, toggle an empty tile, remove the primary, remove
+    // (+1,0), remove an empty tile
+    std::vector<uint8_t> g(1024, OP_HALT);
+    size_t ip = NUM_REGISTERS;
+    for (uint8_t b : {OP_TOGGLE_CELL, off(1), off(0), uint8_t{0},
+                      OP_TOGGLE_CELL, off(1), off(0), uint8_t{0},
+                      OP_TOGGLE_CELL, off(5), off(5), uint8_t{1},
+                      OP_REMOVE_CELL, off(0), off(0),
+                      OP_REMOVE_CELL, off(1), off(0),
+                      OP_REMOVE_CELL, off(3), off(3), OP_HALT}) {
+        g[ip++] = b;
+    }
+    Simulation sim(40, 40, 1);
+    sim.enable_cell_action_log(true);
+    Plant* p = rich_plant(sim, {20, 20}, g);
+    REQUIRE(p->place_cell_free(CellType::SmallLeaf, {21, 20}, sim.world()));
+    sim.advance_tick();
+    REQUIRE(sim.plants()[0].find_cell({21, 20}) == nullptr);
+
+    std::vector<std::tuple<int, int, int, int, int>> got;  // kind, dx, dy, outcome, type
+    for (const R& r : sim.take_cell_action_log()) {
+        got.emplace_back(r.kind, r.dx, r.dy, r.outcome, static_cast<int>(r.type));
+    }
+    std::sort(got.begin(), got.end());
+    const int leaf = static_cast<int>(CellType::SmallLeaf);
+    const int empty = static_cast<int>(CellType::Empty);
+    const int primary = static_cast<int>(CellType::Primary);
+    std::vector<std::tuple<int, int, int, int, int>> want = {
+        {R::Remove, 0, 0, R::NoCell, primary},
+        {R::Remove, 1, 0, R::Removed, leaf},
+        {R::Remove, 3, 3, R::NoCell, empty},
+        {R::Toggle, 1, 0, R::Switched, leaf},
+        {R::Toggle, 1, 0, R::AlreadySet, leaf},
+        {R::Toggle, 5, 5, R::NoCell, empty},
+    };
+    std::sort(want.begin(), want.end());
+    REQUIRE(got == want);
 }

@@ -28,24 +28,32 @@ struct TickStats {
     size_t plants_died = 0;
 };
 
-// One PLACE_CELL a brain queued, and what became of it (see
-// Simulation::enable_placement_log). Only the first action a plant queues for
-// a tile in a tick counts, so at most one record per (plant, tile, tick).
-struct PlacementRecord {
+// One PLACE_CELL, REMOVE_CELL or TOGGLE_CELL a brain queued, and what became
+// of it (see Simulation::enable_cell_action_log). For placements and removals
+// only the first action a plant queues for a tile in a tick counts, so there
+// is at most one such record per (plant, tile, tick); every toggle is recorded.
+struct CellActionRecord {
+    enum Kind : uint8_t { Place = 0, Remove = 1, Toggle = 2 };
     enum Outcome : uint8_t {
-        Placed = 0,      // the cell was added
-        Conflict = 1,    // another plant targeted the same tile; both cancel
-        OwnCell = 2,     // the plant already has a cell there
-        Rejected = 3,    // failed the shape rules (not adjacent, blocked by a thorn, ...)
-        OutOfBounds = 4,
+        Placed = 0,       // place: the cell was added
+        Conflict = 1,     // place/remove: another plant targeted the same tile; all cancel
+        OwnCell = 2,      // place: the plant already has a cell there
+        Rejected = 3,     // place: failed the shape rules (not adjacent, blocked by a thorn, ...)
+        OutOfBounds = 4,  // place: target off the world
+        Removed = 5,      // remove: one of the plant's cells was removed
+        NoCell = 6,       // remove/toggle: no cell of the plant's there (or its primary, for remove)
+        Switched = 7,     // toggle: the cell changed state
+        AlreadySet = 8,   // toggle: the cell was already in that state
     };
     uint64_t tick;
     uint64_t plant_id;
+    Kind kind;
     int8_t dx;           // target relative to the plant's primary cell
     int8_t dy;
-    CellType type;
+    CellType type;       // place: requested type; remove/toggle: the target cell's type (Empty if none)
     Outcome outcome;
-    bool adjacent;       // target touched the plant's body at the start of the phase
+    bool adjacent;       // place: target touched the plant's body at the start of the phase
+    bool state;          // toggle: the state requested (true = enabled)
 };
 
 // Callback types for simulation events
@@ -116,13 +124,14 @@ public:
     void copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
                    uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const;
 
-    // Opt-in record of every cell placement brains attempt, for analysis. It
-    // only observes: the simulation evolves identically with it on or off,
-    // and the records (in tile order) are the same for any thread count.
-    // Records accumulate until taken.
-    void enable_placement_log(bool enable) { placement_log_enabled_ = enable; }
-    bool placement_log_enabled() const { return placement_log_enabled_; }
-    std::vector<PlacementRecord> take_placement_log() { return std::exchange(placement_log_, {}); }
+    // Opt-in record of every cell placement, removal and toggle brains
+    // attempt, for analysis. It only observes: the simulation evolves
+    // identically with it on or off, and the records (placements and removals
+    // in tile order, then toggles in plant order) are the same for any thread
+    // count. Records accumulate until taken.
+    void enable_cell_action_log(bool enable) { cell_action_log_enabled_ = enable; }
+    bool cell_action_log_enabled() const { return cell_action_log_enabled_; }
+    std::vector<CellActionRecord> take_cell_action_log() { return std::exchange(cell_action_log_, {}); }
 
     // Wall-clock time per tick phase, accumulated since the last reset
     const PhaseTimings& phase_timings() const { return timings_; }
@@ -159,8 +168,9 @@ private:
     PhaseTimings timings_;
     unsigned int thread_count_;
 
-    bool placement_log_enabled_ = false;
-    std::vector<PlacementRecord> placement_log_;
+    bool cell_action_log_enabled_ = false;
+    std::vector<CellActionRecord> cell_action_log_;
+    std::vector<std::vector<CellActionRecord>> plant_toggle_log_;  // by plant index, per tick
     std::unique_ptr<ThreadPool> pool_;
 
     // Per-tick scratch, reused across ticks
