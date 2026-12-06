@@ -41,6 +41,7 @@ void Brain::write(uint16_t addr, uint8_t value) {
 }
 
 void Brain::randomize_range(uint16_t start, uint16_t length, Rng& rng) {
+    ++effects_;  // consumes random draws
     uint64_t bits = 0;
     for (uint16_t i = 0; i < length && (start + i) < memory_.size(); ++i) {
         if (i % 8 == 0) bits = rng();
@@ -60,7 +61,10 @@ uint16_t Brain::resolve_address(uint16_t addr) {
     if (!(addr & SECOND_BIT_MASK)) {
         // MSB set, second bit clear — modulo with 8 to pick a register
         uint8_t reg_idx = static_cast<uint8_t>(addr % NUM_REGISTERS);
-        last_register_ = reg_idx;
+        if (last_register_ != reg_idx) {
+            last_register_ = reg_idx;
+            ++effects_;
+        }
         return reg_idx;
     } else {
         // MSB set, second bit set — use the most recently referenced register
@@ -69,6 +73,7 @@ uint16_t Brain::resolve_address(uint16_t addr) {
 }
 
 void Brain::push_stack(uint16_t addr) {
+    ++effects_;
     call_stack_.push_back(addr);
 }
 
@@ -76,6 +81,7 @@ uint16_t Brain::pop_stack() {
     if (call_stack_.empty()) {
         return 0;
     }
+    ++effects_;
     uint16_t addr = call_stack_.back();
     call_stack_.pop_back();
     return addr;
@@ -123,10 +129,54 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
     }
 
     uint32_t instruction_count = 0;
+    const uint32_t limit = cfg.max_instructions_per_tick;
+    last_skipped_ = 0;
 
-    while (!halted_ && instruction_count < cfg.max_instructions_per_tick) {
+    // Loop detection: for each instruction address, the instruction count and
+    // effects_ value at its last visit this tick. A generation number marks
+    // entries from this call, so the table never needs clearing.
+    struct Visit {
+        uint32_t generation;
+        uint32_t count;
+        uint64_t effects;
+    };
+    thread_local std::vector<Visit> visits;
+    thread_local uint32_t generation = 0;
+    if (visits.size() < memory_.size()) visits.assign(memory_.size(), Visit{0, 0, 0});
+    if (++generation == 0) {
+        std::fill(visits.begin(), visits.end(), Visit{0, 0, 0});
+        generation = 1;
+    }
+    // Tracing records every step, so it runs without skipping
+    bool may_skip = !trace_enabled_;
+
+    while (!halted_ && instruction_count < limit) {
+        if (may_skip && ip_ < visits.size()) {
+            Visit& v = visits[ip_];
+            if (v.generation == generation && v.effects == effects_) {
+                // Same instruction, nothing changed since: the state is the
+                // same as it was then, so execution repeats with this period
+                // until the limit. Skip whole periods; run the rest normally.
+                const uint32_t period = instruction_count - v.count;
+                const uint32_t skip = (limit - instruction_count) / period * period;
+                instruction_count += skip;
+                last_skipped_ = skip;
+                may_skip = false;
+                if (instruction_count >= limit) break;
+            } else {
+                v = Visit{generation, instruction_count, effects_};
+            }
+        }
+
+        const size_t actions_before = actions.size();
+        const size_t criteria_before = mate_search_.criteria.size();
+        const uint32_t oob_before = oob_count_;
         if (!execute_instruction(plant, world, rng, actions)) {
             break;
+        }
+        if (actions.size() != actions_before || mate_search_.criteria.size() != criteria_before ||
+            oob_count_ != oob_before) {
+            ++effects_;
         }
         ++instruction_count;
     }
@@ -184,7 +234,10 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             ++oob_count_;
             return;
         }
-        memory_[addr] = val;
+        if (memory_[addr] != val) {
+            memory_[addr] = val;
+            ++effects_;
+        }
     };
 
     switch (opcode) {

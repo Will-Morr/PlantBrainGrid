@@ -107,6 +107,10 @@ public:
     void halt() { halted_ = true; }
     void reset_halt() { halted_ = false; }
 
+    // Instructions skipped by loop detection in the last execute_tick
+    // (they would have repeated an unchanged state exactly)
+    uint32_t last_skipped_instructions() const { return last_skipped_; }
+
     // Execute one tick of brain logic
     // Returns queued actions and modifies plant resources on errors.
     // rng is used for the RANDOMIZE instruction; the simulation passes a
@@ -138,6 +142,14 @@ private:
 
     // Out-of-bounds tracking for current tick
     uint32_t oob_count_ = 0;
+
+    // Bumped on every change to state that execution can observe or that
+    // outlives the tick (memory, register choice, call stack, OOB count, mate
+    // criteria, queued actions, random draws). If execution returns to an
+    // instruction with this unchanged since its last visit there, the brain is
+    // in a loop that changes nothing, and execute_tick skips ahead.
+    uint64_t effects_ = 0;
+    uint32_t last_skipped_ = 0;
 
     // Last-referenced register index (for register addressing mode)
     uint8_t last_register_ = 0;

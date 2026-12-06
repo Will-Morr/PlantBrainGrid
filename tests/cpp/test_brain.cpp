@@ -666,3 +666,127 @@ TEST_CASE("Place cells in all four directions", "[brain]") {
     REQUIRE(p->find_cell({50, 51}) != nullptr);  // down
     REQUIRE(p->find_cell({50, 49}) != nullptr);  // up
 }
+
+// ─── Loop skipping ──────────────────────────────────────────────────────────
+// A brain that returns to an instruction with nothing changed since its last
+// visit skips ahead to the instruction limit. Tracing turns skipping off, so a
+// traced brain is the full-length reference.
+
+namespace {
+
+struct BrainRun {
+    std::vector<uint8_t> memory;
+    uint16_t ip;
+    uint8_t last_register;
+    float energy;
+    std::vector<std::tuple<int, int, int, int, bool>> actions;  // type, x, y, cell, toggle
+    size_t criteria;
+    uint32_t skipped;
+};
+
+BrainRun run_brain(const std::vector<uint8_t>& genome, bool trace, int ticks, uint64_t seed) {
+    World world(100, 100, 7);
+    Plant plant(1, {50, 50}, genome);
+    plant.resources() = Resources{1e6f, 1e6f, 1e6f};
+    plant.brain().enable_tracing(trace);
+    BrainRun r{};
+    for (int t = 0; t < ticks; ++t) {
+        Rng rng(seed + t);
+        auto actions = plant.brain().execute_tick(plant, world, rng);
+        for (const auto& a : actions) {
+            r.actions.emplace_back(static_cast<int>(a.type), a.position.x, a.position.y,
+                                   static_cast<int>(a.cell_type), a.toggle_state);
+        }
+        r.skipped += plant.brain().last_skipped_instructions();
+    }
+    r.memory = plant.brain().memory();
+    r.ip = plant.brain().ip();
+    r.last_register = plant.brain().last_register();
+    r.energy = plant.resources().energy;
+    r.criteria = plant.brain().mate_search().criteria.size();
+    return r;
+}
+
+void require_same(const BrainRun& fast, const BrainRun& full) {
+    REQUIRE(fast.memory == full.memory);
+    REQUIRE(fast.ip == full.ip);
+    REQUIRE(fast.last_register == full.last_register);
+    REQUIRE(fast.energy == full.energy);
+    REQUIRE(fast.actions == full.actions);
+    REQUIRE(fast.criteria == full.criteria);
+}
+
+std::vector<uint8_t> program(std::initializer_list<uint8_t> code) {
+    std::vector<uint8_t> g(1024, 0);
+    std::copy(code.begin(), code.end(), g.begin() + P);
+    return g;
+}
+
+}  // namespace
+
+TEST_CASE("A loop that changes nothing is skipped with identical results", "[brain][loops]") {
+    // JUMP to itself forever
+    auto g = program({OP_JUMP, P, 0});
+    auto fast = run_brain(g, false, 3, 1);
+    auto full = run_brain(g, true, 3, 1);
+    require_same(fast, full);
+    REQUIRE(fast.skipped > 2900);
+    REQUIRE(full.skipped == 0);
+}
+
+TEST_CASE("A loop rewriting the same value is skipped", "[brain][loops]") {
+    // [P+100] = 5; then forever: COPY [P+101] <- [P+100]; JUMP back
+    auto g = program({OP_LOAD_IMM, P + 100, 0, 5,
+                      OP_COPY, P + 101, 0, P + 100, 0,
+                      OP_JUMP, P + 4, 0});
+    auto fast = run_brain(g, false, 2, 1);
+    require_same(fast, run_brain(g, true, 2, 1));
+    REQUIRE(fast.skipped > 0);
+}
+
+TEST_CASE("Loops with effects run in full", "[brain][loops]") {
+    SECTION("a counter changes memory every pass") {
+        auto g = program({OP_ADD, P + 100, 0, P + 100, 0, P + 101, 0,
+                          OP_JUMP, P, 0});
+        g[P + 101] = 1;
+        auto fast = run_brain(g, false, 2, 1);
+        require_same(fast, run_brain(g, true, 2, 1));
+        REQUIRE(fast.skipped == 0);
+    }
+    SECTION("an out-of-bounds read costs a penalty every pass") {
+        auto g = program({OP_COPY, P + 100, 0, 0xFF, 0x3F,  // read address 0x3FFF
+                          OP_JUMP, P, 0});
+        auto fast = run_brain(g, false, 2, 1);
+        require_same(fast, run_brain(g, true, 2, 1));
+        REQUIRE(fast.skipped == 0);
+    }
+    SECTION("queuing an action every pass") {
+        auto g = program({OP_PLACE_CELL, 2, 1, 0, OP_JUMP, P, 0});
+        auto fast = run_brain(g, false, 1, 1);
+        auto full = run_brain(g, true, 1, 1);
+        require_same(fast, full);
+        REQUIRE(fast.skipped == 0);
+        REQUIRE(full.actions.size() > 100);
+    }
+}
+
+TEST_CASE("Loop skipping never changes what a brain does (random genomes)", "[brain][loops]") {
+    std::mt19937_64 gen(2024);
+    uint64_t skipped_total = 0;
+    for (int i = 0; i < 3000; ++i) {
+        std::vector<uint8_t> g(1024);
+        for (auto& b : g) b = static_cast<uint8_t>(gen());
+        // Bias half the genomes toward control flow so loops are common
+        if (i % 2) {
+            for (size_t k = 0; k < g.size(); k += 3) {
+                if (gen() % 2) g[k] = static_cast<uint8_t>(gen() % 0x0B);
+            }
+        }
+        auto fast = run_brain(g, false, 4, i);
+        auto full = run_brain(g, true, 4, i);
+        INFO("genome " << i);
+        require_same(fast, full);
+        skipped_total += fast.skipped;
+    }
+    REQUIRE(skipped_total > 0);
+}

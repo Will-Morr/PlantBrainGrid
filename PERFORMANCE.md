@@ -73,6 +73,20 @@ selection also no longer gives up when there is nothing to rank candidates
 by (no criteria, zero distance bias): any mate in range is taken, ties to
 the lower id. Timings are unchanged.
 
+### Skipping brain loops that change nothing (results unchanged)
+
+About half of random-genome brains run into the 1,000-instruction limit
+every tick, and three quarters of those spend the end of it in a loop that
+changes nothing. The interpreter now notices when it returns to an
+instruction with no change since its last visit there (memory, register
+choice, call stack, out-of-bounds count, mate criteria, queued actions,
+random draws): the state is then identical, so it skips whole repetitions up
+to the limit and runs only the remainder, ending in exactly the same state
+with the same penalty. Tracing turns this off. verify_hashes.sh is
+unchanged and a fuzz test compares 3,000 random genomes with and without
+it. random-1k-8k: brains 7.0 -> 5.2 ms, tick 11.9 -> 9.2 ms. Brains that
+halt (as the reproducer does) are unaffected.
+
 ### Behaviour change: seeds that cannot survive a tick are not made
 
 A new plant pays its primary cell's energy maintenance (0.1 by default) in

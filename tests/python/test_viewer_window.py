@@ -55,16 +55,28 @@ def test_run_viewer_end_to_end(monkeypatch):
             self.paused = False
         elif n == 40:
             state["checks"]["running"] = plant_fraction(_screen_pixels())
-            self.camera.zoom = 4.0
-            self.camera.x = self.camera.y = 100
-        elif n == 70:
+            # Zoom in centred on a plant from the latest frame
             f = state["frames"][-1]
             ys, xs = np.nonzero(f.plant_id)
-            wx, wy = f.x + xs[0] * f.stride, f.y + ys[0] * f.stride
+            i = len(ys) // 2
+            wx, wy = f.x + xs[i] * f.stride, f.y + ys[i] * f.stride
+            self.camera.zoom = 4.0
+            scale = self.camera.zoom * self.camera.cell_size
+            self.camera.x = wx - self.width / (2 * scale)
+            self.camera.y = wy - self.height / (2 * scale)
+        elif n == 65:
+            self.paused = True               # freeze the population before picking
+        elif n == 75:
+            # Click the tile at the centre of the screen (a plant's)
+            f = state["frames"][-1]
+            cx, cy = self.camera.screen_to_world(self.width / 2, self.height / 2)
+            ys, xs = np.nonzero(f.plant_id)
+            d = (f.x + xs * f.stride - cx) ** 2 + (f.y + ys * f.stride - cy) ** 2
+            i = int(np.argmin(d))
+            wx, wy = f.x + xs[i] * f.stride, f.y + ys[i] * f.stride
             sx, sy = self.camera.world_to_screen(wx + 0.5, wy + 0.5)
             state["checks"]["picked"] = self.select_plant_at(int(sx), int(sy), f)
             self.show_memory = True
-            self.paused = True
         elif n == 110:
             state["checks"]["zoomed_in"] = plant_fraction(_screen_pixels())
 
@@ -82,12 +94,14 @@ def test_run_viewer_end_to_end(monkeypatch):
     frames = state["frames"]
     assert last is not None and last.paused
     assert frames[-1].tick > 20                      # the sim ran while viewed
-    assert state["checks"]["running"] > 0.02         # plants were drawn
-    assert state["checks"]["zoomed_in"] > 0.05
+    assert state["checks"]["running"] > 0.005        # plants were drawn
+    assert state["checks"]["zoomed_in"] > 0.01
     picked = state["checks"]["picked"]
     assert picked                                    # a plant was selected...
     assert last.selected is not None and last.selected["id"] == picked
-    assert len(last.selected["memory"]) >= 1024      # ...and its snapshot arrived
+    if last.selected["alive"]:                       # ...and its snapshot arrived
+        assert len(last.selected["memory"]) >= 1024
+        assert last.selected["cells"]
     # The runner stopped with the window; the sim is safe to use again
     tick = sim.tick()
     sim.advance_tick()

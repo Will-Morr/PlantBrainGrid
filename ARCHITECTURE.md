@@ -104,6 +104,8 @@ Brain execution is parallelizable across all plants. Actions (cell placements, t
 
 See [Tick pipeline and threading](#tick-pipeline-and-threading) for how every phase runs in parallel.
 
+**Loop skipping:** if execution returns to an instruction with nothing changed since its last visit there (memory, register choice, call stack, out-of-bounds count, mate criteria, queued actions, random draws), the brain is in a loop that can only repeat until the instruction limit. Whole repetitions are skipped and the remainder runs normally, so the end state and penalty are exactly those of running to the limit. Disabled while tracing.
+
 **Error Handling (Non-Fatal):**
 - **Out-of-bounds memory access**: Incurs resource penalty (configurable energy cost), returns 0 for reads, ignores writes
 - **Instruction limit exceeded**: Incurs resource penalty, halts execution for tick (not infinite loop death)
