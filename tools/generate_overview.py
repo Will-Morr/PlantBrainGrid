@@ -484,19 +484,42 @@ def snapshot_stats(sim) -> dict:
 # Species: average-linkage clustering on genome byte differences
 # ---------------------------------------------------------------------------
 
-def cluster_species(genomes: np.ndarray, threshold: float, min_size: int):
+def auto_cut(Z: np.ndarray, min_size: int, top: int = 40) -> float:
+    """Cut height for a dendrogram: the middle of the widest gap between the
+    heights of its top `top` real splits (merges of two groups of min_size+
+    plants; a lone outlier joining late is not a split). Genomes drift apart
+    over a run (late on, even plants of one lineage differ in ~90% of bytes),
+    so a fixed byte cut stops matching the lineages; the widest gap tracks them."""
+    n = len(Z) + 1
+    size = np.concatenate([np.ones(n), Z[:, 3]])
+    left, right = Z[:, 0].astype(int), Z[:, 1].astype(int)
+    real = np.minimum(size[left], size[right]) >= min_size
+    h = np.sort(Z[real, 2])[-top:]
+    if len(h) == 0:
+        return float(Z[-1, 2]) + 1          # no real split: one group
+    if len(h) == 1:
+        return float(h[0]) - 1e-6           # split there
+    gaps = np.diff(h)
+    i = int(np.argmax(gaps))
+    return float((h[i] + h[i + 1]) / 2)
+
+
+def cluster_species(genomes: np.ndarray, threshold, min_size: int):
     """Group genomes whose clusters differ by at most `threshold` bytes on
-    average (average linkage). Labels are 0.. by size, largest first; plants in
-    groups smaller than min_size get -1. Returns (labels, leaf_order, condensed
-    distances, n_groups_any_size)."""
+    average (average linkage); threshold None picks it with auto_cut. Labels
+    are 0.. by size, largest first; plants in groups smaller than min_size get
+    -1. Returns (labels, leaf_order, condensed distances, n_groups_any_size,
+    threshold used)."""
     from scipy.spatial.distance import pdist
     from scipy.cluster.hierarchy import linkage, fcluster, leaves_list
 
     n = len(genomes)
     if n < 2:
-        return np.zeros(n, dtype=int), np.arange(n), np.zeros(0), n
+        return np.zeros(n, dtype=int), np.arange(n), np.zeros(0), n, threshold or 0.0
     d = pdist(genomes, metric="hamming") * genomes.shape[1]
     Z = linkage(d, method="average")
+    if threshold is None:
+        threshold = auto_cut(Z, min_size)
     raw = fcluster(Z, t=threshold, criterion="distance")
     counts = Counter(raw.tolist())
     labels = np.full(n, -1, dtype=int)
@@ -504,7 +527,7 @@ def cluster_species(genomes: np.ndarray, threshold: float, min_size: int):
         if size < min_size:
             break
         labels[raw == cl] = rank
-    return labels, leaves_list(Z), d, len(counts)
+    return labels, leaves_list(Z), d, len(counts), threshold
 
 
 def species_name(label: int) -> str:
@@ -559,20 +582,18 @@ def plot_run_history(sim_log: str, img_dir: str, mark_tick=None) -> str:
     return "images/run_history.png"
 
 
-def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=500, seed=0,
+def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, cond_d=None,
                      title="Genome relatedness", fname="relatedness.png") -> str:
-    """Pairwise byte-difference heatmap, rows in dendrogram order, with a species
-    colour strip along both axes."""
+    """Pairwise byte-difference heatmap of every plant, rows in dendrogram
+    order, with a species colour strip along both axes. `cond_d` is the
+    condensed distance vector from cluster_species (computed if not given)."""
     from matplotlib.colors import ListedColormap, LogNorm
-    n = len(genomes)
+    from scipy.spatial.distance import pdist, squareform
     order = np.asarray(leaf_order)
-    if n > max_plants:
-        rng = np.random.default_rng(seed)
-        chosen = np.zeros(n, dtype=bool)
-        chosen[rng.choice(n, size=max_plants, replace=False)] = True
-        order = order[chosen[order]]
+    if cond_d is None:
+        cond_d = pdist(genomes, metric="hamming") * genomes.shape[1]
+    D = squareform(np.asarray(cond_d, dtype=np.float32))[np.ix_(order, order)]
     g = genomes[order]
-    D = (g[:, None, :] != g[None, :, :]).sum(axis=2)
     lab = labels[order]
 
     fig = plt.figure(figsize=(9.5, 8.5))
@@ -587,8 +608,10 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=5
     L = g.shape[1]
     chance = L / 256
     shared = np.maximum(L - D, chance)
+    del D
+    # Antialiased: thousands of rows are resampled to the image's pixels
     im = ax.imshow(shared, cmap="inferno", norm=LogNorm(vmin=chance, vmax=L),
-                   interpolation="nearest", aspect="auto")
+                   interpolation="antialiased", aspect="auto")
     ax.set_xticks([])
     ax.set_yticks([])
 
@@ -1479,9 +1502,10 @@ def main():
                              "with their real bodies")
     parser.add_argument("--sim-log", default=None,
                         help="big_sim.sh sim.log, for a whole-run population plot")
-    parser.add_argument("--species-threshold", type=float, default=400,
+    parser.add_argument("--species-threshold", type=float, default=None,
                         help="Average-linkage cut: genomes whose groups differ by at most "
-                             "this many bytes on average are one species")
+                             "this many bytes on average are one species (default: the "
+                             "widest gap between the dendrogram's top merge heights)")
     parser.add_argument("--min-species-size", type=int, default=10,
                         help="Smaller groups are reported together as 'minor'")
     parser.add_argument("--max-species-sections", type=int, default=8,
@@ -1578,9 +1602,10 @@ def main():
         pop = pop.subset(np.sort(rng.choice(len(pop), size=args.max_plants, replace=False)))
         print(f"[INFO] Subsampled to {args.max_plants} plants")
 
-    print(f"Clustering {len(pop)} genomes into species (threshold {args.species_threshold:g})...")
-    labels, leaf_order, cond_d, n_groups = cluster_species(
+    print(f"Clustering {len(pop)} genomes into species...")
+    labels, leaf_order, cond_d, n_groups, species_cut = cluster_species(
         pop.genomes, args.species_threshold, args.min_species_size)
+    print(f"  cut at {species_cut:.0f} bytes")
     n_species = int(labels.max() + 1) if (labels >= 0).any() else 0
     palette = make_palette(n_species)
     shares = np.array([(labels == sp).mean() for sp in range(n_species)])
@@ -1694,14 +1719,16 @@ def main():
     md("## Species")
     md()
     md(f"{len(pop):,} {pop.source}, grouped by average-linkage clustering on genome byte "
-       f"differences, cut at {args.species_threshold:g} bytes. Groups under "
+       f"differences, cut at {species_cut:.0f} bytes"
+       f"{' (picked at the widest gap between merge heights)' if args.species_threshold is None else ''}"
+       f". Groups under "
        f"{args.min_species_size} plants are shown as *minor*.")
     md()
     md(f"![Species sizes]({plot_species_composition(labels, palette, img_dir, n_species)})")
     md()
     md("### Relatedness")
     md()
-    md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, seed=args.seed)})")
+    md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, cond_d)})")
     md()
 
     # ── Cell actions ─────────────────────────────────────────────────────────
@@ -1751,7 +1778,7 @@ def main():
         if L >= 8:
             sub = pop.genomes[:, mask]
             ex_thr = args.exec_species_cut * L
-            ex_labels, ex_order, ex_d, ex_groups = cluster_species(sub, ex_thr, args.min_species_size)
+            ex_labels, ex_order, ex_d, ex_groups, _ = cluster_species(sub, ex_thr, args.min_species_size)
             n_ex = int(ex_labels.max() + 1) if (ex_labels >= 0).any() else 0
             md("### Relatedness in the executed region")
             md()
@@ -1762,8 +1789,8 @@ def main():
                f"in smaller ones. Median difference between plants: {np.median(ex_d):.0f} of "
                f"{L} bytes (genome-wide: {np.median(cond_d):.0f} of {pop.genomes.shape[1]}).")
             md()
-            img = plot_relatedness(sub, ex_labels, ex_order, make_palette(n_ex), img_dir,
-                                   seed=args.seed, title="Executed-region relatedness",
+            img = plot_relatedness(sub, ex_labels, ex_order, make_palette(n_ex), img_dir, ex_d,
+                                   title="Executed-region relatedness",
                                    fname="relatedness_executed.png")
             md(f"![Executed-region relatedness]({img})")
             md()
