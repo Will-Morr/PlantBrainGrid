@@ -46,6 +46,14 @@ Use `sim.plant_count()`, `sim.plants_in_rect(x0, y0, x1, y1)`,
 rectangle) instead. The viewer draws only the visible rectangle, as one texture
 when zoomed out.
 
+## Testing the viewer
+
+Never open viewer windows on the user's desktop. Run them on a virtual display
+with `tools/headless_display.sh <command...>` (starts Xvfb, unpacking it to
+`~/.cache` without sudo if needed, and stops it afterwards). Check visuals with
+`pyray.take_screenshot("out.png")` after a few `render_world` calls, then view
+the PNG. Rendering there is software OpenGL, so fps is lower than on the real GPU.
+
 ## Performance
 
 See `PERFORMANCE.md`. `plantbraingrid_bench` times each tick phase;
