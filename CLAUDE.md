@@ -35,6 +35,9 @@ pip install -e ..
 
 # Run Python tests (when bindings available)
 pytest tests/python/ -v
+
+# Viewer end-to-end test, on a virtual display (no window on the desktop)
+tools/headless_display.sh pytest tests/python/test_viewer_window.py
 ```
 
 ## Large simulations from Python
