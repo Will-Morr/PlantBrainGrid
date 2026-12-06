@@ -29,11 +29,11 @@ struct Config {
     // World
     uint32_t world_width = 512;
     uint32_t world_height = 512;
-    float water_perlin_scale = 0.02f;
-    float nutrient_perlin_scale = 0.015f;
-    float water_base = 0.8f;
-    float water_amplitude = 2.0f;
-    float water_min = 0.15f;
+    float water_perlin_scale = 0.01f;
+    float nutrient_perlin_scale = 0.009f;
+    float water_base = 0.5f;
+    float water_amplitude = 2.5f;
+    float water_min = 0.3f;
     float nutrient_base = 0.0f;
     float nutrient_amplitude = 3.0f;
 
@@ -53,7 +53,7 @@ struct Config {
     float big_leaf_nutrient_cost = 1.5f;
     float primary_water_rate = 0.2f;       // small water draw from primary cell
     float fiber_root_water_rate = 1.2f;
-    float fiber_root_nutrient_rate = 1.0f;
+    float fiber_root_nutrient_rate = 1.5f;
     float tap_root_water_rate = 3.5f;      // tap root draws more water, no nutrients
 
     // Cell costs (build and maintenance per cell type)

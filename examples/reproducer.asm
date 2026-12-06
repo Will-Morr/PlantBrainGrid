@@ -41,9 +41,13 @@
     .fill 50, 0x00
 main:
     PLACE_CELL Anther,    +0, -1
+    .fill 25, 0x01
     PLACE_CELL SmallLeaf, +1,  0
+    .fill 25, 0x01
     PLACE_CELL SmallLeaf, -1,  0
+    .fill 25, 0x01
     PLACE_CELL FiberRoot, +0, +1
+    .fill 25, 0x01
 
 reproduce:
     .fill 100, 0x01
