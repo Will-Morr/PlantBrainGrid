@@ -385,7 +385,7 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
         REQUIRE_THAT(water_fiber, WithinAbs(100.f * cfg.fiber_root_water_rate * wm, 0.1f));
     }
 
-    SECTION("TapRoot does not extract nutrients") {
+    SECTION("TapRoot extracts a little nutrients, far less than FiberRoot") {
         std::vector<uint8_t> genome(100, 0);
 
         Plant p(3, {30, 25}, genome);
@@ -396,7 +396,9 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
         p.place_cell(CellType::TapRoot, {31, 25}, world);
 
         float nutrients = ResourceSystem::calculate_root_nutrients(p, world);
-        REQUIRE(nutrients == 0.0f);
+        float nm = world.current_nutrient_multiplier();
+        REQUIRE_THAT(nutrients, WithinAbs(100.f * cfg.tap_root_nutrient_rate * nm, 0.01f));
+        REQUIRE(cfg.tap_root_nutrient_rate < cfg.fiber_root_nutrient_rate);
     }
 
     SECTION("FiberRoot extracts both water and nutrients") {

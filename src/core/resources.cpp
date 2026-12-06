@@ -100,12 +100,18 @@ float ResourceSystem::calculate_root_nutrients(const Plant& plant, const World& 
 
     for (const auto& cell : plant.cells()) {
         if (!cell.enabled) continue;
-        if (cell.type != CellType::FiberRoot) continue;  // TapRoot does not draw nutrients
+        float rate;
+        if (cell.type == CellType::FiberRoot) {
+            rate = cfg.fiber_root_nutrient_rate;
+        } else if (cell.type == CellType::TapRoot) {
+            rate = cfg.tap_root_nutrient_rate;
+        } else {
+            continue;
+        }
 
         if (world.in_bounds(cell.position)) {
             const WorldCell& wc = world.cell_at(cell.position);
-            float extract = wc.nutrient_level * cfg.fiber_root_nutrient_rate * nutrient_mult;
-            total_nutrients += extract;
+            total_nutrients += wc.nutrient_level * rate * nutrient_mult;
         }
     }
 

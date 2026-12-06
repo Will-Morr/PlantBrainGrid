@@ -54,7 +54,11 @@ struct Config {
     float primary_water_rate = 0.2f;       // small water draw from primary cell
     float fiber_root_water_rate = 1.2f;
     float fiber_root_nutrient_rate = 2.5f;
-    float tap_root_water_rate = 3.5f;      // tap root draws more water, no nutrients
+    float tap_root_water_rate = 3.5f;      // tap root draws more water than a fiber root
+    // Tap root nutrients: just enough for one thorn's upkeep where soil
+    // nutrients >= ~0.3 (0.05 / (0.12 * 1.375 avg season multiplier)),
+    // about 35-40% of a default map; two tap roots need ~0.15 (~42%).
+    float tap_root_nutrient_rate = 0.12f;
 
     // Cell costs (build and maintenance per cell type)
     //                                    build                  maintain
@@ -66,7 +70,7 @@ struct Config {
     CellCosts tap_root_costs        = { 12,  0,   0,   0.1,   0,    0   };
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0,    0   };
     CellCosts bark_costs            = { 0,   1,   1,   0,     0.01, 0.01};
-    CellCosts thorn_costs           = { 5,   0,   0,   0,     0.01, 0   };
+    CellCosts thorn_costs           = { 5,   0,   0,   0,     0.01, 0.05};
     CellCosts fire_starter_costs    = { 30,  0,   0,   0,     0,    0   };
     CellCosts store_energy_costs   = { 10,  0,   0,   0,     0.02, 0   };
     CellCosts store_water_costs    = { 10,  0,   0,   0,     0.02, 0   };

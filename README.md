@@ -21,10 +21,10 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | **SmallLeaf** | Generates energy from light. Cheap to build and maintain. | energy +1.0/tick, costs 10E to build |
 | **BigLeaf** | High energy output but consumes water and nutrients. | energy +5.0/tick, costs 25E+10N to build |
 | **FiberRoot** | Extracts water and nutrients from the soil. | water +1.2/tick, nutrients +1.0/tick |
-| **TapRoot** | Deep root that draws more water than FiberRoot but no nutrients. | water +3.5/tick |
+| **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients (enough for about one Thorn on richer soil). | water +3.5/tick, nutrients +0.12/tick |
 | **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build |
 | **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 1W+1N to build |
-| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build |
+| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.05N/tick upkeep |
 | **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build |
 | **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build |
 | **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build |

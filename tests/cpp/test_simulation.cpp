@@ -210,6 +210,7 @@ TEST_CASE("Thorn damage to adjacent plants", "[simulation]") {
         Plant* victim   = sim.find_plant(2);
         attacker->resources().energy = 1000.0f;
         attacker->resources().water  = 1000.0f;
+        attacker->resources().nutrients = 10.0f;  // thorn upkeep is paid in nutrients
         victim->resources().energy   = 1000.0f;
         victim->resources().water    = 1000.0f;
 
@@ -237,6 +238,7 @@ TEST_CASE("Thorn damage to adjacent plants", "[simulation]") {
         Plant* victim   = sim.find_plant(2);
         attacker->resources().energy = 1000.0f;
         attacker->resources().water  = 1000.0f;
+        attacker->resources().nutrients = 10.0f;  // thorn upkeep is paid in nutrients
         victim->resources().energy   = 1000.0f;
         victim->resources().water    = 1000.0f;
 
@@ -256,6 +258,7 @@ TEST_CASE("Thorn damage to adjacent plants", "[simulation]") {
         Plant* plant = sim.add_plant({50, 50}, genome);
         plant->resources().energy = 1000.0f;
         plant->resources().water  = 1000.0f;
+        plant->resources().nutrients = 10.0f;  // thorn upkeep is paid in nutrients
 
         plant->place_cell(CellType::Thorn,     {51, 50}, sim.world());
         plant->place_cell(CellType::SmallLeaf, {52, 50}, sim.world());
