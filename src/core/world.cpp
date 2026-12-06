@@ -147,8 +147,9 @@ void World::ignite(const GridCoord& coord) {
     WorldCell& cell = cell_at(coord);
     const auto& cfg = get_config();
 
-    // Only ignite cells that have something to burn
-    if (!cell.is_occupied()) return;
+    // Only ignite cells that have something to burn. Bark never catches
+    // fire, so it can't pass fire on (e.g. from a FireStarter beside it).
+    if (!cell.is_occupied() || cell.is_fireproof()) return;
     // Don't ignite if already on fire or too wet
     if (cell.fire_ticks > 0) return;
     if (cell.water_level >= cfg.fire_water_threshold) return;

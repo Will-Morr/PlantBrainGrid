@@ -294,6 +294,24 @@ TEST_CASE("World fire system", "[world]") {
         REQUIRE_FALSE(world.cell_at(right).is_on_fire());
     }
 
+    SECTION("bark cannot be ignited directly, so it never relays fire") {
+        // A FireStarter ignites its neighbours directly. Bark beside it must
+        // not catch fire and pass it to the leaf behind it.
+        GridCoord bark{10, 10};
+        GridCoord leaf{9, 10};
+        world.cell_at(bark).plant_id = 1; world.cell_at(bark).cell_type = CellType::Bark;
+        world.cell_at(leaf).plant_id = 1; world.cell_at(leaf).cell_type = CellType::SmallLeaf;
+        world.cell_at(bark).water_level = 0.0f;
+        world.cell_at(leaf).water_level = 0.0f;
+
+        world.ignite(bark);
+        REQUIRE_FALSE(world.cell_at(bark).is_on_fire());
+        for (uint16_t i = 0; i < cfg.fire_destroy_ticks + 2; ++i) {
+            world.update_fire();
+        }
+        REQUIRE_FALSE(world.cell_at(leaf).is_on_fire());
+    }
+
     SECTION("fire burns out after destroy_ticks") {
         GridCoord pos{10, 10};
         world.cell_at(pos).water_level = 0.0f;
