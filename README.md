@@ -8,7 +8,7 @@ Fair warning, this is my first real vibe code project (if that isn't obvious fro
 
 - **World**: 2D grid with water/nutrients (Perlin noise), light levels varying by season, and fire propagation
 - **Plants**: Multicellular organisms that place cells (leaves, roots, bark, thorns, fire starters, storage organs, haustoria)
-- **Brain VM**: 160-opcode bytecode interpreter — senses the world, queues cell placement/removal, launches seeds
+- **Brain VM**: bytecode interpreter (54 instructions, opcode = byte % 160) — senses the world, queues cell placement/removal, launches seeds
 - **Evolution**: Sexual reproduction with configurable recombination and per-byte random mutation
 
 ## Cell Types
@@ -24,8 +24,8 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | **TapRoot** | Deep root that draws more water than FiberRoot but no nutrients. | water +3.5/tick |
 | **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build |
 | **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 1W+1N to build |
-| **Thorn** | Blocks other plants from placing cells on this tile. | costs 5E to build |
-| **FireStarter** | Ignites the tile it occupies. Expensive, one-shot offensive cell. | costs 30E to build |
+| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build |
+| **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build |
 | **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build |
 | **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build |
 | **StoreNutrients** | Increases the plant's nutrients storage cap by 300. | costs 10E to build |
@@ -125,6 +125,7 @@ python -m plantbraingrid --auto-spawn --seed 42
 | `--seed N` | random | RNG seed (same seed = identical simulation) |
 | `--headless` | off | Run without visualization |
 | `--ticks N` | 1000 | Ticks to run in headless mode |
+| `--threads N` | 0 (all cores) | Simulation threads; results are identical for any count |
 | `--auto-spawn` | off | Spawn random-brain plants when population < 10 |
 
 ## Running Tests
@@ -317,9 +318,9 @@ for i in range(10):
 Plants are serialised as part of the simulation state and restore automatically:
 
 ```python
-sim = Simulation(256, 256, 42)
+sim = Simulation(1, 1, 0)       # size and seed come from the file
 sim.load_state('checkpoint.bin')
-# Plants, resources, tick count, and RNG state are all restored
+# The full state is restored; the run continues exactly as the original would
 sim.run(1000)
 ```
 
@@ -336,38 +337,44 @@ sim.run(5000)
 ### Plant death
 
 Plants die when:
-- Their **primary cell** is destroyed (by fire or another plant)
+- Their **primary cell** is destroyed (by fire, thorns, or another plant placing over it)
 - Their **energy** or **water** reaches 0 after a resource tick
+- They reach `max_plant_age` (default 2500 ticks)
+
+Cells die of old age after `max_cell_age` (default 1000) ticks, and any cells cut off from the primary cell die with whatever cut them off.
 
 Nutrients reaching 0 does not cause death. Make sure newly placed plants have enough energy and water to survive their first few ticks before their leaves and roots begin producing.
 
 ## Simulation Loop
 
-Each tick proceeds in order:
+Each tick runs these phases in order; every phase is parallel and results are identical for any thread count (details in `ARCHITECTURE.md`, "Tick pipeline and threading"):
 
-1. World tick — season/light update, fire spread
-2. Fire damage — burn non-fireproof cells on burning tiles
-3. Death check — kill plants whose primary cell is gone
-4. Resource processing — leaves generate energy, roots extract water/nutrients, xylem transfers resources
-5. Starvation check — kill plants whose energy or water reached 0
-6. Brain execution — all brains run in parallel (action queues built independently)
-7. Action resolution — conflicting placements from different plants cancel out
-8. Seed flight update
-9. Seed germination
-10. Dead plant removal
-11. Auto-spawn (if enabled) — inject random plants if population < threshold
+1. World update — season and light, fire spread
+2. Fire damage — cells whose fire burned out are destroyed (Bark is immune)
+3. Upkeep — primary check, resource income and maintenance, starvation
+4. Brains — every brain runs and queues actions
+5. Mate selection — for plants that queued a seed launch
+6. Seed creation — toggles, seeds, ageing
+7. Old age — old cells and plants die
+8. Apply actions — placements and removals; conflicting placements on one tile cancel out, and every placement is judged against the state at the start of this phase
+9. Thorns — damage adjacent enemy cells
+10. Haustoria — steal resources from adjacent enemy plants
+11. Seeds — flight, then germination
+12. Bookkeeping — remove dead plants, auto-spawn, callbacks
 
 ## Architecture
 
 ```
 src/core/           C++17 simulation core
-  brain.hpp/.cpp    Bytecode VM (160 opcodes, 1024-byte memory)
+  brain.hpp/.cpp    Bytecode VM (54 instructions, 1024-byte memory)
   world.hpp/.cpp    2D grid, terrain, seasons, fire
   plant.hpp/.cpp    Multicellular plant entity
-  plant_cell.hpp    Cell types and placement rules
-  resources.hpp/.cpp  Energy/water/nutrient flow
-  reproduction.hpp/.cpp  Seeds, recombination, mutation
-  simulation.hpp/.cpp   Main simulation loop
+  plant_cell.hpp    Cell types and costs
+  resources.hpp/.cpp  Income, maintenance and storage caps
+  reproduction.hpp/.cpp  Seeds, mate search, recombination, mutation
+  simulation.hpp/.cpp   Tick pipeline, actions, save/load
+  sim_runner.hpp/.cpp   Runs a simulation on its own thread for the viewer
+  thread_pool, rng      Parallel loops; keyed random streams
 
 src/bindings/
   module.cpp        pybind11 Python bindings
@@ -400,7 +407,7 @@ from _plantbraingrid import get_config
 cfg = get_config()
 cfg.mutation_rate = 0.02          # 2% per-byte mutation chance on reproduction
 cfg.fire_destroy_ticks = 5        # Ticks before fire destroys a cell
-cfg.season_length = 5000          # Ticks per season
+cfg.season_cycle_length = 1600    # Ticks per year (four seasons)
 cfg.max_instructions_per_tick = 500
 ```
 
@@ -414,94 +421,91 @@ cfg.brain_size = 512;
 
 ## Brain VM Instructions
 
-The brain is a 1024-byte memory that doubles as code and data. Each tick the VM executes up to `max_instructions_per_tick` (default 1000) instructions starting from the instruction pointer. Opcodes are decoded as `memory[ip] % 160`.
+The brain is a 1024-byte memory that doubles as code and data; `src/core/brain.cpp` is the reference. Bytes 0-7 are registers and a new plant starts executing at address 8. Each tick the VM runs from where the last tick stopped until `HALT` or `max_instructions_per_tick` (default 1000) instructions. The opcode is `memory[ip] % 160`; undefined opcodes are no-ops. Operands follow the opcode, and the instruction pointer wraps from the end of memory to 0.
+
+- **Addresses** (`a16`, little-endian): below 0x8000 a memory address; with bit 15 set and bit 14 clear, register `a % 8`; with bits 15 and 14 set, the last register used. Reads beyond memory return 0 and writes are dropped, each costing `oob_memory_penalty` energy.
+- **Offsets** (`dx8`, `dy8`): signed bytes clamped to -31..+31, relative to the primary cell.
+- **Resource values** read and written by the brain are bytes: 100 units = 255 (`resource_sense_scale`), capped at 255.
+- Running to the instruction limit costs `instruction_limit_penalty` energy. Brain errors never kill a plant.
+- Actions (`PLACE_CELL`, `TOGGLE_CELL`, `REMOVE_CELL`, `LAUNCH_SEED`) are queued and applied after every brain has run.
 
 ### Control Flow (0x00-0x0A)
 
 | Opcode | Mnemonic | Args | Description |
 |--------|----------|------|-------------|
 | 0x00 | NOP | — | No operation |
-| 0x01 | HALT | — | Stop execution for this tick |
-| 0x02 | JUMP | addr16 | Jump to absolute address |
-| 0x03 | JUMP_REL | offset8 | Jump relative (signed) |
-| 0x04 | JUMP_IF_ZERO | addr16, dest16 | Jump to dest if mem[addr] == 0 |
-| 0x05 | JUMP_IF_NEQ | a16, b16, dest16 | Jump if mem[a] != mem[b] |
-| 0x06 | CALL | addr16 | Push return address, jump to addr |
-| 0x07 | RET | — | Pop return address, jump back |
-| 0x08 | JUMP_GT | a16, b16, dest16 | Jump if mem[a] > mem[b] |
-| 0x09 | JUMP_EQ | a16, b16, dest16 | Jump if mem[a] == mem[b] |
-| 0x0A | JUMP_LT | a16, b16, dest16 | Jump if mem[a] < mem[b] |
+| 0x01 | HALT | — | End this tick; the next tick continues after it |
+| 0x02 | JUMP | dest16 | Jump to dest (mod memory size) |
+| 0x03 | JUMP_REL | off8 | Jump by a signed offset from the next instruction |
+| 0x04 | JUMP_IF_ZERO | a16, dest16 | Jump if [a] == 0 |
+| 0x05 | JUMP_IF_NEQ | a16, value8, dest16 | Jump if [a] != value |
+| 0x06 | CALL | dest16 | Push the return address, jump (the stack is cleared each tick) |
+| 0x07 | RET | — | Pop and jump; an empty stack returns to 0 |
+| 0x08 | JUMP_GT | a16, b16, dest16 | Jump if [a] > [b] |
+| 0x09 | JUMP_EQ | a16, b16, dest16 | Jump if [a] == [b] |
+| 0x0A | JUMP_LT | a16, b16, dest16 | Jump if [a] < [b] |
 
 ### Memory Operations (0x20-0x31)
 
 | Opcode | Mnemonic | Args | Description |
 |--------|----------|------|-------------|
-| 0x20 | LOAD_IMM | addr16, value8 | Store immediate value into memory |
-| 0x21 | COPY | dst16, src16 | Copy mem[src] to mem[dst] |
-| 0x22 | ADD | dst16, a16, b16 | mem[dst] = mem[a] + mem[b] |
-| 0x23 | SUB | dst16, a16, b16 | mem[dst] = mem[a] - mem[b] |
-| 0x24 | MUL | dst16, a16, b16 | mem[dst] = mem[a] * mem[b] |
-| 0x25 | DIV | dst16, a16, b16 | mem[dst] = mem[a] / mem[b] (0 if div by 0) |
-| 0x26 | MOD | dst16, a16, b16 | mem[dst] = mem[a] % mem[b] |
-| 0x27 | AND | dst16, a16, b16 | Bitwise AND |
-| 0x28 | OR | dst16, a16, b16 | Bitwise OR |
-| 0x29 | XOR | dst16, a16, b16 | Bitwise XOR |
-| 0x2A | NOT | dst16, src16 | Bitwise NOT |
-| 0x2B | SHL | dst16, a16, b16 | Shift left |
-| 0x2C | SHR | dst16, a16, b16 | Shift right |
-| 0x2D | CMP_LT | dst16, a16, b16 | mem[dst] = 1 if mem[a] < mem[b], else 0 |
-| 0x2E | CMP_EQ | dst16, a16, b16 | mem[dst] = 1 if mem[a] == mem[b], else 0 |
-| 0x2F | LOAD_IND | dst16, ptr16 | mem[dst] = mem[mem[ptr]] |
-| 0x30 | STORE_IND | ptr16, src16 | mem[mem[ptr]] = mem[src] |
-| 0x31 | RANDOMIZE | dst16 | mem[dst] = random byte |
+| 0x20 | LOAD_IMM | dst16, value8 | [dst] = value |
+| 0x21 | COPY | dst16, src16 | [dst] = [src] |
+| 0x22-0x29 | ADD, SUB, MUL, DIV, MOD, AND, OR, XOR | dst16, a16, b16 | [dst] = [a] op [b], wrapping at 256; DIV and MOD by 0 give 0 |
+| 0x2A | NOT | dst16, src16 | [dst] = ~[src] |
+| 0x2B | SHL | dst16, src16, n8 | [dst] = [src] << (n & 7) |
+| 0x2C | SHR | dst16, src16, n8 | [dst] = [src] >> (n & 7) |
+| 0x2D | CMP_LT | dst16, a16, b16 | [dst] = [a] < [b] ? 1 : 0 |
+| 0x2E | CMP_EQ | dst16, a16, b16 | [dst] = [a] == [b] ? 1 : 0 |
+| 0x2F | LOAD_IND | dst16, ptr16 | [dst] = [p], where p is the 16-bit address at [ptr], [ptr+1] |
+| 0x30 | STORE_IND | ptr16, src16 | [p] = [src], p as for LOAD_IND |
+| 0x31 | RANDOMIZE | start16, len8 | Fill len bytes from start with random values |
 
 ### World Sensing (0x40-0x4B)
 
-| Opcode | Mnemonic | Args | Description |
-|--------|----------|------|-------------|
-| 0x40 | SENSE_WATER | dst16 | Water level at primary cell |
-| 0x41 | SENSE_NUTRIENTS | dst16 | Nutrient level at primary cell |
-| 0x42 | SENSE_LIGHT | dst16 | Light level at primary cell |
-| 0x43 | SENSE_CELL | dst16, dx8, dy8 | Cell type at offset (dx,dy) |
-| 0x44 | SENSE_FIRE | dst16, dx8, dy8 | Fire state at offset |
-| 0x45 | SENSE_OWNED | dst16, dx8, dy8 | 1 if own cell at offset, else 0 |
-| 0x46 | SENSE_SELF_ENERGY | dst16 | Plant's current energy |
-| 0x47 | SENSE_SELF_WATER | dst16 | Plant's current water |
-| 0x48 | SENSE_SELF_NUTRIENTS | dst16 | Plant's current nutrients |
-| 0x49 | SENSE_CELL_COUNT | dst16 | Number of cells this plant has |
-| 0x4A | SENSE_AGE | dst16 | Plant's age in ticks |
-| 0x4B | SENSE_SEASON | dst16 | Current season index (0-3) |
+Each writes one byte to `dst16`.
+
+| Opcode | Mnemonic | Args | Value |
+|--------|----------|------|-------|
+| 0x40 | SENSE_WATER | dst16, dx8, dy8 | Ground water at the offset (0 off the map) |
+| 0x41 | SENSE_NUTRIENTS | dst16, dx8, dy8 | Ground nutrients at the offset |
+| 0x42 | SENSE_LIGHT | dst16 | Current light multiplier × 255 |
+| 0x43 | SENSE_CELL | dst16, dx8, dy8 | Cell type at the offset (any plant's; 0 = empty) |
+| 0x44 | SENSE_FIRE | dst16, dx8, dy8 | 255 if the tile is burning, else 0 |
+| 0x45 | SENSE_OWNED | dst16, dx8, dy8 | 1 if this plant has a cell there, else 0 |
+| 0x46-0x48 | SENSE_SELF_ENERGY, _WATER, _NUTRIENTS | dst16 | The plant's own stores |
+| 0x49 | SENSE_CELL_COUNT | dst16 | Number of cells (max 255) |
+| 0x4A | SENSE_AGE | dst16 | Age in ticks / 100 (max 255) |
+| 0x4B | SENSE_SEASON | dst16 | Season index (0 Spring .. 3 Winter) |
 
 ### Plant Actions (0x60-0x63)
 
 | Opcode | Mnemonic | Args | Description |
 |--------|----------|------|-------------|
-| 0x60 | PLACE_CELL | type8, dx8, dy8, dir8 | Place a cell at offset. Type is modulo 14 |
-| 0x61 | ROTATE_CELL | dx8, dy8, dir8 | Rotate an existing cell |
-| 0x62 | TOGGLE_CELL | dx8, dy8 | Enable/disable a cell |
-| 0x63 | REMOVE_CELL | dx8, dy8 | Remove own cell at offset |
+| 0x60 | PLACE_CELL | type8, dx8, dy8 | Place a cell (type % 14) on a tile adjacent to the plant. Charged in full even if it fails; 10% if the tile is already the plant's |
+| 0x61 | ROTATE_CELL | 3 bytes | No-op (cell orientation was removed) |
+| 0x62 | TOGGLE_CELL | dx8, dy8, on8 | Enable (on != 0) or disable an own cell |
+| 0x63 | REMOVE_CELL | dx8, dy8 | Remove an own cell; cells cut off from the primary go with it |
 
 ### Reproduction (0x80-0x89)
 
-Mate selection works by accumulating weighted criteria, then launching a seed. Each `MATE_BY_*` instruction adds one criterion to the current mate search.
+Each `MATE_BY_*` adds a weighted criterion to this tick's mate search (cleared every tick) and raises the search radius to its `max_dist`. Candidates are plants with an Anther within the radius (at least `max_mate_distance`, at most `max_mate_search_radius`); each scores the sum of criterion value × magnitude, minus distance, plus a little noise, and the best one fathers the seed. With no candidate the seed is asexual.
 
-| Opcode | Mnemonic | Args | Description |
-|--------|----------|------|-------------|
-| 0x80 | MATE_BY_SIZE | max_dist8, magnitude8 | Prefer mates by cell count |
-| 0x81 | MATE_BY_AGE | max_dist8, magnitude8 | Prefer older/younger mates |
-| 0x82 | MATE_BY_ENERGY | max_dist8, magnitude8 | Prefer mates with more energy |
-| 0x83 | MATE_BY_WATER | max_dist8, magnitude8 | Prefer mates with more water |
-| 0x84 | MATE_BY_NUTRIENTS | max_dist8, magnitude8 | Prefer mates with more nutrients |
-| 0x85 | MATE_BY_DISTANCE | max_dist8, magnitude8 | Prefer closer/farther mates |
-| 0x87 | MATE_BY_DIFFERENCE | max_dist8, magnitude8 | Prefer genetically different mates |
-| 0x88 | MATE_BY_CELL_COUNT | max_dist8, cell_type8, target8, magnitude8 | Prefer mates by count of a specific cell type |
-| 0x89 | LAUNCH_SEED | energy8, water8, nutrients8, dx8, dy8, dist8, recomb8, mutations8 | Launch a seed with the selected mate |
+| Opcode | Mnemonic | Args | Criterion value |
+|--------|----------|------|-----------------|
+| 0x80 | MATE_BY_SIZE | max_dist8, magnitude8 | Cell count |
+| 0x81 | MATE_BY_AGE | max_dist8, magnitude8 | Age / 100 |
+| 0x82-0x84 | MATE_BY_ENERGY, _WATER, _NUTRIENTS | max_dist8, magnitude8 | The candidate's stores (byte scale) |
+| 0x85 | MATE_BY_DISTANCE | max_dist8, magnitude8 | Search radius − distance (closer is better) |
+| 0x87 | MATE_BY_DIFFERENCE | max_dist8, magnitude8 | Share of genome bytes that differ × 255 |
+| 0x88 | MATE_BY_CELL_COUNT | max_dist8, type8, target8, magnitude8 | Peaks when the candidate has `target` cells of that type |
+| 0x89 | LAUNCH_SEED | recomb8, energy8, water8, nutrients8, power8, dx8, dy8, mode8 | Launch a seed (below) |
 
-Recombination methods for LAUNCH_SEED (recomb byte % 4): RandomMix (0), Alternating (1), Mother75 (2), Father75 (3).
+`LAUNCH_SEED` needs an enabled Anther. The mother pays `power` energy, then gives the seed energy, water and nutrients (byte scale: 255 = 100 units, reduced to what she has). The seed flies up to `power × seed_launch_distance_per_energy` tiles: along (dx, dy) when `mode & 1` is 0, or to a random spot in that radius when it is 1. Seeds too poor to survive their first tick are not made. Recombination is `recomb % 4`: RandomMix (0), Alternating (1), Mother75 (2), Father75 (3).
 
-## Mutation
+## Genetics
 
-During reproduction, child genomes are built from the parents' genomes via the chosen recombination method (RandomMix, Alternating, Mother75, Father75), then each byte independently has a `mutation_rate` probability of being replaced with a uniformly random value (0-255). The default rate is 0.1% (`mutation_rate = 0.001`).
+Each plant carries an active genome (its brain, which it may rewrite while alive) and an inactive copy that is never executed. For each byte, each parent contributes either its active or its inactive copy at random; the recombination method decides which parent's byte becomes the child's active byte and the other's its inactive byte. Mutation then replaces each byte with probability `mutation_rate` (default 0.001), and every seed also gets one block of 1-8 bytes either randomized or copied from elsewhere in the genome.
 
 ## Saving and Loading
 
@@ -510,4 +514,4 @@ sim.save_state("checkpoint.bin")
 sim.load_state("checkpoint.bin")
 ```
 
-Save files are binary (magic `PBGS`, version 1) and store tick count, plant genomes, resources, and positions.
+Save files are binary (magic `PBGS`, version 2) and hold the complete state: tick, world size and seed, burning tiles, every plant (cells, resources, age, both genomes, brain IP and last register) and every seed. A loaded simulation continues exactly as the original would have. Config is not saved.

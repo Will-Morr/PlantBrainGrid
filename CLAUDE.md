@@ -105,12 +105,12 @@ See `PERFORMANCE.md`. `plantbraingrid_bench` times each tick phase;
 
 See `ARCHITECTURE.md` for full details. Key components:
 
-- **World Grid** (`src/core/world.*`): 2D grid with water/nutrients (Perlin noise), light levels, fire state
-- **Plant** (`src/core/plant.*`): Entity with cells, resources, brain
-- **Plant Cells** (`src/core/plant_cell.*`): Leaf, Root, Xylem, Thorn, FireStarter types
-- **Brain VM** (`src/core/brain.*`): Bytecode interpreter with ~40 instructions
-- **Resources** (`src/core/resources.*`): Flow calculation (roots→xylem→primary cell)
-- **Reproduction** (`src/core/reproduction.*`): Seeds, mate selection, genetic recombination
+- **World Grid** (`src/core/world.*`): 2D grid with water/nutrients (Perlin noise), discrete seasons (global light), fire
+- **Plant** (`src/core/plant.*`): Entity with a connected body of cells, resources, brain
+- **Plant Cells** (`src/core/plant_cell.*`): SmallLeaf, BigLeaf, FiberRoot, TapRoot, Anther, Bark, Thorn, FireStarter, Store{Energy,Water,Nutrients}, Haustorium
+- **Brain VM** (`src/core/brain.*`): Bytecode interpreter, 1024-byte memory, 54 instructions (reference: README "Brain VM Instructions")
+- **Resources** (`src/core/resources.*`): One pool per plant: income from leaves and roots, maintenance, storage caps
+- **Reproduction** (`src/core/reproduction.*`): Seeds, mate selection, recombination, mutation
 
 ## Brain VM Instruction Categories
 
@@ -125,31 +125,14 @@ Brain execution: `opcode = memory[ip] % NUM_OPCODES`, then execute with args fro
 ## Key Design Decisions
 
 1. **Determinism**: All randomness comes from streams keyed by (seed, tick, purpose, entity) (`rng.hpp`); same seed = identical simulation, for any thread count
-2. **Xylem flow**: Automatic each tick when enabled, costs resources per hop
-3. **Plant death**: When primary cell is destroyed, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death. Cells cut off from the primary cell (by fire, age, displacement, REMOVE_CELL or thorns) die.
+2. **Resources**: One pool per plant; cells don't move resources between each other
+3. **Plant death**: When primary cell is destroyed, at `max_plant_age`, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death. Cells cut off from the primary cell (by fire, age, displacement, REMOVE_CELL or thorns) die.
 4. **Mate selection**: Brain iteratively adds weighted criteria (variable length), then selects best match
 5. **Parallel tick**: Every phase runs on a thread pool. Brains build action queues; placements are judged against the state at the start of the action phase (no chaining within a tick); conflicting placements cancel out. See "Tick pipeline and threading" in `ARCHITECTURE.md`.
 6. **Non-fatal errors**: Out-of-bounds memory and instruction limits incur resource penalties, not death
-7. **Cell direction**: Specified at placement time (not separate instruction)
+7. **No cell direction**: cells have no orientation; ROTATE_CELL is a no-op
 8. **Reproduction**: Fixed-order arguments in LAUNCH_SEED (8 bytes), only mate weighting is variable length
 
 ## Testing Approach
 
 Each component should have unit tests before integration. Use Catch2 for C++, pytest for Python. Test determinism by running same seed twice and comparing state.
-
-## Implementation Status
-
-**Completed (Phase 1-3):**
-- Core types, config, Perlin noise
-- World grid with terrain, seasons, fire
-- Plant with cells, resources, placement rules
-- Brain VM with all instruction categories
-- 26 unit tests passing
-
-**Next Steps (Phase 4+):**
-- Resource flow system
-- Reproduction and seeds
-- Simulation loop with parallel brain execution
-- Python bindings and visualization
-
-See `IMPLEMENTATION_PLAN.md` for full phase breakdown.
