@@ -50,3 +50,6 @@ Thumbs.db
 
 # Temporary files
 /tmp/
+
+# Runs started by big_sim.sh
+runs/

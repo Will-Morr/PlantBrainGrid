@@ -9,6 +9,7 @@
 #include "core/plant.hpp"
 #include "core/brain.hpp"
 #include "core/simulation.hpp"
+#include "core/sim_runner.hpp"
 #include "core/reproduction.hpp"
 #include "core/resources.hpp"
 
@@ -60,6 +61,72 @@ py::dict world_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t
     out["nutrients"] = nutrients;
     out["fire_ticks"] = fire;
     return out;
+}
+
+// Water and nutrients in a rectangle (static terrain: safe to read while a
+// SimRunner is ticking the simulation on another thread).
+py::dict terrain_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t h) {
+    const int32_t x0 = std::clamp(x, 0, static_cast<int32_t>(world.width()));
+    const int32_t y0 = std::clamp(y, 0, static_cast<int32_t>(world.height()));
+    const int32_t x1 = std::clamp(x + std::max(w, 0), x0, static_cast<int32_t>(world.width()));
+    const int32_t y1 = std::clamp(y + std::max(h, 0), y0, static_cast<int32_t>(world.height()));
+    const py::ssize_t cols = x1 - x0, rows = y1 - y0;
+    py::array_t<float> water({rows, cols});
+    py::array_t<float> nutrients({rows, cols});
+    auto wa = water.mutable_unchecked<2>();
+    auto nu = nutrients.mutable_unchecked<2>();
+    {
+        py::gil_scoped_release release;
+        for (py::ssize_t r = 0; r < rows; ++r) {
+            for (py::ssize_t c = 0; c < cols; ++c) {
+                const WorldCell& cell = world.cell_at(x0 + static_cast<int32_t>(c),
+                                                      y0 + static_cast<int32_t>(r));
+                wa(r, c) = cell.water_level;
+                nu(r, c) = cell.nutrient_level;
+            }
+        }
+    }
+    py::dict out;
+    out["x"] = x0;
+    out["y"] = y0;
+    out["water"] = water;
+    out["nutrients"] = nutrients;
+    return out;
+}
+
+// A read-only (rows, cols) NumPy view of one of a frame's arrays; the array
+// keeps the frame alive, so no copy is made.
+template <typename T>
+py::array frame_array(const std::shared_ptr<const Frame>& f, const std::vector<T>& v) {
+    auto* keep = new std::shared_ptr<const Frame>(f);
+    py::capsule owner(keep, [](void* p) { delete static_cast<std::shared_ptr<const Frame>*>(p); });
+    py::array_t<T> arr({static_cast<py::ssize_t>(f->rows), static_cast<py::ssize_t>(f->cols)},
+                       v.data(), owner);
+    arr.attr("setflags")(py::arg("write") = false);
+    return std::move(arr);
+}
+
+py::object plant_snapshot(const PlantSnapshot& s) {
+    py::dict d;
+    d["id"] = s.id;
+    d["alive"] = s.alive;
+    d["primary"] = py::make_tuple(s.primary.x, s.primary.y);
+    d["age"] = s.age;
+    d["energy"] = s.resources.energy;
+    d["water"] = s.resources.water;
+    d["nutrients"] = s.resources.nutrients;
+    py::list cells;
+    for (const auto& c : s.cells) {
+        cells.append(py::make_tuple(static_cast<int>(c.type), c.position.x, c.position.y, c.enabled));
+    }
+    d["cells"] = cells;
+    d["memory"] = py::bytes(reinterpret_cast<const char*>(s.memory.data()), s.memory.size());
+    d["ip"] = s.ip;
+    d["halted"] = s.halted;
+    py::list trace;
+    for (const auto& [ip, op] : s.trace) trace.append(py::make_tuple(ip, op));
+    d["trace"] = trace;
+    return std::move(d);
 }
 
 }  // namespace
@@ -190,6 +257,9 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("view", &world_view, py::arg("x"), py::arg("y"), py::arg("w"), py::arg("h"),
              "Copy a rectangle of the grid into NumPy arrays (dict of plant_id, "
              "cell_type, water, nutrients, fire_ticks, plus the clipped origin x, y)")
+        .def("terrain_view", &terrain_view, py::arg("x"), py::arg("y"), py::arg("w"), py::arg("h"),
+             "Water and nutrients in a rectangle as NumPy arrays. Terrain never "
+             "changes, so this is safe while a SimRunner is running.")
         .def("current_light_multiplier", &World::current_light_multiplier)
         .def("current_water_multiplier", &World::current_water_multiplier)
         .def("current_nutrient_multiplier", &World::current_nutrient_multiplier)
@@ -374,6 +444,58 @@ PYBIND11_MODULE(_plantbraingrid, m) {
                 callback(&s);
             });
         });
+
+    // Frame: an immutable picture published by SimRunner
+    py::class_<Frame, std::shared_ptr<Frame>>(m, "Frame",
+        "Immutable picture of a running simulation: the viewport's grid as "
+        "read-only NumPy arrays, summary stats and the selected plant.")
+        .def_readonly("sequence", &Frame::sequence)
+        .def_readonly("tick", &Frame::tick)
+        .def_readonly("plant_count", &Frame::plant_count)
+        .def_readonly("seed_count", &Frame::seed_count)
+        .def_readonly("season_index", &Frame::season_index)
+        .def_readonly("last_stats", &Frame::last_stats)
+        .def_readonly("ticks_per_second", &Frame::ticks_per_second)
+        .def_readonly("paused", &Frame::paused)
+        .def_readonly("x", &Frame::x)
+        .def_readonly("y", &Frame::y)
+        .def_readonly("width", &Frame::width)
+        .def_readonly("height", &Frame::height)
+        .def_readonly("stride", &Frame::stride)
+        .def_readonly("error", &Frame::error)
+        .def_property_readonly("plant_id", [](const std::shared_ptr<Frame>& f) {
+            return frame_array<uint64_t>(f, f->plant_id); })
+        .def_property_readonly("cell_type", [](const std::shared_ptr<Frame>& f) {
+            return frame_array<uint8_t>(f, f->cell_type); })
+        .def_property_readonly("fire_ticks", [](const std::shared_ptr<Frame>& f) {
+            return frame_array<uint16_t>(f, f->fire_ticks); })
+        .def_property_readonly("selected", [](const Frame& f) -> py::object {
+            return f.selected ? plant_snapshot(*f.selected) : py::none(); },
+            "Dict describing the selected plant (id, alive, primary, age, energy, water, "
+            "nutrients, cells [(type, x, y, enabled)], memory, ip, halted, trace "
+            "[(ip, opcode)]), or None");
+
+    // SimRunner: ticks a Simulation on its own C++ thread
+    py::class_<SimRunner>(m, "SimRunner",
+        "Runs a Simulation on its own thread, with no GIL. While it is started, "
+        "read the simulation only through latest_frame() (and World.terrain_view).")
+        .def(py::init<Simulation&>(), py::keep_alive<1, 2>())
+        .def("start", &SimRunner::start)
+        .def("stop", &SimRunner::stop, py::call_guard<py::gil_scoped_release>())
+        .def("running", &SimRunner::running)
+        .def("set_paused", &SimRunner::set_paused)
+        .def("paused", &SimRunner::paused)
+        .def("step", &SimRunner::step, py::arg("ticks") = 1)
+        .def("set_max_ticks_per_second", &SimRunner::set_max_ticks_per_second)
+        .def("set_frame_interval", &SimRunner::set_frame_interval)
+        .def("set_viewport", &SimRunner::set_viewport, py::arg("x"), py::arg("y"),
+             py::arg("width"), py::arg("height"), py::arg("stride") = 1)
+        .def("set_selected", &SimRunner::set_selected)
+        .def("set_autosave", &SimRunner::set_autosave)
+        .def("latest_frame", [](SimRunner& r) {
+            return std::const_pointer_cast<Frame>(r.latest_frame()); })
+        .def("wait_for_tick", &SimRunner::wait_for_tick, py::arg("tick"), py::arg("timeout"),
+             py::call_guard<py::gil_scoped_release>());
 
     // ResourceSystem (static methods)
     py::class_<ResourceSystem>(m, "ResourceSystem")

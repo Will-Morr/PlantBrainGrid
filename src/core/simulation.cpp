@@ -240,6 +240,23 @@ void Simulation::germinate_seeds() {
     seeds_.erase(seeds_.begin() + static_cast<std::ptrdiff_t>(w), seeds_.end());
 }
 
+void Simulation::copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
+                           uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const {
+    stride = std::max(1, stride);
+    const size_t cols = static_cast<size_t>(std::max(0, (x1 - x0 + stride - 1) / stride));
+    const size_t rows = static_cast<size_t>(std::max(0, (y1 - y0 + stride - 1) / stride));
+    pool_->for_each_index(rows, 16, [&](size_t r) {
+        const int32_t y = y0 + static_cast<int32_t>(r) * stride;
+        for (size_t c = 0; c < cols; ++c) {
+            const WorldCell& cell = world_.cell_at(x0 + static_cast<int32_t>(c) * stride, y);
+            const size_t i = r * cols + c;
+            plant_id[i] = cell.plant_id;
+            cell_type[i] = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
+            fire_ticks[i] = cell.fire_ticks;
+        }
+    });
+}
+
 // ─── Tick phases ─────────────────────────────────────────────────────────────
 
 void Simulation::process_fire_damage() {

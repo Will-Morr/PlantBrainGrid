@@ -1,0 +1,184 @@
+#include <catch2/catch_test_macros.hpp>
+#include "core/sim_runner.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <thread>
+
+using namespace pbg;
+
+namespace {
+
+Simulation make_sim(uint64_t seed = 21) {
+    Simulation sim(80, 80, seed);
+    sim.set_thread_count(3);
+    sim.enable_auto_spawn(true, 80);
+    return sim;
+}
+
+// Fetch frames until one satisfies pred (the runner publishes a new frame
+// only after the previous one was fetched).
+template <typename Pred>
+std::shared_ptr<const Frame> frame_where(SimRunner& r, Pred pred, double timeout = 10.0) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto f = r.latest_frame();
+        if (f && pred(*f)) return f;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("Running on a SimRunner gives the same simulation", "[runner][threads]") {
+    Simulation direct = make_sim();
+    direct.run(60);
+
+    Simulation sim = make_sim();
+    {
+        SimRunner runner(sim);
+        runner.set_paused(true);
+        runner.set_viewport(0, 0, 80, 80);
+        runner.start();
+        runner.step(60);
+        REQUIRE(runner.wait_for_tick(60, 30.0));
+        // A viewer fetching frames the whole time must not change anything
+        auto f = frame_where(runner, [](const Frame& f) { return f.tick == 60; });
+        REQUIRE(f);
+        runner.stop();
+    }
+    REQUIRE(sim.tick() == 60);
+    REQUIRE(sim.state_hash() == direct.state_hash());
+}
+
+TEST_CASE("Frames show the viewport, stats and selected plant", "[runner]") {
+    Simulation sim = make_sim();
+    sim.run(20);
+    const uint64_t selected = sim.plants()[0].id();
+
+    SimRunner runner(sim);
+    runner.set_paused(true);
+    runner.set_viewport(-5, 10, 50, 200);  // clipped to the world
+    runner.set_selected(selected);
+    runner.start();
+
+    auto f = frame_where(runner, [&](const Frame& f) { return f.selected.has_value(); });
+    REQUIRE(f);
+    runner.stop();
+
+    REQUIRE(f->paused);
+    REQUIRE(f->tick == 20);
+    REQUIRE(f->plant_count == sim.plants().size());
+    REQUIRE(f->x == 0);
+    REQUIRE(f->y == 10);
+    REQUIRE(f->width == 45);
+    REQUIRE(f->height == 70);
+    REQUIRE(f->stride == 1);
+    REQUIRE(f->cols == 45);
+    REQUIRE(f->rows == 70);
+    for (int32_t r = 0; r < f->rows; ++r) {
+        for (int32_t c = 0; c < f->cols; ++c) {
+            const WorldCell& cell = sim.world().cell_at(f->x + c, f->y + r);
+            const size_t i = static_cast<size_t>(r) * f->cols + c;
+            REQUIRE(f->plant_id[i] == cell.plant_id);
+            REQUIRE(f->cell_type[i] == (cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0));
+            REQUIRE(f->fire_ticks[i] == cell.fire_ticks);
+        }
+    }
+    REQUIRE(f->selected->id == selected);
+    REQUIRE(f->selected->alive);
+    REQUIRE(f->selected->memory == sim.find_plant(selected)->brain().memory());
+    REQUIRE(f->selected->cells.size() == sim.find_plant(selected)->cells().size());
+}
+
+TEST_CASE("The runner traces the selected plant across ticks", "[runner]") {
+    Simulation sim = make_sim();
+    sim.run(5);
+    const uint64_t selected = sim.plants().back().id();
+
+    SimRunner runner(sim);
+    runner.set_paused(true);
+    runner.set_selected(selected);
+    runner.start();
+    runner.step(3);
+    REQUIRE(runner.wait_for_tick(8, 10.0));
+    auto f = frame_where(runner, [](const Frame& f) { return f.tick == 8 && f.selected; });
+    REQUIRE(f);
+    runner.stop();
+    if (f->selected->alive) REQUIRE(!f->selected->trace.empty());
+    // Tracing is switched off again when the runner stops
+    if (const Plant* p = sim.find_plant(selected)) {
+        sim.advance_tick();
+        REQUIRE_FALSE(p->brain().last_trace().has_value());
+    }
+}
+
+TEST_CASE("Paused runners do not tick; running ones do, with or without a viewer",
+          "[runner]") {
+    Simulation sim = make_sim();
+    SimRunner runner(sim);
+    runner.set_paused(true);
+    runner.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    REQUIRE_FALSE(runner.wait_for_tick(1, 0.05));
+
+    runner.set_paused(false);  // no one fetches frames: must still run
+    REQUIRE(runner.wait_for_tick(30, 30.0));
+    runner.stop();
+    const uint64_t at_stop = sim.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    REQUIRE(sim.tick() == at_stop);
+}
+
+TEST_CASE("Speed cap limits ticks per second", "[runner]") {
+    Simulation sim(32, 32, 3);
+    SimRunner runner(sim);
+    runner.set_max_ticks_per_second(50.0);
+    runner.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    runner.stop();
+    REQUIRE(sim.tick() >= 5);
+    REQUIRE(sim.tick() <= 40);
+}
+
+TEST_CASE("Autosave writes loadable states", "[runner][serialization]") {
+    const auto dir = std::filesystem::temp_directory_path() / "pbg_runner_autosave";
+    std::filesystem::remove_all(dir);
+
+    Simulation sim = make_sim();
+    SimRunner runner(sim);
+    runner.set_paused(true);
+    runner.set_autosave(10, dir.string());
+    runner.start();
+    runner.step(25);
+    REQUIRE(runner.wait_for_tick(25, 30.0));
+    runner.stop();
+
+    REQUIRE(std::filesystem::exists(dir / "0000000000000010"));
+    REQUIRE(std::filesystem::exists(dir / "0000000000000020"));
+    Simulation loaded(1, 1, 1);
+    loaded.load_state((dir / "0000000000000020").string());
+    REQUIRE(loaded.tick() == 20);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("A strided viewport samples every stride-th tile", "[runner]") {
+    Simulation sim = make_sim();
+    sim.run(15);
+    SimRunner runner(sim);
+    runner.set_paused(true);
+    runner.set_viewport(3, 4, 70, 50, 3);
+    runner.start();
+    auto f = frame_where(runner, [](const Frame& f) { return f.stride == 3; });
+    REQUIRE(f);
+    runner.stop();
+    REQUIRE(f->cols == 24);  // ceil(70 / 3)
+    REQUIRE(f->rows == 17);  // ceil(50 / 3)
+    for (int32_t r = 0; r < f->rows; ++r) {
+        for (int32_t c = 0; c < f->cols; ++c) {
+            const WorldCell& cell = sim.world().cell_at(3 + c * 3, 4 + r * 3);
+            REQUIRE(f->plant_id[static_cast<size_t>(r) * f->cols + c] == cell.plant_id);
+        }
+    }
+}

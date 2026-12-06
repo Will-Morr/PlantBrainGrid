@@ -396,6 +396,22 @@ Config and auto-spawn settings are not saved.
 
 `ThreadPool` (`src/core/thread_pool.hpp`) hands out fixed-size chunks of an index range. A loop that emits variable-length output writes one buffer per chunk, and buffers are concatenated in chunk order, so the merged result does not depend on which thread ran which chunk.
 
+### Viewing a running simulation
+
+`SimRunner` (`src/core/sim_runner.hpp`) ticks a `Simulation` on its own thread
+and is then the only thread that touches it. Viewers send it settings (pause,
+step, speed cap, viewport and sampling stride, selected plant, autosave) and
+read immutable `Frame`s: the viewport's tiles, summary stats and a snapshot of
+the selected plant (cells, resources, memory, recent trace). A frame is
+published only after the previous one was fetched and at most every 1/120 s,
+by one parallel copy of the viewport; with no viewer, nothing is published.
+When a tile is smaller than a pixel the viewer asks for every Nth tile, so a
+frame holds about as many tiles as the screen has pixels. Running on a
+runner gives the same results as calling `advance_tick` directly.
+
+On a 2048 x 2048 world with about 50k plants (6 cores), the sim keeps about
+91% of its speed with the viewer drawing at 55 fps, at any zoom.
+
 ---
 
 ## Configuration Defaults

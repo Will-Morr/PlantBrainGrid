@@ -64,7 +64,7 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False,
     """Run simulation with visualization."""
     try:
         from _plantbraingrid import Simulation, GridCoord
-        from .visualization import Visualizer, RAYLIB_AVAILABLE
+        from .visualization import RAYLIB_AVAILABLE, run_viewer
 
         if not RAYLIB_AVAILABLE:
             print("Error: raylib not available. Install with: pip install raylib")
@@ -75,8 +75,6 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False,
         print(f"Error: {e}")
         print("C++ bindings or raylib not available.")
         sys.exit(1)
-
-    import pyray as rl
 
     print(f"Starting visual simulation: {width}x{height}, seed={seed}")
 
@@ -89,39 +87,10 @@ def run_visual(width: int, height: int, seed: int, auto_spawn: bool = False,
     else:
         _seed_simulation(sim, width, height, seed, count=20)
 
-    vis = Visualizer(1280, 720, "PlantBrainGrid")
-    vis.initialize()
-
-    scale = vis.camera.zoom * vis.camera.cell_size
-    vis.camera.x = width  / 2 - vis.width  / (2 * scale)
-    vis.camera.y = height / 2 - vis.height / (2 * scale)
-
-    ticks_per_frame = 1
-
-    while not vis.should_close():
-        vis.handle_input()
-
-        # Mouse click to select plant
-        if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT):
-            mx, my = rl.get_mouse_x(), rl.get_mouse_y()
-            if my > 25:  # Below status bar
-                vis.select_plant_at(mx, my, sim)
-
-        # Speed control
-        if rl.is_key_pressed(rl.KEY_PERIOD):
-            ticks_per_frame = min(100, ticks_per_frame * 2)
-        if rl.is_key_pressed(rl.KEY_COMMA):
-            ticks_per_frame = max(1, ticks_per_frame // 2)
-
-        # Run simulation if not paused
-        if not vis.paused:
-            for _ in range(ticks_per_frame):
-                sim.advance_tick()
-
-        vis.render_world(sim.world(), sim)
-
-    vis.close()
-    print("Simulation ended.")
+    print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  N=step  ,/.=speed  click=select")
+    last = run_viewer(sim, title="PlantBrainGrid", paused=False)
+    tick = last.tick if last is not None else sim.tick()
+    print(f"Simulation ended at tick {tick}.")
 
 
 def main():

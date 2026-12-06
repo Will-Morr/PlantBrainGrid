@@ -39,12 +39,17 @@ pytest tests/python/ -v
 
 ## Large simulations from Python
 
-`Simulation.advance_tick()` and `run()` release the GIL (callbacks re-take it).
-Avoid `sim.plants()` on big populations: it builds a Python list of every plant.
-Use `sim.plant_count()`, `sim.plants_in_rect(x0, y0, x1, y1)`,
-`sim.find_plant(id)` and `world.view(x, y, w, h)` (NumPy arrays of a grid
-rectangle) instead. The viewer draws only the visible rectangle, as one texture
-when zoomed out.
+To watch a simulation, use `plantbraingrid.visualization.run_viewer(sim, ...)`.
+It ticks the sim on a `SimRunner` (its own C++ thread, no GIL) and the window
+draws only the frames the runner publishes, so neither waits for the other.
+While a runner is started, read the sim only through `runner.latest_frame()`
+and `world.terrain_view()`; anything else races with the ticking thread.
+
+Without a runner, `Simulation.advance_tick()` and `run()` release the GIL
+(callbacks re-take it). Avoid `sim.plants()` on big populations: it builds a
+Python list of every plant. Use `sim.plant_count()`,
+`sim.plants_in_rect(x0, y0, x1, y1)`, `sim.find_plant(id)` and
+`world.view(x, y, w, h)` (NumPy arrays of a grid rectangle) instead.
 
 ## Testing the viewer
 

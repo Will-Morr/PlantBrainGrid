@@ -1,6 +1,5 @@
 """Visualization module using raylib."""
 
-import contextlib
 import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -44,6 +43,9 @@ NUTRIENT_COLOR = (139, 69, 19, 100)
 FIRE_COLOR = (255, 100, 0, 200)
 SELECTION_COLOR = (255, 255, 0)
 BACKGROUND_COLOR = (30, 30, 30)
+
+# Speed caps selectable with ',' (slower) and '.' (faster); None = uncapped
+SPEED_LEVELS = [1, 3, 10, 30, 100, 300, 1000, None]
 
 # Plants are drawn cell by cell (with edges, disabled-cell dimming and the
 # selection outline) when a tile is at least this many pixels wide; below
@@ -194,11 +196,12 @@ class Visualizer:
         self.show_memory = False
         self.paused = False
         self.step_one = False   # True for exactly one frame when N is pressed
+        # Simulation speed cap in ticks per second; None = as fast as possible
+        self.speed_index = len(SPEED_LEVELS) - 1
         self._initialized = False
         self._mono_font = None
-        self._traced_plant_id: Optional[int] = None
+        self._trace_key = None
         self._trace_history: list = []   # list of (ip: int, name: str)
-        self._last_collected_tick: int = -1
         self._tile_texture = None
         self._tile_texture_size = (0, 0)
         self._terrain_key = None
@@ -283,6 +286,12 @@ class Visualizer:
         if rl.is_key_pressed(rl.KEY_M):
             self.show_memory = not self.show_memory
 
+        # Speed cap
+        if rl.is_key_pressed(rl.KEY_COMMA):
+            self.speed_index = max(0, self.speed_index - 1)
+        if rl.is_key_pressed(rl.KEY_PERIOD):
+            self.speed_index = min(len(SPEED_LEVELS) - 1, self.speed_index + 1)
+
         # Pause / step
         if rl.is_key_pressed(rl.KEY_SPACE):
             self.paused = not self.paused
@@ -297,68 +306,29 @@ class Visualizer:
         if rl.is_key_pressed(rl.KEY_ESCAPE):
             self.selected_plant_id = None
 
-    @staticmethod
-    def _find(sim, plant_id):
-        if plant_id is None:
-            return None
-        plant = sim.find_plant(plant_id)
-        return plant if plant is not None and plant.is_alive() else None
-
-    def _collect_trace(self, world, sim):
-        """Manage brain tracing for the selected plant."""
+    def _trace_lines(self, snapshot):
+        """Format the selected plant's recent instructions, cached per frame."""
         from plantbraingrid.brain_viewer import (OPCODES, NUM_OPCODES,
                                                   decode_instruction,
                                                   format_instruction)
-
-        selected = self._find(sim, self.selected_plant_id)
-
-        if selected is None:
-            # Deselected — disable tracing and clear history
-            if self._traced_plant_id is not None:
-                old = self._find(sim, self._traced_plant_id)
-                if old is not None:
-                    old.brain().enable_tracing(False)
-                self._traced_plant_id = None
-                self._trace_history.clear()
-                self._last_collected_tick = -1
-            return
-
-        brain = selected.brain()
-
-        if self._traced_plant_id != self.selected_plant_id:
-            # Selection changed — disable old plant's tracing, reset history
-            if self._traced_plant_id is not None:
-                old = self._find(sim, self._traced_plant_id)
-                if old is not None:
-                    old.brain().enable_tracing(False)
-            self._trace_history.clear()
-            self._last_collected_tick = -1
-            self._traced_plant_id = self.selected_plant_id
-            brain.enable_tracing(True)
-            return
-
-        # Same plant — ensure tracing stays on and collect new steps
-        brain.enable_tracing(True)
-        current_tick = world.tick()
-        if current_tick == self._last_collected_tick:
-            return  # Paused: same tick, nothing new to collect
-        self._last_collected_tick = current_tick
-
-        trace = brain.last_trace()
-        if trace is not None:
-            mem = bytes(brain.memory())
-            for step in trace['steps']:
-                ip = step['ip']
-                result = decode_instruction(mem, ip)
-                if result is not None:
-                    name, args, _ = result
-                    formatted = format_instruction(name, args)
-                else:
-                    opcode = step['opcode'] % NUM_OPCODES
-                    formatted = OPCODES.get(opcode, (f"UNK({opcode:02X})",))[0]
-                self._trace_history.append((ip, formatted))
-            if len(self._trace_history) > 200:
-                self._trace_history = self._trace_history[-200:]
+        key = (snapshot["id"], len(snapshot["trace"]),
+               snapshot["trace"][-1] if snapshot["trace"] else None, snapshot["memory"])
+        if key == self._trace_key:
+            return self._trace_history
+        mem = snapshot["memory"]
+        lines = []
+        for ip, opcode in snapshot["trace"]:
+            result = decode_instruction(mem, ip)
+            if result is not None:
+                name, args, _ = result
+                formatted = format_instruction(name, args)
+            else:
+                op = opcode % NUM_OPCODES
+                formatted = OPCODES.get(op, (f"UNK({op:02X})",))[0]
+            lines.append((ip, formatted))
+        self._trace_key = key
+        self._trace_history = lines
+        return lines
 
     def _draw_tile_texture(self, image: np.ndarray, screen_x: float, screen_y: float,
                            scale: float):
@@ -380,73 +350,108 @@ class Visualizer:
                             rl.Rectangle(screen_x, screen_y, cols * scale, rows * scale),
                             rl.Vector2(0, 0), 0.0, rl.WHITE)
 
-    def render_world(self, world, sim, lock=contextlib.nullcontext):
-        """Render the visible part of the world.
+    @property
+    def max_ticks_per_second(self) -> float:
+        """Current speed cap for the runner (0 = uncapped)."""
+        return SPEED_LEVELS[self.speed_index] or 0.0
 
-        Only on-screen tiles and plants are read from the simulation, so the
-        cost depends on the view, not on the size of the world. `lock()` is
-        held only while reading a sim that ticks on another thread; image
-        compositing and the frame swap run outside it.
+    def visible_rect(self, world, margin: float = 0.15):
+        """Viewport (x, y, w, h, stride) to request from the runner: the
+        visible tiles plus a margin, so panning does not expose missing edges
+        while the next frame is on its way. When a tile is smaller than a
+        pixel, stride > 1 samples every stride-th tile, so a frame never holds
+        many more tiles than the screen has pixels."""
+        scale = self.camera.zoom * self.camera.cell_size
+        stride = max(1, math.ceil(1.0 / scale - 1e-9))
+        vis_w = self.width / scale
+        vis_h = self.height / scale
+        mx, my = int(vis_w * margin) + 2, int(vis_h * margin) + 2
+        x0 = max(0, int(self.camera.x) - mx)
+        y0 = max(0, int(self.camera.y) - my)
+        x1 = min(world.width(), int(self.camera.x + vis_w) + 2 + mx)
+        y1 = min(world.height(), int(self.camera.y + vis_h) + 2 + my)
+        return x0, y0, max(0, x1 - x0), max(0, y1 - y0), stride
+
+    def _terrain_for(self, world, x, y, rows, cols, stride=1):
+        """Blended water/nutrient layer for every stride-th tile of a rectangle,
+        cached (terrain is static)."""
+        if not (self.show_water or self.show_nutrients):
+            return None
+        key = (x, y, rows, cols, stride, self.show_water, self.show_nutrients)
+        if key != self._terrain_key:
+            t = world.terrain_view(x, y, cols * stride, rows * stride)
+            view = {"water": t["water"][::stride, ::stride][:rows, :cols],
+                    "nutrients": t["nutrients"][::stride, ::stride][:rows, :cols]}
+            rgb = compose_tile_image(
+                view, show_water=self.show_water, show_nutrients=self.show_nutrients,
+                show_plants=False, show_fire=False)[..., :3]
+            # Pad if the rectangle ran past the world edge
+            out = np.empty((rows, cols, 3), dtype=np.uint8)
+            out[...] = BACKGROUND_COLOR
+            out[:rgb.shape[0], :rgb.shape[1]] = rgb
+            self._terrain_rgb = out
+            self._terrain_key = key
+        return self._terrain_rgb
+
+    def render(self, frame, world):
+        """Draw one frame published by a SimRunner.
+
+        Reads nothing from the simulation except the world's size and static
+        terrain, so it never waits for, or slows down, the simulation.
         """
         # Sync every frame so fullscreen toggle and resize are always reflected
         self.width = rl.get_render_width()
         self.height = rl.get_render_height()
 
-        # Cell size in screen pixels at the current zoom level
-        cs = self.camera.cell_size
-        scale = self.camera.zoom * cs
+        scale = self.camera.zoom * self.camera.cell_size
         cell_px = max(1, int(scale))
         detailed = cell_px >= DETAILED_PLANTS_MIN_PX
 
-        # Visible world-cell range
-        start_x = max(0, int(self.camera.x))
-        start_y = max(0, int(self.camera.y))
-        end_x = min(world.width(),  int(self.camera.x + self.width  / scale) + 2)
-        end_y = min(world.height(), int(self.camera.y + self.height / scale) + 2)
-
-        with lock():
-            self._collect_trace(world, sim)
-            view = world.view(start_x, start_y, max(0, end_x - start_x), max(0, end_y - start_y))
-
-        # Terrain (and, zoomed out, plants and fire) as one texture
-        terrain = None
-        if self.show_water or self.show_nutrients:
-            # Terrain is static: blend it once per view rectangle
-            key = (view["x"], view["y"], view["water"].shape,
-                   self.show_water, self.show_nutrients)
-            if key != self._terrain_key:
-                self._terrain_rgb = compose_tile_image(
-                    view, show_water=self.show_water, show_nutrients=self.show_nutrients,
-                    show_plants=False, show_fire=False)[..., :3].copy()
-                self._terrain_key = key
-            terrain = self._terrain_rgb
-        image = compose_tile_image(view,
-                                   show_plants=self.show_plants and not detailed,
-                                   show_fire=self.show_fire and not detailed,
-                                   terrain=terrain)
-        tile_scale = scale
-        if detailed:
-            # Plant cells drawn per tile at cell_px resolution
-            image = compose_detailed_image(view, image, cell_px,
-                                           show_plants=self.show_plants, show_fire=self.show_fire)
-            tile_scale = scale / cell_px
         rl.begin_drawing()
         rl.clear_background(rl.Color(*BACKGROUND_COLOR, 255))
-        sx0, sy0 = self.camera.world_to_screen(view["x"], view["y"])
-        self._draw_tile_texture(image, sx0, sy0, tile_scale)
 
-        with lock():
-            if self.selected_plant_id is not None:
-                selected = self._find(sim, self.selected_plant_id)
-                if selected is not None:
-                    outline = rl.Color(255, 255, 0, 240)
-                    for cell in selected.cells():
-                        sx, sy = self.camera.world_to_screen(cell.position.x, cell.position.y)
-                        rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px, outline)
+        if frame is not None and frame.width > 0 and frame.height > 0:
+            # Only the part of the frame that is on screen gets composed.
+            # Array index (r, c) is tile (frame.x + c*stride, frame.y + r*stride).
+            st = frame.stride
+            c0 = max(0, (int(self.camera.x) - frame.x) // st)
+            r0 = max(0, (int(self.camera.y) - frame.y) // st)
+            c1 = min(frame.plant_id.shape[1],
+                     (int(self.camera.x + self.width / scale) + 2 - frame.x) // st + 1)
+            r1 = min(frame.plant_id.shape[0],
+                     (int(self.camera.y + self.height / scale) + 2 - frame.y) // st + 1)
+            if c1 > c0 and r1 > r0:
+                rows, cols = r1 - r0, c1 - c0
+                view = {
+                    "plant_id": frame.plant_id[r0:r1, c0:c1],
+                    "cell_type": frame.cell_type[r0:r1, c0:c1],
+                    "fire_ticks": frame.fire_ticks[r0:r1, c0:c1],
+                    "water": np.empty((rows, cols), dtype=np.float32),  # shape only
+                }
+                wx0, wy0 = frame.x + c0 * st, frame.y + r0 * st
+                terrain = self._terrain_for(world, wx0, wy0, rows, cols, st)
+                draw_detailed = detailed and st == 1
+                image = compose_tile_image(view,
+                                           show_plants=self.show_plants and not draw_detailed,
+                                           show_fire=self.show_fire and not draw_detailed,
+                                           terrain=terrain)
+                tile_scale = scale * st
+                if draw_detailed:
+                    image = compose_detailed_image(view, image, cell_px,
+                                                   show_plants=self.show_plants,
+                                                   show_fire=self.show_fire)
+                    tile_scale = scale / cell_px
+                sx0, sy0 = self.camera.world_to_screen(wx0, wy0)
+                self._draw_tile_texture(image, sx0, sy0, tile_scale)
 
-            # Draw UI
-            self._draw_ui(world, sim)
+        snapshot = frame.selected if frame is not None else None
+        if snapshot is not None and snapshot["alive"]:
+            outline = rl.Color(255, 255, 0, 240)
+            for _type, x, y, _enabled in snapshot["cells"]:
+                sx, sy = self.camera.world_to_screen(x, y)
+                rl.draw_rectangle_lines(int(sx), int(sy), cell_px, cell_px, outline)
 
+        self._draw_ui(frame)
         rl.end_drawing()
 
     def _draw_mono(self, text: str, x: int, y: int, size: int, color):
@@ -458,9 +463,16 @@ class Visualizer:
         else:
             rl.draw_text(text, x, y, size, color)
 
-    def _draw_ui(self, world, sim):
+    def _draw_ui(self, frame):
         """Draw UI overlay."""
-        status = f"Tick: {world.tick()}  Plants: {sim.plant_count()}  "
+        if frame is None:
+            status = "Starting...  "
+        else:
+            status = f"Tick: {frame.tick}  Plants: {frame.plant_count}  "
+            if not frame.paused:
+                status += f"{frame.ticks_per_second:.0f} ticks/s  "
+            cap = SPEED_LEVELS[self.speed_index]
+            status += f"Cap: {cap if cap else 'none'} (,/.)  "
         status += f"Zoom: {self.camera.zoom:.1f}x  "
         if self.paused:
             status += "[PAUSED]  "
@@ -468,17 +480,21 @@ class Visualizer:
 
         rl.draw_rectangle(0, 0, self.width, 25, rl.Color(0, 0, 0, 180))
         rl.draw_text(status, 10, 5, 16, rl.Color(255, 255, 255, 255))
+        if frame is not None and frame.error:
+            rl.draw_text(f"Simulation stopped: {frame.error}", 10, 30, 16, rl.Color(255, 80, 80, 255))
+        if frame is None:
+            return
 
-        self._draw_season_box(world)
+        self._draw_season_box(frame.season_index)
 
-        plant = self._find(sim, self.selected_plant_id)
-        if plant is not None:
-            self._draw_plant_info(plant)
+        snapshot = frame.selected
+        if snapshot is not None and snapshot["alive"]:
+            self._draw_plant_info(snapshot)
             if self.show_memory:
-                mem_bottom = self._draw_memory_panel(plant)
-                self._draw_trace_panel(mem_bottom + 6)
+                mem_bottom = self._draw_memory_panel(snapshot)
+                self._draw_trace_panel(mem_bottom + 6, self._trace_lines(snapshot))
 
-    def _draw_season_box(self, world):
+    def _draw_season_box(self, season_index):
         """Draw a box showing the current season and its multipliers."""
         try:
             from _plantbraingrid import get_config
@@ -489,8 +505,7 @@ class Visualizer:
         if not cfg.seasons:
             return
 
-        idx = world.current_season_index()
-        season = cfg.seasons[idx]
+        season = cfg.seasons[min(season_index, len(cfg.seasons) - 1)]
 
         panel_width = 170
         panel_height = 78
@@ -516,7 +531,7 @@ class Visualizer:
                      rl.Color(139, 100, 80, 255))
 
     def _draw_plant_info(self, plant):
-        """Draw info panel for selected plant."""
+        """Draw info panel for the selected plant (a frame's snapshot dict)."""
         try:
             from _plantbraingrid import CellType
         except ImportError:
@@ -524,8 +539,8 @@ class Visualizer:
 
         # Count each cell type
         type_counts = {}
-        for cell in plant.cells():
-            t = cell.type
+        for t, _x, _y, _enabled in plant["cells"]:
+            t = CellType(t)
             type_counts[t] = type_counts.get(t, 0) + 1
 
         cell_type_names = [
@@ -557,16 +572,15 @@ class Visualizer:
                                rl.Color(255, 255, 0, 255))
 
         y = panel_y + 5
-        rl.draw_text(f"Plant #{plant.id()}", panel_x + 5, y, 16, rl.Color(255, 255, 255, 255))
+        rl.draw_text(f"Plant #{plant['id']}", panel_x + 5, y, 16, rl.Color(255, 255, 255, 255))
         y += 20
-        rl.draw_text(f"Age: {plant.age()}  Cells: {plant.cell_count()}", panel_x + 5, y, 14, rl.Color(200, 200, 200, 255))
+        rl.draw_text(f"Age: {plant['age']}  Cells: {len(plant['cells'])}", panel_x + 5, y, 14, rl.Color(200, 200, 200, 255))
         y += 18
-        res = plant.resources()
-        rl.draw_text(f"Energy:    {res.energy:.1f}", panel_x + 5, y, 14, rl.Color(255, 255, 100, 255))
+        rl.draw_text(f"Energy:    {plant['energy']:.1f}", panel_x + 5, y, 14, rl.Color(255, 255, 100, 255))
         y += 18
-        rl.draw_text(f"Water:     {res.water:.1f}", panel_x + 5, y, 14, rl.Color(100, 150, 255, 255))
+        rl.draw_text(f"Water:     {plant['water']:.1f}", panel_x + 5, y, 14, rl.Color(100, 150, 255, 255))
         y += 18
-        rl.draw_text(f"Nutrients: {res.nutrients:.1f}", panel_x + 5, y, 14, rl.Color(139, 100, 80, 255))
+        rl.draw_text(f"Nutrients: {plant['nutrients']:.1f}", panel_x + 5, y, 14, rl.Color(139, 100, 80, 255))
         y += 22
 
         rl.draw_text("Cell types:", panel_x + 5, y, 13, rl.Color(180, 180, 180, 255))
@@ -578,10 +592,9 @@ class Visualizer:
 
     def _draw_memory_panel(self, plant):
         """Draw a hex-dump panel of the selected plant's brain memory."""
-        brain = plant.brain()
-        mem = bytes(brain.memory())
-        ip = brain.ip()
-        halted = brain.is_halted()
+        mem = plant["memory"]
+        ip = plant["ip"]
+        halted = plant["halted"]
 
         font_size = 14
         row_height = 14
@@ -651,9 +664,9 @@ class Visualizer:
 
         return panel_y + panel_height
 
-    def _draw_trace_panel(self, top_y: int):
+    def _draw_trace_panel(self, top_y: int, trace):
         """Draw execution trace below the memory panel (newest instruction at bottom)."""
-        if not self._trace_history:
+        if not trace:
             return
 
         font_size = 12
@@ -667,7 +680,7 @@ class Visualizer:
         available_px = self.height - panel_y - 4
         visible_rows = max(1, (available_px - header_height - 8) // row_height)
 
-        history = self._trace_history[-visible_rows:]
+        history = trace[-visible_rows:]
         n_rows = len(history)
         panel_height = header_height + 4 + row_height * n_rows + 4
 
@@ -676,7 +689,7 @@ class Visualizer:
         rl.draw_rectangle_lines(panel_x, panel_y, panel_width, panel_height,
                                 rl.Color(80, 180, 80, 255))
 
-        total = len(self._trace_history)
+        total = len(trace)
         header = f"Trace  ({total} steps)"
         self._draw_mono(header, panel_x + 5, panel_y + 4, font_size,
                         rl.Color(100, 255, 100, 255))
@@ -698,14 +711,81 @@ class Visualizer:
             self._draw_mono(note, panel_x + 5, y + 1, font_size,
                             rl.Color(100, 140, 100, 255))
 
-    def select_plant_at(self, screen_x: int, screen_y: int, sim) -> Optional[int]:
-        """Select the plant whose cell is under a screen position."""
+    def select_plant_at(self, screen_x: int, screen_y: int, frame) -> Optional[int]:
+        """Select the plant whose cell is under a screen position, read from a
+        frame (tiles outside the frame select nothing)."""
         world_x, world_y = self.camera.screen_to_world(screen_x, screen_y)
-        world = sim.world()
-
         self.selected_plant_id = None
-        if world.in_bounds(world_x, world_y):
-            plant = self._find(sim, world.cell_at(world_x, world_y).plant_id or None)
-            if plant is not None:
-                self.selected_plant_id = plant.id()
+        if frame is not None and frame.x <= world_x < frame.x + frame.width \
+                and frame.y <= world_y < frame.y + frame.height:
+            c = (world_x - frame.x) // frame.stride
+            r = (world_y - frame.y) // frame.stride
+            pid = int(frame.plant_id[r, c])
+            self.selected_plant_id = pid or None
         return self.selected_plant_id
+
+
+def run_viewer(sim, title: str = "PlantBrainGrid", fullscreen: bool = False,
+               paused: bool = True, autosave_every: int = 0,
+               autosave_dir: str = "sim_backup", center=None, on_frame=None,
+               max_ticks_per_second: float = 0.0):
+    """Open a window and run `sim` on a SimRunner until the window closes.
+
+    The simulation ticks on its own C++ thread at full speed (or capped at
+    max_ticks_per_second); the window draws the latest published frame at up
+    to 60 fps. Neither waits for the other. `on_frame(frame)` is called for
+    each new frame (for logging). Returns the last frame seen.
+    """
+    from _plantbraingrid import SimRunner
+
+    world = sim.world()
+    vis = Visualizer(1280, 720, title)
+    vis.initialize(fullscreen=fullscreen)
+    cx, cy = center if center is not None else (world.width() // 2, world.height() // 2)
+    scale = vis.camera.zoom * vis.camera.cell_size
+    vis.camera.x = cx - vis.width / (2 * scale)
+    vis.camera.y = cy - vis.height / (2 * scale)
+    vis.paused = paused
+    if max_ticks_per_second > 0:
+        vis.speed_index = min(range(len(SPEED_LEVELS) - 1),
+                              key=lambda i: abs(SPEED_LEVELS[i] - max_ticks_per_second))
+
+    runner = SimRunner(sim)
+    runner.set_paused(paused)
+    speed = vis.max_ticks_per_second
+    runner.set_max_ticks_per_second(speed)
+    if autosave_every > 0:
+        runner.set_autosave(autosave_every, autosave_dir)
+    runner.set_viewport(*vis.visible_rect(world))
+    runner.start()
+
+    frame = None
+    last_sequence = -1
+    was_paused = paused
+    try:
+        while not vis.should_close():
+            vis.handle_input()
+            if vis.paused != was_paused:
+                runner.set_paused(vis.paused)
+                was_paused = vis.paused
+            if vis.step_one:
+                runner.step(1)
+            if vis.max_ticks_per_second != speed:
+                speed = vis.max_ticks_per_second
+                runner.set_max_ticks_per_second(speed)
+            if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT) and rl.get_mouse_y() > 25:
+                vis.select_plant_at(rl.get_mouse_x(), rl.get_mouse_y(), frame)
+            runner.set_selected(vis.selected_plant_id or 0)
+            runner.set_viewport(*vis.visible_rect(world))
+
+            latest = runner.latest_frame()
+            if latest is not None:
+                frame = latest
+                if on_frame is not None and frame.sequence != last_sequence:
+                    on_frame(frame)
+                last_sequence = frame.sequence
+            vis.render(frame, world)
+    finally:
+        runner.stop()
+        vis.close()
+    return frame

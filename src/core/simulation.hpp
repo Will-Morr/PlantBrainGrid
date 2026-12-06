@@ -88,6 +88,12 @@ public:
     void set_thread_count(unsigned int threads);
     unsigned int thread_count() const { return thread_count_; }
 
+    // Copy every stride-th grid tile of [x0, x1) x [y0, y1) (inside the
+    // world) into row-major arrays of ceil(h/stride) x ceil(w/stride), in
+    // parallel. cell_type is 0 on unoccupied tiles.
+    void copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
+                   uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const;
+
     // Wall-clock time per tick phase, accumulated since the last reset
     const PhaseTimings& phase_timings() const { return timings_; }
     void reset_phase_timings() { timings_.reset(); }

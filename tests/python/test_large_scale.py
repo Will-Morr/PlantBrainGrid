@@ -193,3 +193,143 @@ def test_compose_with_cached_terrain_matches_full_compose():
                                      show_plants=False, show_fire=False)[..., :3]
     cached = vis.compose_tile_image(view, terrain=terrain)
     assert (full == cached).all()
+
+
+# ─────────────────────────────────────────────────────────
+# SimRunner: the simulation on its own thread, read through frames
+# ─────────────────────────────────────────────────────────
+
+def _frame_where(runner, pred, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        f = runner.latest_frame()
+        if f is not None and pred(f):
+            return f
+        time.sleep(0.002)
+    raise AssertionError("no matching frame")
+
+
+def test_runner_frames_match_the_simulation():
+    sim = populated_sim(ticks=10)
+    selected = sim.plants()[0].id()
+    runner = pbg.SimRunner(sim)
+    runner.set_paused(True)
+    runner.set_viewport(0, 0, 96, 96)
+    runner.set_selected(selected)
+    runner.start()
+    f = _frame_where(runner, lambda f: f.selected is not None)
+    runner.stop()
+
+    v = sim.world().view(0, 0, 96, 96)
+    assert f.tick == 10 and f.paused
+    assert f.plant_count == sim.plant_count()
+    assert (f.plant_id == v["plant_id"]).all()
+    assert (f.cell_type == v["cell_type"]).all()
+    assert (f.fire_ticks == v["fire_ticks"]).all()
+    assert not f.plant_id.flags.writeable
+    s = f.selected
+    assert s["id"] == selected and s["alive"]
+    assert s["memory"] == bytes(sim.find_plant(selected).brain().memory())
+    assert len(s["cells"]) == sim.find_plant(selected).cell_count()
+
+
+def test_runner_matches_a_direct_run_and_keeps_python_free():
+    direct = populated_sim(seed=8, ticks=0)
+    direct.run(40)
+
+    sim = populated_sim(seed=8, ticks=0)
+    runner = pbg.SimRunner(sim)
+    runner.set_viewport(0, 0, 96, 96)
+    runner.set_paused(True)
+    runner.start()
+    runner.step(40)
+    # The Python thread stays free while the runner ticks
+    spins = 0
+    while not runner.wait_for_tick(40, 0.001):
+        spins += 1
+    runner.stop()
+    assert sim.tick() == 40
+    assert sim.state_hash() == direct.state_hash()
+
+
+def test_frame_arrays_outlive_the_runner():
+    sim = populated_sim(ticks=3)
+    runner = pbg.SimRunner(sim)
+    runner.set_paused(True)
+    runner.set_viewport(10, 10, 20, 30)
+    runner.start()
+    f = _frame_where(runner, lambda f: f.width == 20)
+    arr = f.plant_id
+    runner.stop()
+    del runner, f
+    assert arr.shape == (30, 20)
+    assert int(arr.sum()) >= 0
+
+
+# ─────────────────────────────────────────────────────────
+# Viewer helpers that work from frames (no window needed)
+# ─────────────────────────────────────────────────────────
+
+def _visualizer():
+    vis_mod = _viewer()
+    if not vis_mod.RAYLIB_AVAILABLE:
+        pytest.skip("raylib not installed")
+    return vis_mod, vis_mod.Visualizer(1280, 720)
+
+
+def test_visible_rect_samples_when_tiles_are_smaller_than_pixels():
+    _, vis = _visualizer()
+    world = pbg.World(4096, 4096, 1)
+    vis.camera.zoom = 1.0          # 8 px per tile
+    assert vis.visible_rect(world)[4] == 1
+    vis.camera.zoom = 0.1          # 0.8 px per tile
+    x, y, w, h, stride = vis.visible_rect(world)
+    assert stride == 2
+    assert w >= 1280 / 0.8 and h >= 720 / 0.8   # whole screen plus margin
+    vis.camera.zoom = 0.05         # 0.4 px per tile
+    assert vis.visible_rect(world)[4] == 3
+
+
+def test_select_plant_at_reads_the_frame():
+    _, vis = _visualizer()
+    sim = populated_sim(ticks=5)
+    runner = pbg.SimRunner(sim)
+    runner.set_paused(True)
+    runner.set_viewport(0, 0, 96, 96, 2)
+    runner.start()
+    f = _frame_where(runner, lambda f: f.stride == 2)
+    runner.stop()
+    plant = sim.plants()[0]
+    px, py = plant.primary_position().x, plant.primary_position().y
+    px, py = px - px % 2, py - py % 2   # a sampled tile
+    owner = sim.world().cell_at(px, py).plant_id
+    vis.camera.zoom = 1.0
+    vis.camera.x = vis.camera.y = 0.0
+    sx, sy = vis.camera.world_to_screen(px + 0.5, py + 0.5)
+    assert vis.select_plant_at(int(sx), int(sy), f) == (owner or None)
+    # Outside the frame selects nothing
+    assert vis.select_plant_at(int(sx), int(sy), None) is None
+
+
+def test_compose_detailed_image_draws_cells_with_gaps_between_plants():
+    vis = _viewer()
+    leaf = int(pbg.CellType.SmallLeaf)
+    view = {
+        "plant_id": np.array([[1, 1, 2]], dtype=np.uint64),
+        "cell_type": np.array([[leaf, leaf, leaf]], dtype=np.uint8),
+        "fire_ticks": np.array([[0, 0, 3]], dtype=np.uint16),
+        "water": np.zeros((1, 3), dtype=np.float32),
+    }
+    base = vis.compose_tile_image(view, show_plants=False, show_fire=False)
+    img = vis.compose_detailed_image(view, base, 6)
+    assert img.shape == (6, 18, 4)
+    green = np.array(vis.CELL_COLORS[leaf], dtype=np.uint8)
+    bg = np.array(vis.BACKGROUND_COLOR, dtype=np.uint8)
+    mid = 3
+    # Plant 1 spans tiles 0-1 with no gap between them
+    assert (img[mid, 5, :3] == green).all() and (img[mid, 6, :3] == green).all()
+    # Gap at plant 1's outer edges and between plants 1 and 2
+    assert (img[mid, 0, :3] == bg).all()
+    assert (img[mid, 11, :3] == bg).all() and (img[mid, 12, :3] != green).any()
+    # Plant 2's tile is on fire: blended toward orange, not plain green
+    assert img[mid, 15, 0] > green[0]
