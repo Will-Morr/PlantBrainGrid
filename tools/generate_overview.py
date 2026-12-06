@@ -1216,6 +1216,59 @@ def _runs(mask):
 
 
 # ---------------------------------------------------------------------------
+# World map: every plant cell over the terrain
+# ---------------------------------------------------------------------------
+
+def plot_world_map(sim, img_dir: str, zoom: int = 60) -> str:
+    """The whole grid as a picture (plant cells in the legend colours over dim
+    terrain: blue = water, orange = nutrients), plus a close-up of the most
+    crowded zoom x zoom area so individual plants are visible."""
+    from matplotlib.patches import Patch, Rectangle
+    w, h = sim.world().width(), sim.world().height()
+    v = sim.world().view(0, 0, w, h)
+    ct = np.asarray(v["cell_type"])
+    water = np.clip(np.asarray(v["water"]) / 2.0, 0, 1)
+    nut = np.clip(np.asarray(v["nutrients"]) / 2.0, 0, 1)
+    img = np.zeros((h, w, 3))
+    img[..., 0] = 0.35 * nut
+    img[..., 1] = 0.12 * nut + 0.10 * water
+    img[..., 2] = 0.35 * water
+    present = sorted(int(t) for t in np.unique(ct) if t != 0)
+    for t in present:
+        r, g, b = CELL_COLORS_RGB.get(t, (255, 0, 240))
+        img[ct == t] = (r / 255, g / 255, b / 255)
+    occupied = (ct != 0).astype(float)
+    if occupied.any():
+        from scipy.ndimage import uniform_filter
+        dens = uniform_filter(occupied, zoom)
+        half = zoom // 2
+        dens[:half, :] = dens[-half:, :] = 0
+        dens[:, :half] = dens[:, -half:] = 0
+        cy, cx = np.unravel_index(np.argmax(dens), dens.shape)
+    else:
+        cy, cx = h // 2, w // 2
+    y0, x0 = max(0, cy - zoom // 2), max(0, cx - zoom // 2)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, 7.2), gridspec_kw={"width_ratios": [1, 1]})
+    a1.imshow(img, origin="upper", interpolation="nearest")
+    a1.add_patch(Rectangle((x0 - 0.5, y0 - 0.5), zoom, zoom, fill=False, edgecolor="white",
+                           linewidth=0.8))
+    a1.set_title(f"World map at tick {sim.tick():,} — {sim.plant_count():,} plants", fontsize=10)
+    a2.imshow(img[y0:y0 + zoom, x0:x0 + zoom], origin="upper", interpolation="nearest",
+              extent=[x0 - 0.5, x0 + zoom - 0.5, y0 + zoom - 0.5, y0 - 0.5])
+    a2.set_title(f"Close-up of the most crowded {zoom}x{zoom} area", fontsize=10)
+    handles = [Patch(facecolor=np.array(CELL_COLORS_RGB.get(t, (255, 0, 240))) / 255,
+                     label=CELL_TYPE_NAMES.get(t, str(t))) for t in present]
+    handles += [Patch(facecolor=(0, 0.1, 0.35), label="water (terrain)"),
+                Patch(facecolor=(0.35, 0.12, 0), label="nutrients (terrain)")]
+    fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 8), fontsize=8,
+               frameon=False)
+    plt.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(os.path.join(img_dir, "world_map.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/world_map.png"
+
+
+# ---------------------------------------------------------------------------
 # Run history from checkpoints: plant ages over the whole run
 # ---------------------------------------------------------------------------
 
@@ -1558,6 +1611,14 @@ def main():
         comp = ", ".join(f"{name} {cnt / total_cells * 100:.0f}%"
                          for name, cnt in snap_stats["cell_counts"].most_common())
         md(f"Cell mix: {comp}")
+        md()
+
+    # ── World map ────────────────────────────────────────────────────────────
+    if sim is not None:
+        print("Drawing the world map...")
+        md("## World Map")
+        md()
+        md(f"![World map]({plot_world_map(sim, img_dir)})")
         md()
 
     # ── Population history ───────────────────────────────────────────────────
