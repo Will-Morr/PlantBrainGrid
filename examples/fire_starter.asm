@@ -1,76 +1,86 @@
 ; Fire Starter
 ;
-; Strategy: grow fireproof xylem for self-protection, then place a
-; FireStarter cell to burn neighbouring plants, then reproduce into
-; the cleared territory.
+; Strategy: grow a body with fireproof Bark on the east side, then, when
+; another plant's cell is next to the fire tile (+2,0), place a FireStarter
+; there. Fire spreads tile to tile through occupied, non-fireproof cells, so
+; it burns into the neighbour while the Bark at (+1,0) stops it reaching us.
+; While no neighbour is in range, launch a seed westward every 200 ticks
+; once energy is full.
+;
+;   body (x right, y down):        L          L = SmallLeaf
+;                               A L P B (F)   B = Bark, A = Anther
+;                                  R          R = FiberRoot, F = fire tile
 ;
 ; Memory layout:
-;   0x00C0 = energy
-;   0x00C1 = cell count
-;   0x00C2 = threshold
-;   0x00C3 = neighbour cell type
-;   0x00C4 = is fire nearby
+;   0x0100 = energy (byte: 100 energy = 255)
+;   0x0101 = scratch
+;   0x0102 = scratch
+;   0x0103 = ticks since last seed
+;   0x0104 = constant 1
 
-.define ENERGY      0x00C0
-.define COUNT       0x00C1
-.define THRESH      0x00C2
-.define NEIGHBOR    0x00C3
-.define FIRE_NEAR   0x00C4
+.define ENERGY  0x0100
+.define T       0x0101
+.define U       0x0102
+.define CTR     0x0103
+.define ONE     0x0104
 
+.org 8
 main:
     SENSE_SELF_ENERGY [ENERGY]
-    SENSE_CELL_COUNT  [COUNT]
+    LOAD_IMM [ONE], 1
+    ADD [CTR], [CTR], [ONE]
 
-    ; Don't act if energy is low
-    LOAD_IMM [THRESH], 50
-    CMP_LT [THRESH], [THRESH], [ENERGY]
-    JUMP_IF_ZERO [THRESH], main
+    ; Grow the body first, one cell per tick
+    SENSE_OWNED [T], +1, +0
+    JUMP_IF_ZERO [T], bark
+    SENSE_OWNED [T], +0, -1
+    JUMP_IF_ZERO [T], leaf_n
+    SENSE_OWNED [T], -1, +0
+    JUMP_IF_ZERO [T], leaf_w
+    SENSE_OWNED [T], +0, +1
+    JUMP_IF_ZERO [T], root_s
+    SENSE_OWNED [T], -2, +0
+    JUMP_IF_ZERO [T], anther
 
-    ; Build fireproof xylem before doing anything aggressive
-    LOAD_IMM [THRESH], 4
-    CMP_LT [THRESH], [COUNT], [THRESH]
-    JUMP_IF_NEQ [THRESH], 1, build_body
+    ; Attack when energy > ~60 and a foreign cell touches the fire tile
+    LOAD_IMM [T], 153           ; 153 / 2.55 = 60 energy
+    JUMP_LT [ENERGY], [T], maybe_seed
+    SENSE_CELL [T], +3, +0      ; cell type there (0 = empty)
+    SENSE_OWNED [U], +3, +0
+    JUMP_GT [T], [U], ignite    ; occupied and not ours
+    SENSE_CELL [T], +2, -1
+    SENSE_OWNED [U], +2, -1
+    JUMP_GT [T], [U], ignite
+    SENSE_CELL [T], +2, +1
+    SENSE_OWNED [U], +2, +1
+    JUMP_GT [T], [U], ignite
 
-    JUMP offense
+maybe_seed:
+    JUMP_IF_NEQ [ENERGY], 255, done
+    JUMP_IF_NEQ [CTR], 200, done
+    LOAD_IMM [CTR], 0
+    MATE_BY_DISTANCE 64, 10
+    LAUNCH_SEED Mother75, 100, 10, 50, 15, -8, +0, random
+    JUMP done
 
-build_body:
-    ; Fireproof xylem in all 4 directions for protection
-    PLACE_CELL FireproofXylem, +0, -1
-    PLACE_CELL FireproofXylem, +0, +1
-    PLACE_CELL FireproofXylem, +1, +0
-    PLACE_CELL FireproofXylem, -1, +0
-    ; Plus a leaf for energy
-    PLACE_CELL SmallLeaf, +0, -2
-    JUMP main
+ignite:
+    PLACE_CELL FireStarter, +2, +0
+    JUMP done
+bark:
+    PLACE_CELL Bark, +1, +0
+    JUMP done
+leaf_n:
+    PLACE_CELL SmallLeaf, +0, -1
+    JUMP done
+leaf_w:
+    PLACE_CELL SmallLeaf, -1, +0
+    JUMP done
+root_s:
+    PLACE_CELL FiberRoot, +0, +1
+    JUMP done
+anther:
+    PLACE_CELL Anther, -2, +0
 
-offense:
-    ; Check if a competitor is nearby (2 tiles away)
-    SENSE_CELL [NEIGHBOR], +2, +0
-    LOAD_IMM [THRESH], 0            ; Empty = 0
-    CMP_EQ [THRESH], [NEIGHBOR], [THRESH]
-    JUMP_IF_NEQ [THRESH], 1, place_fire_east
-
-    SENSE_CELL [NEIGHBOR], -2, +0
-    LOAD_IMM [THRESH], 0
-    CMP_EQ [THRESH], [NEIGHBOR], [THRESH]
-    JUMP_IF_NEQ [THRESH], 1, place_fire_west
-
-    ; No nearby enemies — try reproducing instead
-    JUMP try_reproduce
-
-place_fire_east:
-    PLACE_CELL FireStarter, +1, +0
-    JUMP main
-
-place_fire_west:
-    PLACE_CELL FireStarter, -1, +0
-    JUMP main
-
-try_reproduce:
-    ; Only reproduce if very energy-rich
-    LOAD_IMM [THRESH], 180
-    CMP_LT [THRESH], [THRESH], [ENERGY]
-    JUMP_IF_ZERO [THRESH], main
-
-    LAUNCH_SEED MotherOnly, 70, 35, 20, 60, +8, +0, random
+done:
+    HALT
     JUMP main

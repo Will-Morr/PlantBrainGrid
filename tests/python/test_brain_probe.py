@@ -150,3 +150,30 @@ def test_cli_species_probe_and_disasm(tmp_path, capsys):
 
     main(["disasm", "--genome", "hex:" + SIMPLE[:22].hex(), "--from", "8", "--count", "4"])
     assert "PLACE_CELL SmallLeaf, (+1,+0)" in capsys.readouterr().out
+
+
+def test_brain_viewer_show_trace():
+    from plantbraingrid.brain_probe import sandbox
+    from plantbraingrid.brain_viewer import BrainViewer
+    sim, pid = sandbox(SIMPLE)
+    brain = sim.find_plant(pid).brain()
+    brain.enable_tracing(True)
+    sim.advance_tick()
+    text = BrainViewer(brain).show_trace(brain.last_trace())
+    assert "4 instructions" in text and "halted" in text
+    assert "LOAD_IMM [0x0070], 7   -> [0x0070]=7" in text
+
+
+def test_examples_assemble_and_grow():
+    from plantbraingrid.brain_probe import load_genome, probe, sandbox
+    import glob
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..", "..")
+    for path in sorted(glob.glob(os.path.join(root, "examples", "*.asm"))):
+        sim, pid = sandbox(load_genome(path), energy=100, water=100, nutrients=50)
+        r = probe(sim, pid, ticks=40)
+        assert r.get("alive_end"), path
+        assert r["cells_end"] > 1, path
+        for a in r["actions"]:
+            if a["action"].startswith("PlaceCell"):
+                assert set(a["outcomes"]) <= {"placed"}, (path, a)

@@ -1,34 +1,48 @@
 ; Simple Leaf Grower
 ;
-; Strategy: sense energy level, and if high enough place leaves
-; in all 4 cardinal directions. Loop forever.
+; Strategy: each tick, if energy is above ~40, grow the first missing cell
+; of a plus-shaped body (leaves north/east/west, a root south), then HALT.
+; HALT ends the tick; the next tick resumes at the JUMP after it.
+;
+; Placing on a tile the plant already owns costs 10% of the build cost, so
+; SENSE_OWNED checks each tile first.
 ;
 ; Memory layout:
-;   0x00F0 = current energy level (0-255)
-;   0x00F1 = cell count (0-255)
-;   0x00F2 = scratch/threshold
+;   0x00F0 = current energy (byte: 100 energy = 255)
+;   0x00F1 = scratch
 
-.define ENERGY_REG  0x00F0
-.define COUNT_REG   0x00F1
-.define THRESH_REG  0x00F2
+.define ENERGY  0x00F0
+.define T       0x00F1
+.define MIN_E   102             ; 102 / 2.55 = 40 energy
 
-; Entry point
+.org 8                          ; execution starts after the 8 registers
 main:
-    ; Read current energy
-    SENSE_SELF_ENERGY [ENERGY_REG]
+    SENSE_SELF_ENERGY [ENERGY]
+    LOAD_IMM [T], MIN_E
+    JUMP_LT [ENERGY], [T], done ; too little energy: wait
 
-    ; Only grow if energy > 50 (threshold)
-    LOAD_IMM [THRESH_REG], 50
-    CMP_LT [THRESH_REG], [THRESH_REG], [ENERGY_REG]   ; THRESH = (50 < energy)
-    JUMP_IF_ZERO [THRESH_REG], main                    ; skip if energy <= 50
+    SENSE_OWNED [T], +0, -1
+    JUMP_IF_ZERO [T], north
+    SENSE_OWNED [T], +1, +0
+    JUMP_IF_ZERO [T], east
+    SENSE_OWNED [T], -1, +0
+    JUMP_IF_ZERO [T], west
+    SENSE_OWNED [T], +0, +1
+    JUMP_IF_ZERO [T], south
+    JUMP done                   ; fully grown
 
-    ; Try to place leaves in all 4 directions
-    PLACE_CELL SmallLeaf, +0, -1    ; north
-    PLACE_CELL SmallLeaf, +1, +0     ; east
-    PLACE_CELL SmallLeaf, +0, +1    ; south
-    PLACE_CELL SmallLeaf, -1, +0     ; west
+north:
+    PLACE_CELL SmallLeaf, +0, -1
+    JUMP done
+east:
+    PLACE_CELL SmallLeaf, +1, +0
+    JUMP done
+west:
+    PLACE_CELL SmallLeaf, -1, +0
+    JUMP done
+south:
+    PLACE_CELL FiberRoot, +0, +1
 
-    ; Also try to place a root below us to gather water
-    PLACE_CELL FiberRoot, +0, +2
-
+done:
+    HALT
     JUMP main

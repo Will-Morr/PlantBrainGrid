@@ -519,7 +519,8 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
                      for a, b in zip(traced, traced[1:] + [{"start_ip": traced[-1]["end_ip"]}]))
         pace["ip_bytes_advanced"] = travel
         # Only meaningful for a brain that crawls forward a little each tick
-        if pace["ticks_ending_in_halt"] == n and 0 < travel <= n * size // 16:
+        if (pace["ticks_ending_in_halt"] == n and 0 < travel <= n * size // 16
+                and pace["distinct_start_ips"] > n // 2):
             pace["est_ticks_per_memory_pass"] = round(size * n / travel)
         report["pace"] = pace
 

@@ -363,24 +363,32 @@ class BrainViewer:
         ]
         return "\n".join(lines)
 
-    def show_trace(self, trace) -> str:
-        """Show execution trace from Brain.last_trace()."""
+    def show_trace(self, trace, limit: int = 50) -> str:
+        """Show an execution trace from Brain.last_trace() (a dict).
+
+        For a full account of what a brain runs and changes over several
+        ticks, use plantbraingrid.brain_probe instead."""
         if trace is None:
             return "No trace available. Enable tracing with brain.enable_tracing(True)."
 
-        lines = ["Execution Trace:"]
-        if trace.hit_instruction_limit:
+        steps = trace["steps"]
+        lines = [f"Execution Trace: {len(steps)} instructions, "
+                 f"ip 0x{trace['start_ip']:04X} -> 0x{trace['end_ip']:04X}"
+                 + (", halted" if trace["halted"] else "")]
+        if trace["hit_instruction_limit"]:
             lines.append("  [!] Hit instruction limit")
-        if trace.hit_oob_memory:
-            lines.append(f"  [!] OOB memory accesses: {trace.oob_count}")
+        if trace["hit_oob_memory"]:
+            lines.append(f"  [!] OOB memory accesses: {trace['oob_count']}")
 
-        for i, step in enumerate(trace.steps[:50]):
-            opcode = step.opcode % NUM_OPCODES
-            info = OPCODES.get(opcode, (f"nop(0x{opcode:02X})", 0))
-            lines.append(f"  {i:3d}  0x{step.ip:04X}: {info[0]}")
+        for i, step in enumerate(steps[:limit]):
+            opcode = step["opcode"] % NUM_OPCODES
+            name = OPCODES.get(opcode, (f"nop(0x{opcode:02X})", 0))[0]
+            text = format_instruction(name, list(step["args"]))
+            writes = " ".join(f"[{a:#06x}]={new}" for a, _, new in step["writes"])
+            lines.append(f"  {i:3d}  0x{step['ip']:04X}: {text}" + (f"   -> {writes}" if writes else ""))
 
-        if len(trace.steps) > 50:
-            lines.append(f"  ... ({len(trace.steps) - 50} more steps)")
+        if len(steps) > limit:
+            lines.append(f"  ... ({len(steps) - limit} more steps)")
 
         return "\n".join(lines)
 

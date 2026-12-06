@@ -177,6 +177,7 @@ Converts human-readable assembly into 1024-byte brain bytecodes. Supports labels
 ```bash
 python tools/brain_assembler.py examples/simple_leaf_grower.asm -o my_genome.bin
 python tools/brain_assembler.py examples/fire_starter.asm --hex   # Print hex dump
+python tools/brain_probe.py probe --genome examples/fire_starter.asm --ticks 50   # Watch it run
 ```
 
 Assembly syntax:
@@ -185,39 +186,32 @@ Assembly syntax:
 .define ENERGY 0x00F0
 .define THRESH 0x00F1
 
+.org 8                    ; execution starts after the 8 registers
 main:
     SENSE_SELF_ENERGY [ENERGY]
-    LOAD_IMM [THRESH], 50
-    CMP_LT [THRESH], [THRESH], [ENERGY]
-    JUMP_IF_ZERO [THRESH], main
-    PLACE_CELL SmallLeaf, +0, -1, North
+    LOAD_IMM [THRESH], 128
+    JUMP_LT [ENERGY], [THRESH], done   ; energy byte < 128 (~50 energy): wait
+    SENSE_OWNED [THRESH], +0, -1
+    JUMP_IF_NEQ [THRESH], 0, done      ; already have that cell
+    PLACE_CELL SmallLeaf, +0, -1
+done:
+    HALT                      ; end this tick; the next one resumes below
     JUMP main
 ```
+
+Labels go on their own line. A brain that never HALTs runs to the
+instruction limit every tick and pays a penalty for it, and placing a cell on
+a tile the plant already owns costs 10% of its build cost.
 
 See `examples/` for complete working examples:
 
 | File | Strategy |
 |------|----------|
-| `simple_leaf_grower.asm` | Grow leaves in all directions when energy is high |
-| `root_farmer.asm` | Build a deep root network to maximise water extraction |
-| `reproducer.asm` | Accumulate energy then launch clonal seeds |
-| `fire_starter.asm` | Build fireproof xylem, burn neighbours, reproduce into cleared land |
+| `simple_leaf_grower.asm` | Grow three leaves and a root, one per tick, when energy allows |
+| `root_farmer.asm` | Grow an 11-cell root-heavy body outward from the primary |
+| `reproducer.asm` | Build a small body, then launch a seed once per ~1000-tick pass through memory |
+| `fire_starter.asm` | Shield one side with Bark, burn plants that come close, seed westward |
 | `single_reproducer.py` | Python script — auto-spawn random plants and watch them evolve |
-
-### Genome Analyzer
-
-Analyses an evolved or hand-written genome for statistical properties:
-
-```bash
-python tools/genome_analyzer.py my_genome.bin
-python tools/genome_analyzer.py my_genome.bin --verbose  # Show instruction frequency table
-```
-
-Output includes:
-- Shannon entropy (bits/byte)
-- Instruction category breakdown (control flow, sensing, actions, reproduction)
-- Loop detection (backward jumps)
-- Complexity score (0–100)
 
 ### Logged Simulation Runner
 
@@ -249,24 +243,6 @@ python tools/generate_overview.py logs/ --snapshot save.bin --sim-log sim.log --
 ```
 
 Includes a summary table (population, species count and diversity, birth/death/seed rates, lifespans, cell mix), whole-run and replay population graphs, a relatedness heatmap, a species map, a gallery of each species' commonest bodies, water/nutrient maps, and per-species spatial heatmaps, lifespan histograms, body plans and opcode usage. Species are average-linkage clusters on genome byte differences (`--species-threshold`, default 400 bytes). With a snapshot, the analysed plants are those alive in it, with their real bodies. Body plans come from the replay: the sim's placement log (`Simulation.enable_placement_log`) records every cell a brain places or tries to place, so a plant's plan is every cell it held or attempted at a valid adjacent spot. Plans are grouped into families by Jaccard distance (`--plan-threshold`), which folds plants that are regrowing lost cells, or still extending open-ended spines, into the plan they are building; each family is shown as a consensus body plus a growth timeline of a typical member. Brain usage comes from the replay too: `Brain.enable_coverage` counts which addresses each brain fetches as code, the report plots the share of plants executing each address, and it repeats the relatedness comparison over only the bytes most plants execute (`--exec-threshold`, `--exec-species-cut`), since the unexecuted rest of the genome drifts freely.
-
-### Genome Heatmap
-
-Plots a pairwise genome-difference heatmap from logged data. Optionally reorders by hierarchical clustering. Requires `pyarrow`, `numpy`, `matplotlib`, and optionally `scipy`.
-
-```bash
-python tools/plot_genome_heatmap.py logs/
-python tools/plot_genome_heatmap.py logs/ --max-plants 300 --no-cluster
-```
-
-### Species Map
-
-Clusters plants by genome similarity (DBSCAN) and plots them by world position, colored by species. Requires `pyarrow`, `numpy`, `matplotlib`, `scikit-learn`.
-
-```bash
-python tools/plot_species_map.py logs/
-python tools/plot_species_map.py logs/ --eps 150 --min-ticks-lived 100 --output species.png
-```
 
 ## Loading Plants into the Simulation
 
@@ -405,11 +381,10 @@ src/python/plantbraingrid/
 tools/
   brain_assembler.py      .asm → bytecode
   brain_probe.py          What a plant's brain executes and changes
-  genome_analyzer.py      Genome statistics
+  tree_of_life.py         Species across snapshots (tree of life); logged replays
+  headless_display.sh     Run a command on a virtual X display (viewer tests)
   run_logged.py           Logged simulation runner (→ Parquet)
   generate_overview.py    Markdown report from logs
-  plot_genome_heatmap.py  Pairwise genome-difference heatmap
-  plot_species_map.py     Species cluster scatter plot
 
 tests/cpp/          Catch2 unit tests
 tests/python/       pytest tests

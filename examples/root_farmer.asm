@@ -1,52 +1,82 @@
 ; Root Farmer
 ;
-; Strategy: grow a network of roots to maximise water and nutrient
-; extraction. Use xylem to bring resources to the primary cell.
-; Only grow when energy is abundant.
+; Strategy: grow a body heavy in roots for water and nutrients, one cell per
+; tick while energy is above ~30, up to 11 cells. Every cell must touch the
+; plant when the tick starts (placements in one tick don't chain), so the
+; order below grows outward from the primary.
+;
+;                                   T        T = TapRoot     (0,-1)
+;   body (x right, y down):     L L P L L    L = SmallLeaf   (+-1,0) (+-2,0)
+;                                 F F F      F = FiberRoot   (0,+1) (+-1,+1)
+;                                   F                        (0,+2)
+;                                   W        W = StoreWater  (0,+3)
 ;
 ; Memory layout:
-;   0x00E0 = energy level
-;   0x00E1 = water level
-;   0x00E2 = cell count
-;   0x00E3 = threshold register
-;   0x00E4 = loop counter
+;   0x00E0 = energy (byte: 100 energy = 255)
+;   0x00E1 = scratch
 
 .define ENERGY  0x00E0
-.define WATER   0x00E1
-.define COUNT   0x00E2
-.define THRESH  0x00E3
-.define LOOP    0x00E4
+.define T       0x00E1
+.define MIN_E   77              ; 77 / 2.55 = 30 energy
 
+.org 8
 main:
-    ; Sense current state
     SENSE_SELF_ENERGY [ENERGY]
-    SENSE_SELF_WATER  [WATER]
-    SENSE_CELL_COUNT  [COUNT]
+    LOAD_IMM [T], MIN_E
+    JUMP_LT [ENERGY], [T], done
 
-    ; Don't grow if energy is low
-    LOAD_IMM [THRESH], 40
-    CMP_LT [THRESH], [THRESH], [ENERGY]
-    JUMP_IF_ZERO [THRESH], main
+    SENSE_OWNED [T], +1, +0
+    JUMP_IF_ZERO [T], leaf_e
+    SENSE_OWNED [T], +0, +1
+    JUMP_IF_ZERO [T], root_s
+    SENSE_OWNED [T], +0, -1
+    JUMP_IF_ZERO [T], tap_n
+    SENSE_OWNED [T], -1, +0
+    JUMP_IF_ZERO [T], leaf_w
+    SENSE_OWNED [T], +1, +1
+    JUMP_IF_ZERO [T], root_se
+    SENSE_OWNED [T], -1, +1
+    JUMP_IF_ZERO [T], root_sw
+    SENSE_OWNED [T], +0, +2
+    JUMP_IF_ZERO [T], root_ss
+    SENSE_OWNED [T], +2, +0
+    JUMP_IF_ZERO [T], leaf_ee
+    SENSE_OWNED [T], -2, +0
+    JUMP_IF_ZERO [T], leaf_ww
+    SENSE_OWNED [T], +0, +3
+    JUMP_IF_ZERO [T], store
+    JUMP done
 
-    ; Don't grow too large (cap at 12 cells)
-    LOAD_IMM [THRESH], 12
-    CMP_LT [THRESH], [COUNT], [THRESH]
-    JUMP_IF_ZERO [THRESH], main
-
-    ; Place xylem connectors to route resources
-    PLACE_CELL Xylem, +0, -1
-    PLACE_CELL Xylem, +0, +1
-
-    ; Spread roots outward (multiple directions)
-    PLACE_CELL FiberRoot, +0, -2
-    PLACE_CELL FiberRoot, +1, -1
-    PLACE_CELL FiberRoot, -1, -1
-    PLACE_CELL FiberRoot, +0, +2
-    PLACE_CELL FiberRoot, +1, +1
-    PLACE_CELL FiberRoot, -1, +1
-
-    ; A couple of leaves to maintain energy income
+leaf_e:
     PLACE_CELL SmallLeaf, +1, +0
+    JUMP done
+root_s:
+    PLACE_CELL FiberRoot, +0, +1
+    JUMP done
+tap_n:
+    PLACE_CELL TapRoot, +0, -1
+    JUMP done
+leaf_w:
     PLACE_CELL SmallLeaf, -1, +0
+    JUMP done
+root_se:
+    PLACE_CELL FiberRoot, +1, +1
+    JUMP done
+root_sw:
+    PLACE_CELL FiberRoot, -1, +1
+    JUMP done
+root_ss:
+    PLACE_CELL FiberRoot, +0, +2
+    JUMP done
+leaf_ee:
+    PLACE_CELL SmallLeaf, +2, +0
+    JUMP done
+leaf_ww:
+    PLACE_CELL SmallLeaf, -2, +0
+    JUMP done
+store:
+    PLACE_CELL StoreWater, +0, +3
 
+done:
+    HALT
     JUMP main
