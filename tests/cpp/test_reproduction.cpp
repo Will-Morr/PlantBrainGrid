@@ -3,6 +3,7 @@
 #include "core/brain_ops.hpp"
 #include "core/world.hpp"
 #include "core/config.hpp"
+#include <cmath>
 #include <unordered_set>
 
 using namespace pbg;
@@ -228,23 +229,52 @@ TEST_CASE("Seed creation", "[reproduction]") {
         REQUIRE(mother.resources().energy < initial_energy);
     }
 
-    SECTION("Seed creation with zero resources produces zero-cost seed") {
-        mother.resources() = Resources{0.0f, 0.0f, 0.0f};
+    SECTION("A seed too poor to survive its first tick is not made") {
+        // The mother still pays what she can; no seed comes back.
+        mother.resources() = Resources{5.0f, 40.0f, 30.0f};
 
         QueuedAction::SeedParams params;
         params.energy = 100;
         params.water = 50;
         params.nutrients = 25;
-        params.launch_power = 10;
+        params.launch_power = 10;  // more than her 5 energy: nothing left for the seed
         params.recomb_method = RecombinationMethod::RandomMix;
 
         auto seed = ReproductionSystem::create_seed(mother, father, params, rng);
+        REQUIRE_FALSE(seed.has_value());
+        REQUIRE(mother.resources().energy == 0.0f);
+        REQUIRE(mother.resources().water < 40.0f);       // charged as before
+        REQUIRE(mother.resources().nutrients < 30.0f);
+    }
 
-        // create_seed always produces a seed; costs are clamped to available resources
+    SECTION("Seeds at the viability threshold are made") {
+        const auto& cfg = get_config();
+        const float min_energy = ReproductionSystem::min_viable_seed_energy();
+        REQUIRE(min_energy == cfg.primary_costs.maintain_energy);
+        mother.resources() = Resources{100.0f, 100.0f, 100.0f};
+
+        QueuedAction::SeedParams params{};
+        params.recomb_method = RecombinationMethod::RandomMix;
+        params.launch_power = 1;
+        // Smallest energy byte whose scaled value reaches the threshold
+        params.energy = static_cast<uint8_t>(std::ceil(min_energy * cfg.resource_sense_scale));
+        auto seed = ReproductionSystem::create_seed(mother, father, params, rng);
         REQUIRE(seed.has_value());
-        REQUIRE(seed->energy == 0.0f);
-        REQUIRE(seed->water == 0.0f);
-        REQUIRE(seed->nutrients == 0.0f);
+        REQUIRE(seed->energy >= min_energy);
+
+        params.energy = 0;
+        REQUIRE_FALSE(ReproductionSystem::create_seed(mother, father, params, rng).has_value());
+    }
+
+    SECTION("seed_energy_for predicts the seed's energy") {
+        QueuedAction::SeedParams params{};
+        params.energy = 255;
+        params.launch_power = 30;
+        const auto& cfg = get_config();
+        REQUIRE(ReproductionSystem::seed_energy_for(params, 20.0f) == 0.0f);
+        REQUIRE(ReproductionSystem::seed_energy_for(params, 1000.0f) ==
+                255.0f / cfg.resource_sense_scale);
+        REQUIRE(ReproductionSystem::seed_energy_for(params, 31.0f) == 1.0f);
     }
 }
 

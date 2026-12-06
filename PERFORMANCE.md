@@ -73,6 +73,18 @@ selection also no longer gives up when there is nothing to rank candidates
 by (no criteria, zero distance bias): any mate in range is taken, ties to
 the lower id. Timings are unchanged.
 
+### Behaviour change: seeds that cannot survive a tick are not made
+
+A new plant pays its primary cell's energy maintenance (0.1 by default) in
+its first upkeep, before its brain runs, so a seed with less energy than that
+always produces a plant that dies on its next tick. Such launches no longer
+make a seed: the mother pays exactly as before, but there is no
+recombination, mutation, flight or germination, and the launch is counted in
+`TickStats.seeds_discarded`. Plants whose launches this tick cannot make a
+viable seed also skip mate selection. On random-1k-8k, 97% of launches are
+like this: seeds in flight drop from 83k to 1.3k and the tick from 14.4 to
+10.6 ms. reproducer-2k-64k is unaffected (its seeds always carry energy).
+
 ### Thread scaling at `3686b5d`
 
 ms per tick (6 physical cores, 12 hardware threads):

@@ -365,6 +365,7 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readonly("cells_removed", &TickStats::cells_removed)
         .def_readonly("placements_cancelled", &TickStats::placements_cancelled)
         .def_readonly("seeds_launched", &TickStats::seeds_launched)
+        .def_readonly("seeds_discarded", &TickStats::seeds_discarded)
         .def_readonly("seeds_germinated", &TickStats::seeds_germinated)
         .def_readonly("plants_died", &TickStats::plants_died);
 

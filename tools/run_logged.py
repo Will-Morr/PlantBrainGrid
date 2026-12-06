@@ -104,6 +104,7 @@ def make_schemas(trace: bool) -> dict[str, pa.Schema]:
         ("cells_removed",        pa.int32()),
         ("placements_cancelled", pa.int32()),
         ("seeds_launched",       pa.int32()),
+        ("seeds_discarded",      pa.int32()),  # launches too poor to survive a tick
         ("seeds_germinated",     pa.int32()),
         ("plants_died",          pa.int32()),
         ("season",               pa.utf8()),
@@ -367,6 +368,7 @@ def main():
             cells_removed=stats.cells_removed,
             placements_cancelled=stats.placements_cancelled,
             seeds_launched=stats.seeds_launched,
+            seeds_discarded=stats.seeds_discarded,
             seeds_germinated=stats.seeds_germinated,
             plants_died=stats.plants_died,
             season=season_name,

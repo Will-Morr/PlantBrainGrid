@@ -129,7 +129,18 @@ public:
         float mutation_rate,
         Rng& rng);
 
-    // Create a seed from reproduction parameters (father required for sexual reproduction)
+    // Least energy a seed needs for its plant to survive the first upkeep:
+    // the primary cell's energy maintenance, paid before the brain ever runs.
+    static float min_viable_seed_energy();
+
+    // Energy a launch would put in its seed, given the mother's energy before
+    // the launch (the mother pays the launch power first).
+    static float seed_energy_for(const QueuedAction::SeedParams& params, float mother_energy);
+
+    // Create a seed from reproduction parameters (father required for sexual
+    // reproduction). The mother always pays. If the seed would carry less than
+    // min_viable_seed_energy() its plant could not survive a tick, so no seed
+    // is made (no recombination or mutation) and nullopt is returned.
     static std::optional<Seed> create_seed(
         Plant& mother,
         const Plant& father,

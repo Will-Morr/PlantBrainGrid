@@ -382,7 +382,7 @@ Config and auto-spawn settings are not saved.
 | Upkeep | plants | Primary check, resource income and maintenance, starvation |
 | Brains | plants | Queue actions; `RANDOMIZE` uses the plant's own stream |
 | Mate selection | launching plants | `MateIndex` buckets anther-bearing plants by position (32-cell buckets) with the fields scoring needs; the radius is clamped to [`max_mate_distance`, `max_mate_search_radius`] (default 32–64) |
-| Seed creation | plants | Toggles, seeds, ageing; a mother only reads her mate's genome. With no anther-bearing plant in mate range, the seed is asexual |
+| Seed creation | plants | Toggles, seeds, ageing; a mother only reads her mate's genome. With no anther-bearing plant in mate range, the seed is asexual. A seed with less energy than its primary cell's first maintenance is not made (`seeds_discarded`) |
 | Old age | plants | A plant only removes its own cells |
 | Apply actions | target tiles, then plants | Decide each tile from the snapshot; commit grid writes, then plant effects sorted by (plant, tile) |
 | Thorns | attackers, then victims | Hits found from current state, applied per victim |

@@ -380,3 +380,25 @@ TEST_CASE("A mate in range is chosen even with nothing to rank by", "[rules][rep
     cfg.mate_distance_bias = saved_bias;
     cfg.mate_selection_noise = saved_noise;
 }
+
+TEST_CASE("Launches that cannot make a viable seed are counted and dropped", "[rules][reproduction]") {
+    // LAUNCH_SEED with energy byte 0: the seed would carry no energy
+    std::vector<uint8_t> genome(1024, OP_HALT);
+    const uint8_t launch[] = {OP_LAUNCH_SEED, 0, /*energy*/ 0, 10, 10, /*power*/ 3, 0, 0, 1};
+    std::copy(std::begin(launch), std::end(launch), genome.begin() + NUM_REGISTERS);
+
+    Simulation sim(60, 60, 1);
+    rich_plant(sim, {30, 30}, genome);
+    const float energy_before = sim.plants()[0].resources().energy;
+    size_t callbacks = 0;
+    sim.on_seed_launch([&](const Seed&) { ++callbacks; });
+
+    TickStats st = sim.advance_tick();
+    REQUIRE(st.seeds_launched == 0);
+    REQUIRE(st.seeds_discarded == 1);
+    REQUIRE(callbacks == 0);
+    REQUIRE(sim.seeds().empty());
+    REQUIRE(sim.plants().size() == 1);  // no doomed seedling either
+    // The mother still paid the launch
+    REQUIRE(sim.plants()[0].resources().energy < energy_before);
+}

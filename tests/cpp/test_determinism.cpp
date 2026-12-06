@@ -58,7 +58,7 @@ std::vector<uint64_t> run_hashes(Scenario scenario, uint64_t seed, unsigned thre
             if (scenario == Scenario::Fire) {
                 // Ignite cells of random plants (empty tiles cannot burn)
                 const auto& plants = sim.plants();
-                for (int k = 0; k < 3 && !plants.empty(); ++k) {
+                for (int k = 0; k < 6 && !plants.empty(); ++k) {
                     const Plant& p = plants[fire_rng() % plants.size()];
                     sim.world().ignite(p.cells()[fire_rng() % p.cells().size()].position);
                 }
@@ -138,7 +138,7 @@ TEST_CASE("Save and load resume a simulation exactly", "[determinism][serializat
         auto step = [&](Simulation& sim, std::mt19937& rng) {
             if (s == Scenario::Fire) {
                 const auto& plants = sim.plants();
-                for (int k = 0; k < 3 && !plants.empty(); ++k) {
+                for (int k = 0; k < 6 && !plants.empty(); ++k) {
                     const Plant& p = plants[rng() % plants.size()];
                     sim.world().ignite(p.cells()[rng() % p.cells().size()].position);
                 }

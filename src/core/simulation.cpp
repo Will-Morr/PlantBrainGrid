@@ -313,11 +313,17 @@ void Simulation::run_brains() {
 void Simulation::select_mates() {
     // Only plants that queued a LAUNCH_SEED need a mate. Anther state cannot
     // change during this phase, so one index serves every search.
+    // Skip plants none of whose launches can make a viable seed: a launch's
+    // seed energy is at most what it would get from the mother's current
+    // energy (earlier launches only lower it), so the mate would go unused.
+    const float min_energy = ReproductionSystem::min_viable_seed_energy();
     std::vector<uint32_t> launchers;
     for (size_t i = 0; i < plants_.size(); ++i) {
         if (!plants_[i].is_alive()) continue;
+        const float energy = plants_[i].resources().energy;
         for (const auto& a : plant_actions_[i]) {
-            if (a.type == ActionType::LaunchSeed) {
+            if (a.type == ActionType::LaunchSeed && a.seed_params &&
+                ReproductionSystem::seed_energy_for(*a.seed_params, energy) >= min_energy) {
                 launchers.push_back(static_cast<uint32_t>(i));
                 break;
             }
@@ -336,9 +342,10 @@ void Simulation::select_mates() {
     });
 }
 
-size_t Simulation::create_seeds() {
+size_t Simulation::create_seeds(size_t& discarded) {
     const size_t n = plants_.size();
     plant_seeds_.resize(n);
+    plant_discarded_.assign(n, 0);
 
     // Each plant applies its own toggles and creates its own seeds; fathers'
     // genomes are only read.
@@ -357,14 +364,14 @@ size_t Simulation::create_seeds() {
                 Rng rng(rng_key(seed, tick_, RngPurpose::Seed, plant.id(), launch_index++));
                 const uint64_t mate_id = plant.brain().mate_search().selected_mate_id;
                 const Plant* father = mate_id != 0 ? find_plant(mate_id) : nullptr;
-                if (father) {
-                    // Sexual reproduction with selected mate
-                    auto s = ReproductionSystem::create_seed(plant, *father, *action.seed_params, rng);
-                    if (s) plant_seeds_[i].push_back(std::move(*s));
+                // Sexual with the selected mate; asexual when no anther-bearing
+                // plant is within mate range
+                auto s = ReproductionSystem::create_seed(plant, father ? *father : plant,
+                                                         *action.seed_params, rng);
+                if (s) {
+                    plant_seeds_[i].push_back(std::move(*s));
                 } else {
-                    // Asexual: no anther-bearing plant within mate range
-                    auto s = ReproductionSystem::create_seed(plant, plant, *action.seed_params, rng);
-                    if (s) plant_seeds_[i].push_back(std::move(*s));
+                    ++plant_discarded_[i];
                 }
             }
         }
@@ -373,6 +380,8 @@ size_t Simulation::create_seeds() {
         plant.advance_cell_ages();
     });
 
+    discarded = 0;
+    for (uint32_t d : plant_discarded_) discarded += d;
     size_t launched = 0;
     for (auto& list : plant_seeds_) {
         for (auto& s : list) {
@@ -842,7 +851,7 @@ TickStats Simulation::advance_tick() {
     // 6.2 Seeds, toggles, ageing
     {
         ScopedPhaseTimer t(timings_, TickPhase::SeedCreation);
-        stats.seeds_launched = create_seeds();
+        stats.seeds_launched = create_seeds(stats.seeds_discarded);
     }
 
     // 6.5 Kill plants/cells that have reached their maximum age

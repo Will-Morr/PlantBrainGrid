@@ -22,6 +22,7 @@ struct TickStats {
     size_t cells_removed = 0;
     size_t placements_cancelled = 0;  // Due to conflicts
     size_t seeds_launched = 0;
+    size_t seeds_discarded = 0;  // launches whose seed could not survive a tick
     size_t seeds_germinated = 0;
     size_t plants_died = 0;
 };
@@ -133,6 +134,7 @@ private:
     // Per-tick scratch, reused across ticks
     std::vector<std::vector<QueuedAction>> plant_actions_;  // by plant index
     std::vector<std::vector<Seed>> plant_seeds_;            // by plant index
+    std::vector<uint32_t> plant_discarded_;                 // by plant index
     MateIndex mate_index_;
 
     size_t index_of(uint64_t id) const;  // plants_.size() if absent
@@ -142,7 +144,9 @@ private:
     void process_upkeep();        // primary check, resources, starvation
     void run_brains();
     void select_mates();
-    size_t create_seeds();        // also applies toggles and ages; returns seeds launched
+    // Also applies toggles and ages. Returns seeds launched; counts
+    // non-viable launches in `discarded`.
+    size_t create_seeds(size_t& discarded);
     void check_old_age();
     TickStats apply_actions();
     void check_starvation();

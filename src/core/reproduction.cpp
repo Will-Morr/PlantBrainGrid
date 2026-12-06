@@ -405,6 +405,19 @@ void ReproductionSystem::apply_mutations(
     }
 }
 
+float ReproductionSystem::min_viable_seed_energy() {
+    return get_cell_costs(CellType::Primary).maintain_energy;
+}
+
+float ReproductionSystem::seed_energy_for(const QueuedAction::SeedParams& params,
+                                          float mother_energy) {
+    const auto& cfg = get_config();
+    const float requested = static_cast<float>(params.energy) / cfg.resource_sense_scale;
+    const float after_launch = mother_energy - std::min(static_cast<float>(params.launch_power),
+                                                        mother_energy);
+    return std::min(requested, after_launch);
+}
+
 std::optional<Seed> ReproductionSystem::create_seed(
     Plant& mother,
     const Plant& father,
@@ -432,6 +445,12 @@ std::optional<Seed> ReproductionSystem::create_seed(
     mother.resources().energy -= energy_cost;
     mother.resources().water -= water_cost;
     mother.resources().nutrients -= nutrient_cost;
+
+    // A seed that cannot pay its primary cell's first maintenance would die
+    // on its first tick: skip building it.
+    if (energy_cost < min_viable_seed_energy()) {
+        return std::nullopt;
+    }
 
     // Create offspring genomes via recombination (both active and inactive)
     RecombinationResult offspring = recombine_genomes(
