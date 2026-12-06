@@ -2,26 +2,37 @@
 """
 generate_overview.py — Generate a Markdown overview report from simulation logs.
 
-Reads the same Parquet logs produced by run_logged.py and generates:
-  - Simulation metadata (dimensions, ticks, seed)
-  - Population graph over time
+Reads the Parquet logs produced by run_logged.py (or tree_of_life.py's replay)
+and generates:
+  - Summary: population, seeds, cells, species count and diversity, birth,
+    death and seed rates, lifespans, cell mix
+  - Population over the whole run (from big_sim.sh's sim.log) and the log window
+  - Species (average-linkage clustering on genome byte differences): sizes,
+    relatedness heatmap, species map, gallery of each species' commonest bodies
   - Water and nutrient distribution maps
-  - Species clusters (DBSCAN on genome Hamming distance)
-  - Per-cluster: spatial heatmap, lifespan histogram, body plans, opcode usage
+  - Per species: spatial heatmap, lifespan histogram, body plans, opcode usage
+
+With --snapshot (the save file the logs replay from) the analysed plants are
+the ones alive in it, with their real bodies; without it, every plant born in
+the log, with bodies decoded from PLACE_CELL bytes in the genome.
 
 Usage:
+    # Standard update for a big_sim.sh run: replays the newest checkpoint for
+    # 1000 ticks (cached), writes runs/<run>/analysis/<tick>/report/overview.md
+    python tools/generate_overview.py --run runs/20261206_003431_350_s64
     python tools/generate_overview.py logs/
-    python tools/generate_overview.py logs/ --eps 200 --min-samples 5
-    python tools/generate_overview.py logs/ --min-body-count 10 --output report/
+    python tools/generate_overview.py logs/ --snapshot save.bin --sim-log sim.log
+    python tools/generate_overview.py logs/ --species-threshold 350 --output report/
 
 Requirements:
-    pip install pyarrow numpy matplotlib scikit-learn
+    pip install pyarrow numpy matplotlib scipy
 """
 
 import argparse
 import json
 import math
 import os
+import struct
 import sys
 from collections import Counter
 
@@ -45,9 +56,9 @@ except ImportError:
     sys.exit(1)
 
 try:
-    from sklearn.cluster import DBSCAN
+    import scipy  # noqa: F401 — species clustering
 except ImportError:
-    print("scikit-learn required:  pip install scikit-learn", file=sys.stderr)
+    print("scipy required:  pip install scipy", file=sys.stderr)
     sys.exit(1)
 
 # Add src/python so we can import brain_viewer
@@ -98,11 +109,12 @@ CELL_COSTS = {
     "Haustorium":     (10,  0,  0,  0.1,  0,     0),
 }
 
-# Income per cell per tick (energy, water, nutrients)
+# Income per cell per tick (energy, water, nutrients); mirrors config.hpp rates
 CELL_INCOME = {
     "SmallLeaf":  (1.0, 0,   0),
     "BigLeaf":    (5.0, 0,   0),
-    "FiberRoot":  (0,   1.2, 1.0),
+    "Primary":    (0,   0.2, 0),
+    "FiberRoot":  (0,   1.2, 2.5),
     "TapRoot":    (0,   3.5, 0),
 }
 
@@ -324,55 +336,6 @@ def plot_population(tick_stats: dict, img_dir: str, metadata=None) -> str:
     return "images/population.png"
 
 
-def plot_terrain_maps(log_dir: str, img_dir: str, world_w: int, world_h: int,
-                      world_seed: int) -> tuple[str, str]:
-    """Generate water and nutrient distribution maps using Perlin noise params."""
-    try:
-        sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
-        import _plantbraingrid as pbg
-
-        world = pbg.World(world_w, world_h, world_seed)
-
-        water = np.zeros((world_h, world_w), dtype=np.float32)
-        nutrients = np.zeros((world_h, world_w), dtype=np.float32)
-        for y in range(world_h):
-            for x in range(world_w):
-                cell = world.cell_at(x, y)
-                water[y, x] = cell.water_level
-                nutrients[y, x] = cell.nutrient_level
-
-        # Custom cmaps that go from black -> colour
-        water_cmap = LinearSegmentedColormap.from_list("water_bk", ["black", "#1565C0", "#42A5F5"])
-        nutrient_cmap = LinearSegmentedColormap.from_list("nut_bk", ["black", "#E65100", "#FFD54F"])
-
-        fig, ax = plt.subplots(figsize=(6, 6))
-        ax.set_facecolor("black")
-        ax.imshow(water, origin="upper", cmap=water_cmap, aspect="equal")
-        ax.set_title("Water Distribution")
-        ax.set_xlabel("X")
-        ax.set_ylabel("Y")
-        plt.tight_layout()
-        water_path = os.path.join(img_dir, "water_map.png")
-        fig.savefig(water_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
-        fig, ax = plt.subplots(figsize=(6, 6))
-        ax.set_facecolor("black")
-        ax.imshow(nutrients, origin="upper", cmap=nutrient_cmap, aspect="equal")
-        ax.set_title("Nutrient Distribution")
-        ax.set_xlabel("X")
-        ax.set_ylabel("Y")
-        plt.tight_layout()
-        nut_path = os.path.join(img_dir, "nutrient_map.png")
-        fig.savefig(nut_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
-        return "images/water_map.png", "images/nutrient_map.png"
-    except (ImportError, Exception) as e:
-        print(f"[WARN] Could not generate terrain maps: {e}")
-        return "", ""
-
-
 def plot_cluster_heatmap(xs, ys, mask, cluster_id, color, img_dir, world_w, world_h) -> str:
     fig, ax = plt.subplots(figsize=(5, 5))
     cmap = LinearSegmentedColormap.from_list(f"c{cluster_id}", ["black", color])
@@ -381,8 +344,8 @@ def plot_cluster_heatmap(xs, ys, mask, cluster_id, color, img_dir, world_w, worl
         range=[[0, world_w], [0, world_h]],
     )
     ax.imshow(H.T, origin="upper", aspect="equal", interpolation="bilinear",
-              extent=[0, world_w, 0, world_h], cmap=cmap)
-    ax.set_title(f"Cluster {cluster_id} Spatial Distribution (n={int(mask.sum())})")
+              extent=[0, world_w, world_h, 0], cmap=cmap)
+    ax.set_title(f"S{cluster_id + 1} Spatial Distribution (n={int(mask.sum())})")
     ax.set_xlabel("X")
     ax.set_ylabel("Y")
     plt.tight_layout()
@@ -402,7 +365,7 @@ def plot_lifespan_histogram(lifespans, cluster_id, color, img_dir) -> str:
     ax.axvline(avg, color="yellow", linestyle="--", linewidth=1, label=f"mean={avg:.0f}")
     ax.set_xlabel("Lifespan (ticks)")
     ax.set_ylabel("Count")
-    ax.set_title(f"Cluster {cluster_id} Lifespan Distribution")
+    ax.set_title(f"S{cluster_id + 1} Lifespan Distribution")
     ax.legend(fontsize=8)
     plt.tight_layout()
 
@@ -563,32 +526,545 @@ def plot_body_plan(layout: list[tuple[str, int, int]], plan: dict[str, int],
 
 
 # ---------------------------------------------------------------------------
+# Population: who is analysed (living plants from a snapshot, or logged births)
+# ---------------------------------------------------------------------------
+
+class Population:
+    """Plants to analyse. layouts[i] is the plant's real body as
+    [(cell_name, dx, dy), ...] relative to its primary cell, or None when only
+    the genome is known (the body is then decoded from PLACE_CELL bytes)."""
+
+    def __init__(self, ids, xs, ys, genomes, lifespans, layouts, source, ages=None):
+        self.ids = np.asarray(ids, dtype=np.int64)
+        self.xs = np.asarray(xs)
+        self.ys = np.asarray(ys)
+        self.genomes = genomes
+        self.lifespans = np.asarray(lifespans, dtype=np.float64)
+        self.layouts = layouts
+        self.source = source
+        # Age at the snapshot (None when the plants come from logs)
+        self.ages = None if ages is None else np.asarray(ages, dtype=np.float64)
+
+    def __len__(self):
+        return len(self.ids)
+
+    def subset(self, idx):
+        idx = np.asarray(idx)
+        return Population(self.ids[idx], self.xs[idx], self.ys[idx], self.genomes[idx],
+                          self.lifespans[idx], [self.layouts[i] for i in idx], self.source,
+                          None if self.ages is None else self.ages[idx])
+
+
+def _event_lookups(events):
+    birth_pos, birth_ticks, death_ticks = {}, {}, {}
+    for ev, pid, tick, x, y in zip(events["event"], events["plant_id"], events["tick"],
+                                   events["x"], events["y"]):
+        if ev == "birth":
+            birth_pos[pid] = (x, y)
+            birth_ticks[pid] = tick
+        elif ev == "death":
+            death_ticks[pid] = tick
+    return birth_pos, birth_ticks, death_ticks
+
+
+def population_from_logs(genome_table, events, final_tick, min_lifespan=None) -> Population:
+    """Every plant born during the logged window (the original behaviour)."""
+    birth_pos, birth_ticks, death_ticks = _event_lookups(events)
+    plant_ids = genome_table["plant_id"].to_pylist()
+    raw = genome_table["genome"]
+    keep = [i for i, pid in enumerate(plant_ids) if pid in birth_pos]
+    ids = [plant_ids[i] for i in keep]
+    lifespans = [death_ticks.get(pid, final_tick) - birth_ticks.get(pid, 0) for pid in ids]
+    if min_lifespan is not None:
+        sel = [k for k, ls in enumerate(lifespans) if ls >= min_lifespan]
+        print(f"[INFO] Dropped {len(ids) - len(sel)} plants with lifespan < {min_lifespan} ticks")
+        keep = [keep[k] for k in sel]
+        ids = [ids[k] for k in sel]
+        lifespans = [lifespans[k] for k in sel]
+    genomes = np.array([np.frombuffer(raw[i].as_py(), dtype=np.uint8) for i in keep],
+                       dtype=np.uint8).reshape(len(keep), -1)
+    return Population(ids, [birth_pos[p][0] for p in ids], [birth_pos[p][1] for p in ids],
+                      genomes, lifespans, [None] * len(ids), "plants born during the log")
+
+
+def load_snapshot(path: str):
+    """Load a save file. Returns (sim, header) or (None, None) without bindings."""
+    try:
+        sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
+        import _plantbraingrid as pbg
+    except ImportError as e:
+        print(f"[WARN] Cannot load snapshot without the C++ bindings: {e}")
+        return None, None
+    with open(path, "rb") as f:
+        data = f.read(40)
+    w, h = struct.unpack_from("<II", data, 24)
+    seed, = struct.unpack_from("<Q", data, 32)
+    sim = pbg.Simulation(w, h, seed)
+    sim.load_state(path)
+    return sim, {"width": w, "height": h, "seed": seed}
+
+
+def population_from_snapshot(sim, death_ticks=None, final_tick=None) -> Population:
+    """Every plant alive in the snapshot, with its real body. If the logs replay
+    from this snapshot, lifespans run to death (or the end of the replay);
+    otherwise they are current ages."""
+    start_tick = sim.tick()
+    ids, xs, ys, genomes, lifespans, layouts, ages = [], [], [], [], [], [], []
+    for p in sim.plants():
+        pos = p.primary_position()
+        layout = []
+        for c in p.cells():
+            name = CELL_TYPE_NAMES.get(int(c.type), str(c.type))
+            if name != "Primary":
+                layout.append((name, c.position.x - pos.x, c.position.y - pos.y))
+        ages.append(p.age())
+        age = p.age()
+        if death_ticks is not None:
+            age += death_ticks.get(p.id(), final_tick) - start_tick
+        ids.append(p.id())
+        xs.append(pos.x)
+        ys.append(pos.y)
+        genomes.append(np.frombuffer(p.brain().memory()[:GENOME_LEN], dtype=np.uint8))
+        lifespans.append(age)
+        layouts.append(layout)
+    return Population(ids, xs, ys, np.array(genomes, dtype=np.uint8).reshape(len(ids), -1),
+                      lifespans, layouts, f"plants alive at tick {start_tick:,}", ages)
+
+
+def snapshot_stats(sim) -> dict:
+    """Headline numbers for the state in a save file."""
+    cell_counts: Counter = Counter()
+    sizes, ages = [], []
+    for p in sim.plants():
+        cells = p.cells()
+        sizes.append(len(cells))
+        ages.append(p.age())
+        for c in cells:
+            cell_counts[CELL_TYPE_NAMES.get(int(c.type), str(c.type))] += 1
+    return {
+        "tick": sim.tick(), "plants": len(sizes), "seeds": sim.seed_count(),
+        "cells": int(sum(sizes)), "cell_counts": cell_counts,
+        "mean_cells": float(np.mean(sizes)) if sizes else 0.0,
+        "max_cells": int(max(sizes)) if sizes else 0,
+        "mean_age": float(np.mean(ages)) if ages else 0.0,
+        "median_age": float(np.median(ages)) if ages else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Species: average-linkage clustering on genome byte differences
+# ---------------------------------------------------------------------------
+
+def cluster_species(genomes: np.ndarray, threshold: float, min_size: int):
+    """Group genomes whose clusters differ by at most `threshold` bytes on
+    average (average linkage). Labels are 0.. by size, largest first; plants in
+    groups smaller than min_size get -1. Returns (labels, leaf_order, condensed
+    distances, n_groups_any_size)."""
+    from scipy.spatial.distance import pdist
+    from scipy.cluster.hierarchy import linkage, fcluster, leaves_list
+
+    n = len(genomes)
+    if n < 2:
+        return np.zeros(n, dtype=int), np.arange(n), np.zeros(0), n
+    d = pdist(genomes, metric="hamming") * genomes.shape[1]
+    Z = linkage(d, method="average")
+    raw = fcluster(Z, t=threshold, criterion="distance")
+    counts = Counter(raw.tolist())
+    labels = np.full(n, -1, dtype=int)
+    for rank, (cl, size) in enumerate(sorted(counts.items(), key=lambda kv: -kv[1])):
+        if size < min_size:
+            break
+        labels[raw == cl] = rank
+    return labels, leaves_list(Z), d, len(counts)
+
+
+def species_name(label: int) -> str:
+    return f"S{label + 1}" if label >= 0 else "minor"
+
+
+MINOR_COLOR = (0.45, 0.45, 0.45, 1.0)
+
+
+def species_color(label: int, palette) -> tuple:
+    return palette[label] if label >= 0 else MINOR_COLOR
+
+
+# ---------------------------------------------------------------------------
+# Folded-in high-level plots
+# ---------------------------------------------------------------------------
+
+def parse_sim_log(path: str):
+    """(tick, plants, seeds) rows from a big_sim.sh sim.log; later rows win when a
+    resumed run repeats ticks."""
+    import re
+    pat = re.compile(r"tick\s+(\d+)\s+plants=\s*(\d+)\s+seeds=\s*(\d+)")
+    rows = {}
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = pat.search(line)
+            if m:
+                t, p, s = map(int, m.groups())
+                rows[t] = (p, s)
+    ticks = sorted(rows)
+    return ticks, [rows[t][0] for t in ticks], [rows[t][1] for t in ticks]
+
+
+def plot_run_history(sim_log: str, img_dir: str, mark_tick=None) -> str:
+    ticks, plants, seeds = parse_sim_log(sim_log)
+    if not ticks:
+        return ""
+    fig, ax = plt.subplots(figsize=(10, 3.6))
+    ax.plot(ticks, plants, color="#4fc3f7", linewidth=1.0, label="plants")
+    ax.plot(ticks, seeds, color="#ffb74d", linewidth=0.8, label="seeds in flight")
+    if mark_tick is not None:
+        ax.axvline(mark_tick, color="white", linestyle=":", linewidth=0.8,
+                   label=f"analysed snapshot ({mark_tick:,})")
+    ax.set_xlabel("Tick")
+    ax.set_ylabel("Count")
+    ax.set_title("Whole run (from sim.log)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(fontsize=8, loc="upper left")
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "run_history.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/run_history.png"
+
+
+def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=500, seed=0) -> str:
+    """Pairwise byte-difference heatmap, rows in dendrogram order, with a species
+    colour strip along both axes."""
+    from matplotlib.colors import ListedColormap
+    n = len(genomes)
+    order = np.asarray(leaf_order)
+    if n > max_plants:
+        rng = np.random.default_rng(seed)
+        chosen = np.zeros(n, dtype=bool)
+        chosen[rng.choice(n, size=max_plants, replace=False)] = True
+        order = order[chosen[order]]
+    g = genomes[order]
+    D = (g[:, None, :] != g[None, :, :]).sum(axis=2)
+    lab = labels[order]
+
+    fig = plt.figure(figsize=(9.5, 8.5))
+    ax = fig.add_axes([0.08, 0.06, 0.74, 0.82])
+    strip_l = fig.add_axes([0.055, 0.06, 0.02, 0.82])
+    strip_t = fig.add_axes([0.08, 0.885, 0.74, 0.02])
+    cax = fig.add_axes([0.85, 0.06, 0.025, 0.82])
+
+    im = ax.imshow(D, cmap="inferno", vmin=0, vmax=g.shape[1] * 0.75,
+                   interpolation="nearest", aspect="auto")
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    uniq = sorted(set(lab.tolist()))
+    cmap = ListedColormap([species_color(u, palette) for u in uniq])
+    idx = np.array([uniq.index(v) for v in lab])
+    strip_l.imshow(idx[:, None], cmap=cmap, vmin=0, vmax=len(uniq) - 1, aspect="auto",
+                   interpolation="nearest")
+    strip_t.imshow(idx[None, :], cmap=cmap, vmin=0, vmax=len(uniq) - 1, aspect="auto",
+                   interpolation="nearest")
+    for s in (strip_l, strip_t):
+        s.set_xticks([])
+        s.set_yticks([])
+    # Species labels along the left strip, at the middle of each run
+    start = 0
+    for i in range(1, len(lab) + 1):
+        if i == len(lab) or lab[i] != lab[start]:
+            if lab[start] >= 0 and i - start >= len(lab) * 0.03:
+                strip_l.text(-0.6, (start + i - 1) / 2, species_name(lab[start]),
+                             ha="right", va="center", fontsize=8, color="white")
+            start = i
+    fig.colorbar(im, cax=cax, label="bytes different")
+    strip_t.set_title(f"Genome relatedness — {len(order)} plants, dendrogram order", fontsize=10)
+    fig.savefig(os.path.join(img_dir, "relatedness.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/relatedness.png"
+
+
+def plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water=None) -> str:
+    fig, ax = plt.subplots(figsize=(8.5, 8))
+    ax.set_facecolor("black")
+    if water is not None:
+        ax.imshow(water, origin="upper", cmap="Greys_r", alpha=0.35,
+                  extent=[0, world_w, world_h, 0], aspect="equal")
+    minor = labels < 0
+    if minor.any():
+        ax.scatter(pop.xs[minor], pop.ys[minor], s=3, color=MINOR_COLOR, alpha=0.5,
+                   linewidths=0, label=f"minor species (n={int(minor.sum())})")
+    n_species = int(labels.max() + 1) if (labels >= 0).any() else 0
+    for sp in range(n_species):
+        m = labels == sp
+        ax.scatter(pop.xs[m], pop.ys[m], s=5, color=palette[sp], linewidths=0,
+                   label=f"{species_name(sp)} (n={int(m.sum())})")
+    ax.set_xlim(0, world_w)
+    ax.set_ylim(world_h, 0)
+    ax.set_aspect("equal")
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    ax.set_title(f"Species map — {len(pop):,} {pop.source}", fontsize=10)
+    ax.legend(fontsize=7, markerscale=3, loc="center left", bbox_to_anchor=(1.01, 0.5),
+              frameon=False)
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "species_map.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/species_map.png"
+
+
+def _layout_of(pop, i):
+    """Real body if known, otherwise decoded from the genome."""
+    if pop.layouts[i] is not None:
+        return pop.layouts[i]
+    return extract_body_layout(bytes(pop.genomes[i]))
+
+
+def body_shape_counts(pop, idx) -> tuple[Counter, dict]:
+    """Count exact body shapes (cell types at offsets) among plants idx."""
+    counter: Counter = Counter()
+    examples = {}
+    for i in idx:
+        layout = _layout_of(pop, i)
+        key = tuple(sorted((dx, dy, name) for name, dx, dy in layout))
+        counter[key] += 1
+        examples.setdefault(key, layout)
+    return counter, examples
+
+
+def typical_bodies(pop, idx, n, min_age=200):
+    """Up to n representative bodies for plants idx: [(layout, count, pool)].
+    Seedlings would dominate an exact-shape count, so only plants at least
+    min_age ticks old are used when ages are known (and enough exist). Shapes
+    rank by how many plants share them, ties by closeness to the pool's median
+    cell count, so unique mature bodies still give a typical example."""
+    pool = np.asarray(idx)
+    if pop.ages is not None:
+        adults = pool[pop.ages[pool] >= min_age]
+        if len(adults) >= max(3, len(pool) // 5):
+            pool = adults
+    counter, examples = body_shape_counts(pop, pool)
+    median_cells = np.median([len(k) for k in counter.elements()]) if counter else 0
+    ranked = sorted(counter.items(), key=lambda kv: (-kv[1], abs(len(kv[0]) - median_cells)))
+    return [(examples[k], c, len(pool)) for k, c in ranked[:n]], len(pool) < len(idx)
+
+
+def _draw_body(ax, layout):
+    from matplotlib.patches import Rectangle
+    cells = {(0, 0): "Primary"}
+    for name, dx, dy in layout:
+        cells[(dx, dy)] = name
+    for (cx, cy), name in cells.items():
+        r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
+        ax.add_patch(Rectangle((cx - 0.45, cy - 0.45), 0.9, 0.9,
+                               facecolor=(r / 255, g / 255, b / 255),
+                               edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
+    xs = [p[0] for p in cells]
+    ys = [p[1] for p in cells]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 2) / 2 + 1
+    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+    ax.set_xlim(cx - span, cx + span)
+    ax.set_ylim(cy + span, cy - span)
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_facecolor("black")
+
+
+def plot_species_bodies(pop, labels, palette, img_dir, n_species, per_species=4) -> str:
+    """Gallery: one row per species, its most common exact body shapes."""
+    from matplotlib.patches import Patch
+    rows = [sp for sp in range(n_species)]
+    if not rows:
+        return ""
+    fig, axes = plt.subplots(len(rows), per_species + 1,
+                             figsize=(1.9 * (per_species + 1), 1.9 * len(rows)),
+                             squeeze=False,
+                             gridspec_kw={"width_ratios": [1.3] + [1] * per_species})
+    used = set()
+    for r, sp in enumerate(rows):
+        idx = np.flatnonzero(labels == sp)
+        top, adults_only = typical_bodies(pop, idx, per_species)
+        head = axes[r][0]
+        head.axis("off")
+        sizes = [len(_layout_of(pop, i)) + 1 for i in idx]
+        head.text(0.0, 0.62, species_name(sp), fontsize=13, fontweight="bold",
+                  color=palette[sp], transform=head.transAxes)
+        head.text(0.0, 0.40, f"{len(idx):,} plants\n{np.mean(sizes):.1f} cells avg",
+                  fontsize=8, color="white", va="top", transform=head.transAxes)
+        for c in range(per_species):
+            ax = axes[r][c + 1]
+            if c >= len(top):
+                ax.axis("off")
+                continue
+            layout, cnt, pool = top[c]
+            _draw_body(ax, layout)
+            used.update(name for name, _, _ in layout)
+            ax.set_title(f"{cnt / pool * 100:.0f}%" if cnt > 1 else "typical (unique)",
+                         fontsize=8, pad=2)
+            for s in ax.spines.values():
+                s.set_color(palette[sp] if c == 0 else "#444444")
+    used.add("Primary")
+    handles = []
+    for name in sorted(used, key=lambda n: CELL_NAME_TO_ID.get(n, 99)):
+        r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
+        handles.append(Patch(facecolor=(r / 255, g / 255, b / 255), label=name))
+    fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 7), fontsize=8,
+               frameon=False, bbox_to_anchor=(0.5, -0.02))
+    src = "real bodies" if pop.layouts and pop.layouts[0] is not None else "decoded from genomes"
+    who = "plants aged 200+ ticks" if pop.ages is not None else "all plants"
+    fig.suptitle(f"Most common body plans per species ({src}, {who}; % sharing the exact shape)",
+                 fontsize=11)
+    plt.tight_layout(rect=(0, 0.03, 1, 0.97))
+    fig.savefig(os.path.join(img_dir, "species_bodies.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/species_bodies.png"
+
+
+def plot_species_composition(labels, palette, img_dir, n_species) -> str:
+    counts = [int((labels == sp).sum()) for sp in range(n_species)]
+    minor = int((labels < 0).sum())
+    names = [species_name(sp) for sp in range(n_species)] + (["minor"] if minor else [])
+    vals = counts + ([minor] if minor else [])
+    colors = [palette[sp] for sp in range(n_species)] + ([MINOR_COLOR] if minor else [])
+    fig, ax = plt.subplots(figsize=(8, 0.9 + 0.28 * len(vals)))
+    y = np.arange(len(vals))[::-1]
+    ax.barh(y, vals, color=colors)
+    ax.set_yticks(y)
+    ax.set_yticklabels(names, fontsize=8)
+    total = max(sum(vals), 1)
+    for yi, v in zip(y, vals):
+        ax.text(v, yi, f"  {v:,} ({v / total * 100:.0f}%)", va="center", fontsize=7)
+    ax.set_xlabel("Plants")
+    ax.set_xlim(0, max(vals) * 1.25 if vals else 1)
+    ax.set_title("Species sizes", fontsize=10)
+    ax.grid(True, axis="x", alpha=0.25)
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "species_sizes.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/species_sizes.png"
+
+
+def terrain_arrays(world_w, world_h, world_seed, sim=None):
+    """(water, nutrients) grids, from a loaded sim when available."""
+    try:
+        if sim is not None:
+            v = sim.world().terrain_view(0, 0, world_w, world_h)
+            return np.asarray(v["water"]), np.asarray(v["nutrients"])
+        sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
+        import _plantbraingrid as pbg
+        v = pbg.World(world_w, world_h, world_seed).terrain_view(0, 0, world_w, world_h)
+        return np.asarray(v["water"]), np.asarray(v["nutrients"])
+    except Exception as e:  # noqa: BLE001 — terrain is optional decoration
+        print(f"[WARN] Could not read terrain: {e}")
+        return None, None
+
+
+def save_terrain_maps(water, nutrients, img_dir) -> tuple[str, str]:
+    if water is None:
+        return "", ""
+    out = []
+    for arr, title, stops, fname in (
+        (water, "Water Distribution", ["black", "#1565C0", "#42A5F5"], "water_map.png"),
+        (nutrients, "Nutrient Distribution", ["black", "#E65100", "#FFD54F"], "nutrient_map.png"),
+    ):
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.imshow(arr, origin="upper", aspect="equal",
+                  cmap=LinearSegmentedColormap.from_list(fname, stops))
+        ax.set_title(title)
+        ax.set_xlabel("X")
+        ax.set_ylabel("Y")
+        plt.tight_layout()
+        fig.savefig(os.path.join(img_dir, fname), dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        out.append(f"images/{fname}")
+    return out[0], out[1]
+
+
+# ---------------------------------------------------------------------------
+# --run: pick a run's checkpoint and replay it with logging
+# ---------------------------------------------------------------------------
+
+def prepare_run(run_dir: str, snapshot_tick, replay_ticks: int):
+    """Return (log_dir, snapshot_path, sim_log, out_dir) for a big_sim.sh run
+    directory, replaying the checkpoint once (cached in analysis/<tick>/logs)."""
+    import time
+    backup_dir = os.path.join(run_dir, "sim_backup")
+    names = sorted(n for n in os.listdir(backup_dir) if not n.startswith("."))
+    if snapshot_tick is not None:
+        names = [n for n in names if int(n) == snapshot_tick]
+    else:
+        # Checkpoints are written in place; skip one that may still be mid-write
+        names = [n for n in names
+                 if time.time() - os.path.getmtime(os.path.join(backup_dir, n)) > 10] or names
+    if not names:
+        print(f"[ERR] No usable checkpoint in {backup_dir}", file=sys.stderr)
+        sys.exit(1)
+    snap = os.path.join(backup_dir, names[-1])
+    work = os.path.join(run_dir, "analysis", names[-1])
+    log_dir = os.path.join(work, "logs")
+    if not os.path.exists(os.path.join(log_dir, "tick_stats.parquet")):
+        sys.path.insert(0, _SCRIPT_DIR)
+        from tree_of_life import _run_one_sim
+        print(f"Replaying {snap} for {replay_ticks} ticks with logging...")
+        _run_one_sim(snap, log_dir, replay_ticks, 1)
+    sim_log = os.path.join(run_dir, "sim.log")
+    return log_dir, snap, sim_log if os.path.exists(sim_log) else None, os.path.join(work, "report")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+GENOME_LEN = 1024
+
 
 def main():
     parser = argparse.ArgumentParser(
         description="Generate Markdown overview report from simulation logs",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("log_dir", help="Directory containing Parquet log files")
-    parser.add_argument("--eps", type=int, default=200,
-                        help="DBSCAN eps: max byte difference for same cluster")
-    parser.add_argument("--min-samples", type=int, default=5,
-                        help="DBSCAN min_samples: min plants to form a cluster")
+    parser.add_argument("log_dir", nargs="?", default=None,
+                        help="Directory containing Parquet log files (not needed with --run)")
+    parser.add_argument("--run", default=None,
+                        help="big_sim.sh run directory: replay its newest checkpoint with "
+                             "logging (cached) and report on it")
+    parser.add_argument("--snapshot-tick", type=int, default=None,
+                        help="With --run: analyse this checkpoint instead of the newest")
+    parser.add_argument("--replay-ticks", type=int, default=1000,
+                        help="With --run: ticks to replay for births, deaths and lifespans")
+    parser.add_argument("--snapshot", default=None,
+                        help="Save file the logs start from: analyse the plants alive in it, "
+                             "with their real bodies")
+    parser.add_argument("--sim-log", default=None,
+                        help="big_sim.sh sim.log, for a whole-run population plot")
+    parser.add_argument("--species-threshold", type=float, default=400,
+                        help="Average-linkage cut: genomes whose groups differ by at most "
+                             "this many bytes on average are one species")
+    parser.add_argument("--min-species-size", type=int, default=10,
+                        help="Smaller groups are reported together as 'minor'")
+    parser.add_argument("--max-species-sections", type=int, default=8,
+                        help="Detailed sections (and gallery rows) for this many species")
     parser.add_argument("--min-body-count", type=int, default=5,
                         help="Min occurrences for a body plan to be displayed")
-    parser.add_argument("--max-plants", type=int, default=5000,
+    parser.add_argument("--max-plants", type=int, default=6000,
                         help="Subsample if more plants than this")
     parser.add_argument("--output", type=str, default=None,
                         help="Output directory (default: <log_dir>/report)")
     parser.add_argument("--min-lifespan", type=int, default=None,
-                        help="Drop plants that lived fewer than N ticks")
+                        help="Without --snapshot: drop plants that lived fewer than N ticks")
     parser.add_argument("--seed", type=int, default=0, help="RNG seed for subsampling")
     args = parser.parse_args()
 
-    log_dir = os.path.abspath(args.log_dir)
-    out_dir = args.output or os.path.join(log_dir, "report")
+    out_dir = args.output
+    if args.run:
+        log_dir, snap, sim_log, run_out = prepare_run(os.path.abspath(args.run),
+                                                      args.snapshot_tick, args.replay_ticks)
+        args.snapshot = args.snapshot or snap
+        args.sim_log = args.sim_log or sim_log
+        out_dir = out_dir or run_out
+    elif args.log_dir:
+        log_dir = os.path.abspath(args.log_dir)
+    else:
+        parser.error("give a log_dir or --run")
+    out_dir = out_dir or os.path.join(log_dir, "report")
     img_dir = os.path.join(out_dir, "images")
     os.makedirs(img_dir, exist_ok=True)
 
@@ -598,254 +1074,241 @@ def main():
         md_lines.append(line)
 
     # ── Load data ────────────────────────────────────────────────────────────
-    print("Loading tick stats...")
+    print("Loading logs...")
     tick_stats = load_tick_stats(log_dir)
-
-    print("Loading plant events...")
     events = load_plant_events(log_dir)
-
-    print("Loading genomes...")
     genome_table = load_genomes(log_dir)
+    repro_path = os.path.join(log_dir, "reproduction_events.parquet")
+    repro = pq.read_table(repro_path, columns=["father_id"]) if os.path.exists(repro_path) else None
 
-    # ── Simulation metadata ──────────────────────────────────────────────────
     ticks = tick_stats["tick"]
+    final_tick = max(ticks) if ticks else 0
     total_ticks = max(ticks) - min(ticks) + 1 if ticks else 0
-    max_pop = max(tick_stats["plant_count"]) if tick_stats["plant_count"] else 0
 
-    # Read world dimensions from metadata written by run_logged.py
-    metadata_path = os.path.join(log_dir, "sim_metadata.json")
     metadata = {}
-    world_seed = 42
+    metadata_path = os.path.join(log_dir, "sim_metadata.json")
     if os.path.exists(metadata_path):
         with open(metadata_path) as f:
             metadata = json.load(f)
-        world_w, world_h = metadata["width"], metadata["height"]
-        world_seed = metadata.get("seed", 42)
-    else:
-        print(f"[WARN] {metadata_path} not found, inferring world size from plant positions")
-        world_w, world_h = 128, 128  # will be overridden below after loading positions
+    world_w, world_h = metadata.get("width", 128), metadata.get("height", 128)
+    world_seed = metadata.get("seed", 42)
 
+    sim = snap_stats = None
+    if args.snapshot:
+        print(f"Loading snapshot {args.snapshot}...")
+        sim, header = load_snapshot(args.snapshot)
+        if sim is not None:
+            world_w, world_h, world_seed = header["width"], header["height"], header["seed"]
+            snap_stats = snapshot_stats(sim)
+
+    # ── Population to analyse ────────────────────────────────────────────────
+    if sim is not None:
+        _, _, death_ticks = _event_lookups(events)
+        logs_follow = metadata.get("start_tick") == sim.tick()
+        if not logs_follow:
+            print("[WARN] Logs do not start at the snapshot tick; lifespans are current ages")
+        pop = population_from_snapshot(sim, death_ticks if logs_follow else None, final_tick)
+    else:
+        pop = population_from_logs(genome_table, events, final_tick, args.min_lifespan)
+    if len(pop) == 0:
+        print("[ERR] No plants to analyse.", file=sys.stderr)
+        sys.exit(1)
+    if len(pop) > args.max_plants:
+        rng = np.random.default_rng(args.seed)
+        pop = pop.subset(np.sort(rng.choice(len(pop), size=args.max_plants, replace=False)))
+        print(f"[INFO] Subsampled to {args.max_plants} plants")
+
+    print(f"Clustering {len(pop)} genomes into species (threshold {args.species_threshold:g})...")
+    labels, leaf_order, cond_d, n_groups = cluster_species(
+        pop.genomes, args.species_threshold, args.min_species_size)
+    n_species = int(labels.max() + 1) if (labels >= 0).any() else 0
+    palette = make_palette(n_species)
+    shares = np.array([(labels == sp).mean() for sp in range(n_species)])
+    eff_species = 1.0 / float((shares ** 2).sum()) if n_species else 0.0
+
+    # ── Headline numbers ─────────────────────────────────────────────────────
     md("# Simulation Overview Report")
     md()
-    md("## Simulation Parameters")
+    md("## Summary")
     md()
-    md(f"| Parameter | Value |")
-    md(f"|-----------|-------|")
-    md(f"| World Size | {world_w} x {world_h} |")
-    md(f"| Total Ticks | {total_ticks:,} |")
-    md(f"| Peak Population | {max_pop:,} |")
-    md(f"| Total Plants Born | {sum(1 for e in events['event'] if e == 'birth'):,} |")
-    md(f"| Total Deaths | {sum(1 for e in events['event'] if e == 'death'):,} |")
+    md("| | |")
+    md("|---|---|")
+    md(f"| World | {world_w} x {world_h}, seed {world_seed} |")
+    if snap_stats:
+        s = snap_stats
+        md(f"| Snapshot tick | {s['tick']:,} |")
+        md(f"| Plants alive | {s['plants']:,} |")
+        md(f"| Seeds in flight | {s['seeds']:,} |")
+        md(f"| Cells per plant | {s['mean_cells']:.1f} mean, {s['max_cells']} max |")
+        md(f"| Plant age | {s['mean_age']:,.0f} mean, {s['median_age']:,.0f} median ticks |")
+    md(f"| Species (≥{args.min_species_size} plants) | {n_species} "
+       f"({n_groups} groups of any size); effective number {eff_species:.1f} |")
+    if n_species:
+        md(f"| Largest species | {species_name(0)}, {shares[0] * 100:.0f}% of plants |")
+    md(f"| In minor species | {(labels < 0).mean() * 100:.0f}% |")
+    if len(cond_d):
+        md(f"| Genome difference between plants | {np.median(cond_d):.0f} bytes median "
+           f"(of {pop.genomes.shape[1]}) |")
+    # Births and deaths come from plant_events: TickStats.plants_died misses
+    # plants cleared before germination, and seeds_germinated counts every
+    # landed seed, including discarded ones.
+    birth_pos, birth_ticks, death_ticks_all = _event_lookups(events)
+    # Plants alive when the log started are logged as births at its first tick
+    start = metadata.get("start_tick")
+    initial = (snap_stats["plants"] if snap_stats else
+               sum(1 for t in birth_ticks.values() if t == start) if start is not None else 0)
+    births = len(birth_ticks) - initial
+    deaths = len(death_ticks_all)
+    launched = sum(tick_stats.get("seeds_launched", []))
+    per_k = 1000.0 / max(total_ticks, 1)
+    md(f"| Replay window | {total_ticks:,} ticks from tick {min(ticks) if ticks else 0:,} |")
+    md(f"| Births / deaths per 1k ticks | {births * per_k:,.0f} / {deaths * per_k:,.0f} |")
+    md(f"| Seeds launched per 1k ticks | {launched * per_k:,.0f} |")
+    if sim is not None and births > 0:
+        alive0 = {p.id() for p in sim.plants()}
+        born = [pid for pid in birth_ticks if pid not in alive0]
+        died_young = [death_ticks_all[p] - birth_ticks[p] for p in born if p in death_ticks_all]
+        if born:
+            md(f"| Plants born in the replay that died in it | {len(died_young) / len(born) * 100:.0f}%"
+               + (f", median age at death {np.median(died_young):.0f} ticks |" if died_young else " |"))
+    if repro is not None and repro.num_rows:
+        sexual = sum(1 for f in repro["father_id"].to_pylist() if f) / repro.num_rows
+        md(f"| Seeds with a father | {sexual * 100:.0f}% |")
+    md(f"| Lifespan ({pop.source}) | {np.median(pop.lifespans):,.0f} median, "
+       f"{np.mean(pop.lifespans):,.0f} mean ticks |")
     md()
+    if snap_stats:
+        total_cells = max(snap_stats["cells"], 1)
+        comp = ", ".join(f"{name} {cnt / total_cells * 100:.0f}%"
+                         for name, cnt in snap_stats["cell_counts"].most_common())
+        md(f"Cell mix: {comp}")
+        md()
 
-    # ── Population graph ─────────────────────────────────────────────────────
+    # ── Population history ───────────────────────────────────────────────────
     print("Plotting population...")
+    if args.sim_log and os.path.exists(args.sim_log):
+        hist_img = plot_run_history(args.sim_log, img_dir,
+                                    mark_tick=snap_stats["tick"] if snap_stats else None)
+        if hist_img:
+            md("## Population Over the Whole Run")
+            md()
+            md(f"![Run history]({hist_img})")
+            md()
     pop_img = plot_population(tick_stats, img_dir, metadata=metadata)
-    md("## Population Over Time")
+    md("## Population During the Replay Window")
     md()
     md(f"![Population]({pop_img})")
     md()
 
-    # ── Terrain maps ─────────────────────────────────────────────────────────
-    print("Generating terrain maps...")
-    water_img, nutrient_img = plot_terrain_maps(log_dir, img_dir, world_w, world_h, world_seed)
-    if water_img and nutrient_img:
+    # ── Species overview ─────────────────────────────────────────────────────
+    print("Plotting species overview...")
+    water, nutrients = terrain_arrays(world_w, world_h, world_seed, sim)
+    md("## Species")
+    md()
+    md(f"{len(pop):,} {pop.source}, grouped by average-linkage clustering on genome byte "
+       f"differences, cut at {args.species_threshold:g} bytes. Groups under "
+       f"{args.min_species_size} plants are shown as *minor*.")
+    md()
+    md(f"![Species sizes]({plot_species_composition(labels, palette, img_dir, n_species)})")
+    md()
+    md("### Relatedness")
+    md()
+    md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, seed=args.seed)})")
+    md()
+    md("### Where each species lives")
+    md()
+    md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water)})")
+    md()
+    shown = min(n_species, args.max_species_sections)
+    bodies_img = plot_species_bodies(pop, labels, palette, img_dir, shown)
+    if bodies_img:
+        md("### Body plans")
+        md()
+        md(f"![Species body plans]({bodies_img})")
+        md()
+
+    water_img, nutrient_img = save_terrain_maps(water, nutrients, img_dir)
+    if water_img:
         md("## Terrain Distribution")
         md()
-        md(f"| Water | Nutrients |")
-        md(f"|-------|-----------|")
+        md("| Water | Nutrients |")
+        md("|-------|-----------|")
         md(f"| ![Water]({water_img}) | ![Nutrients]({nutrient_img}) |")
         md()
 
-    # ── Genome clustering ────────────────────────────────────────────────────
-    print("Preparing genomes for clustering...")
-
-    plant_ids = genome_table["plant_id"].to_pylist()
-    ticks_born = genome_table["tick_born"].to_pylist()
-    raw_genomes = genome_table["genome"]
-
-    # Build position and lifetime lookups
-    birth_pos: dict[int, tuple[int, int]] = {}
-    birth_ticks: dict[int, int] = {}
-    death_ticks: dict[int, int] = {}
-
-    for i in range(len(events["event"])):
-        pid = events["plant_id"][i]
-        if events["event"][i] == "birth":
-            birth_pos[pid] = (events["x"][i], events["y"][i])
-            birth_ticks[pid] = events["tick"][i]
-        elif events["event"][i] == "death":
-            death_ticks[pid] = events["tick"][i]
-
-    final_tick = max(ticks) if ticks else 0
-
-    # Filter to plants with positions
-    keep_indices = [i for i, pid in enumerate(plant_ids) if pid in birth_pos]
-
-    # Filter by minimum lifespan
-    if args.min_lifespan is not None:
-        filtered = []
-        for i in keep_indices:
-            pid = plant_ids[i]
-            tb = birth_ticks.get(pid, 0)
-            lived = death_ticks.get(pid, final_tick) - tb
-            if lived >= args.min_lifespan:
-                filtered.append(i)
-        dropped = len(keep_indices) - len(filtered)
-        keep_indices = filtered
-        print(f"[INFO] Dropped {dropped} plants with lifespan < {args.min_lifespan} ticks")
-
-    if not keep_indices:
-        print("[ERR] No plants with birth positions found.", file=sys.stderr)
-        sys.exit(1)
-
-    # Subsample
-    if len(keep_indices) > args.max_plants:
-        rng = np.random.default_rng(args.seed)
-        keep_indices = sorted(
-            rng.choice(keep_indices, size=args.max_plants, replace=False).tolist()
-        )
-        print(f"[INFO] Subsampled to {args.max_plants} plants")
-
-    sel_ids = [plant_ids[i] for i in keep_indices]
-    sel_born = [ticks_born[i] for i in keep_indices]
-    genomes = np.array(
-        [np.frombuffer(raw_genomes[i].as_py(), dtype=np.uint8) for i in keep_indices],
-        dtype=np.uint8,
-    )
-    xs = np.array([birth_pos[pid][0] for pid in sel_ids])
-    ys = np.array([birth_pos[pid][1] for pid in sel_ids])
-
-    # Lifespans
-    lifespans = np.array([
-        death_ticks.get(pid, final_tick) - birth_ticks.get(pid, 0)
-        for pid in sel_ids
-    ], dtype=np.float64)
-
-    N = len(sel_ids)
-    genome_len = genomes.shape[1]
-    print(f"Clustering {N} plants (genome={genome_len} bytes, eps={args.eps})...")
-
-    dist = hamming_matrix(genomes)
-    labels = DBSCAN(eps=args.eps, min_samples=args.min_samples,
-                    metric="precomputed").fit_predict(dist)
-    n_clusters = int((labels >= 0).any() and labels.max() + 1) if len(labels) else 0
-    n_noise = int((labels == -1).sum())
-
-    print(f"Found {n_clusters} clusters, {n_noise} noise points")
-
-    md("## Species Clusters")
+    # ── Per-species detail ───────────────────────────────────────────────────
+    md("## Species Detail")
     md()
-    md(f"Clustering: DBSCAN with eps={args.eps} bytes, min_samples={args.min_samples}")
-    md(f"- **{N:,}** plants analyzed")
-    md(f"- **{n_clusters}** clusters found")
-    md(f"- **{n_noise:,}** unclustered (noise)")
-    md()
+    for sp in range(shown):
+        mask = labels == sp
+        idx = np.flatnonzero(mask)
+        size = len(idx)
+        color = palette[sp]
+        name = species_name(sp)
+        sp_life = pop.lifespans[mask]
+        intra = pop.genomes[idx[:400]]
+        intra_d = (intra[:, None, :] != intra[None, :, :]).sum(axis=2)
+        cell_mix: Counter = Counter()
+        for i in idx:
+            cell_mix.update(n for n, _, _ in _layout_of(pop, i))
 
-    palette = make_palette(n_clusters)
-
-    # ── Per-cluster analysis ─────────────────────────────────────────────────
-    for cid in range(n_clusters):
-        mask = labels == cid
-        cluster_size = int(mask.sum())
-        cluster_ids = [sel_ids[i] for i in range(N) if mask[i]]
-        cluster_genomes_raw = [raw_genomes[keep_indices[i]].as_py() for i in range(N) if mask[i]]
-        cluster_lifespans = lifespans[mask]
-        color = palette[cid]
-
-        md(f"### Cluster {cid} ({cluster_size} plants)")
+        md(f"### {name} ({size:,} plants, {size / len(pop) * 100:.0f}%)")
         md()
-        md(f"- Average lifespan: **{np.mean(cluster_lifespans):.0f}** ticks")
-        md(f"- Median lifespan: **{np.median(cluster_lifespans):.0f}** ticks")
-        md(f"- Max lifespan: **{np.max(cluster_lifespans):.0f}** ticks")
-        md()
-
-        # Heatmap
-        print(f"  Cluster {cid}: heatmap...")
-        hm_img = plot_cluster_heatmap(xs, ys, mask, cid, color, img_dir, world_w, world_h)
-        md(f"#### Spatial Distribution")
-        md(f"![Cluster {cid} heatmap]({hm_img})")
+        md(f"- Centre of range: ({np.mean(pop.xs[mask]):.0f}, {np.mean(pop.ys[mask]):.0f})")
+        md(f"- Genome difference within species: {np.median(intra_d[np.triu_indices(len(intra), 1)]) if len(intra) > 1 else 0:.0f} bytes median")
+        md(f"- Lifespan: {np.median(sp_life):,.0f} median, {np.mean(sp_life):,.0f} mean, "
+           f"{np.max(sp_life):,.0f} max ticks")
+        md(f"- Cells per plant: {sum(cell_mix.values()) / size + 1:.1f} mean "
+           f"(" + ", ".join(f"{n} {c / size:.1f}" for n, c in cell_mix.most_common()) + ")")
         md()
 
-        # Lifespan histogram
-        print(f"  Cluster {cid}: lifespan histogram...")
-        ls_img = plot_lifespan_histogram(cluster_lifespans, cid, color, img_dir)
-        md(f"#### Lifespan Distribution")
-        md(f"![Cluster {cid} lifespan]({ls_img})")
+        print(f"  {name}: heatmap, lifespan, body plans, opcodes...")
+        hm_img = plot_cluster_heatmap(pop.xs, pop.ys, mask, sp, color, img_dir, world_w, world_h)
+        ls_img = plot_lifespan_histogram(sp_life, sp, color, img_dir)
+        md("| Spatial distribution | Lifespan |")
+        md("|---|---|")
+        md(f"| ![{name} heatmap]({hm_img}) | ![{name} lifespan]({ls_img}) |")
         md()
 
-        # Body plans
-        print(f"  Cluster {cid}: body plans...")
-        plan_counter: Counter = Counter()
-        plan_map: dict[str, dict[str, int]] = {}
-        layout_map: dict[str, list[tuple[str, int, int]]] = {}
-
-        for genome_bytes in cluster_genomes_raw:
-            plan = extract_body_plan(genome_bytes)
-            key = body_plan_key(plan)
-            plan_counter[key] += 1
-            if key not in plan_map:
-                plan_map[key] = plan
-                layout_map[key] = extract_body_layout(genome_bytes)
-
-        md(f"#### Body Plans")
+        md("#### Body Plans")
         md()
-
         plan_idx = 0
-        displayed_any = False
-        for key, bp_count in plan_counter.most_common():
-            if bp_count < args.min_body_count:
-                continue
-            displayed_any = True
-            plan = plan_map[key]
-            layout = layout_map.get(key, [])
-            pct = bp_count / cluster_size * 100
-
-            if plan:
-                bp_img = plot_body_plan(layout, plan, key, cid, plan_idx,
-                                        img_dir, count=bp_count, pct=pct)
-                if bp_img:
-                    md(f"![{key}]({bp_img})")
-                    md()
+        for layout, cnt, pool in typical_bodies(pop, idx, 3)[0]:
+            if cnt < args.min_body_count and plan_idx > 0:
+                break
+            plan = Counter(n for n, _, _ in layout)
+            bp_img = plot_body_plan(layout, dict(plan), body_plan_key(dict(plan)), sp, plan_idx,
+                                    img_dir, count=cnt, pct=cnt / pool * 100)
+            if bp_img:
+                md(f"![{body_plan_key(dict(plan))}]({bp_img})")
+                md()
             plan_idx += 1
-
-        if not displayed_any:
+        if plan_idx == 0:
             md(f"_No body plan appeared >= {args.min_body_count} times._")
             md()
 
-        # Opcode usage
-        print(f"  Cluster {cid}: opcode analysis...")
-        op_counter: Counter = Counter()
-        for genome_bytes in cluster_genomes_raw:
-            ops = extract_opcodes(genome_bytes)
-            for op in ops:
-                op_counter[op] += 1
-
-        threshold = cluster_size * 0.8
-        common_ops = [(op, cnt) for op, cnt in op_counter.most_common() if cnt >= threshold]
-
-        md(f"#### Common Operations (>= 80% of cluster)")
+        # Opcodes present (statically decoded) in at least 80% of the species' genomes
+        presence: Counter = Counter()
+        for i in idx:
+            presence.update(set(extract_opcodes(bytes(pop.genomes[i]))) - {"UNK", "NOP"})
+        common_ops = [(op, c) for op, c in presence.most_common() if c >= size * 0.8]
+        md("#### Common Operations (in >= 80% of genomes)")
         md()
         if common_ops:
-            md(f"| Operation | Count | % of Cluster |")
-            md(f"|-----------|-------|--------------|")
-            for op, cnt in common_ops:
-                pct = cnt / cluster_size * 100
-                md(f"| {op} | {cnt:,} | {pct:.0f}% |")
-            md()
+            md("| Operation | Genomes | % of species |")
+            md("|-----------|---------|--------------|")
+            for op, c in common_ops[:25]:
+                md(f"| {op} | {c:,} | {c / size * 100:.0f}% |")
         else:
             md("_No operation reached the 80% threshold._")
-            md()
-
+        md()
         md("---")
         md()
 
-    # ── Write markdown ───────────────────────────────────────────────────────
     md_path = os.path.join(out_dir, "overview.md")
     with open(md_path, "w") as f:
         f.write("\n".join(md_lines))
         f.write("\n")
-
     print(f"\nReport written to {md_path}")
     print(f"Images in {img_dir}/")
 

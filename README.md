@@ -222,14 +222,17 @@ Produces:
 
 ### Simulation Overview Report
 
-Generates a Markdown report with charts from logged simulation data. Requires `pyarrow`, `numpy`, `matplotlib`, `scikit-learn`.
+Generates a Markdown report with charts from logged simulation data. Requires `pyarrow`, `numpy`, `matplotlib`, `scipy`.
 
 ```bash
+# Standard update for a big_sim.sh run: replays the newest checkpoint for 1000
+# ticks with logging (cached) and writes runs/<run>/analysis/<tick>/report/overview.md
+python tools/generate_overview.py --run runs/<run>
 python tools/generate_overview.py logs/
-python tools/generate_overview.py logs/ --eps 200 --min-samples 5 --output report/
+python tools/generate_overview.py logs/ --snapshot save.bin --sim-log sim.log --output report/
 ```
 
-Includes population graphs, water/nutrient maps, species clusters (DBSCAN on genome Hamming distance), per-cluster spatial heatmaps, lifespan histograms, body plans, and opcode usage.
+Includes a summary table (population, species count and diversity, birth/death/seed rates, lifespans, cell mix), whole-run and replay population graphs, a relatedness heatmap, a species map, a gallery of each species' commonest bodies, water/nutrient maps, and per-species spatial heatmaps, lifespan histograms, body plans and opcode usage. Species are average-linkage clusters on genome byte differences (`--species-threshold`, default 400 bytes). With a snapshot, the analysed plants are those alive in it, with their real bodies.
 
 ### Genome Heatmap
 
