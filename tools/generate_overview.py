@@ -484,50 +484,144 @@ def snapshot_stats(sim) -> dict:
 # Species: average-linkage clustering on genome byte differences
 # ---------------------------------------------------------------------------
 
-def auto_cut(Z: np.ndarray, min_size: int, top: int = 40) -> float:
-    """Cut height for a dendrogram: the middle of the widest gap between the
-    heights of its top `top` real splits (merges of two groups of min_size+
-    plants; a lone outlier joining late is not a split). Genomes drift apart
-    over a run (late on, even plants of one lineage differ in ~90% of bytes),
-    so a fixed byte cut stops matching the lineages; the widest gap tracks them."""
-    n = len(Z) + 1
+# How species are cut from the dendrogram (choose_species_cut). Expected:
+# most plants in a species, and roughly 1-10 species.
+SPECIES_MAX = 10           # at most this many species
+SPECIES_COVERAGE = 0.8     # named species must hold at least this share of plants
+SPECIES_MIN_SHARE = 0.01   # a species is at least this share of plants (and min_size)
+SPECIES_MIN_SILHOUETTE = 0.05  # weaker separation than this is one species
+SPECIES_PENALTY = 0.005    # silhouette an extra species must add to be worth it
+SILHOUETTE_SAMPLE = 2000
+
+
+def _silhouette(D: np.ndarray, labels: np.ndarray) -> float:
+    """Mean silhouette over all points under the square distance matrix D.
+    Minor plants (-1) score 0, so leaving plants out of species never raises
+    it."""
+    total = len(labels)
+    keep = labels >= 0
+    D, labels = D[np.ix_(keep, keep)], labels[keep]
+    groups = np.unique(labels)
+    if len(groups) < 2:
+        return float("nan")
+    onehot = (labels[:, None] == groups[None, :]).astype(np.float64)
+    counts = onehot.sum(0)
+    mean_to = D @ onehot                       # sum of distances to each group
+    own = groups.searchsorted(labels)
+    idx = np.arange(len(labels))
+    a_sum = mean_to[idx, own]
+    own_n = counts[own] - 1
+    a = np.where(own_n > 0, a_sum / np.maximum(own_n, 1), 0.0)
+    mean_to /= counts
+    mean_to[idx, own] = np.inf
+    b = mean_to.min(1)
+    s = np.where(own_n > 0, (b - a) / np.maximum(np.maximum(a, b), 1e-12), 0.0)
+    return float(s.sum() / total)
+
+
+def _species_labels(raw: np.ndarray, min_count: int) -> np.ndarray:
+    """fcluster ids -> 0.. by size, largest first; groups under min_count -> -1."""
+    counts = Counter(raw.tolist())
+    labels = np.full(len(raw), -1, dtype=int)
+    for rank, (cl, size) in enumerate(sorted(counts.items(), key=lambda kv: -kv[1])):
+        if size < min_count:
+            break
+        labels[raw == cl] = rank
+    return labels
+
+
+def choose_species_cut(genomes: np.ndarray, Z: np.ndarray, min_count: int, seed: int = 0):
+    """Pick the average-linkage cut height for species.
+
+    Genomes drift apart all run long (late on, plants of one lineage still
+    differ in ~90% of bytes), so no fixed byte cut keeps matching the lineages.
+    Instead a cut just below each of the top real splits (merges of two
+    groups of min_count+ plants; a lone outlier joining late is not a split)
+    is a candidate. Candidates must give at most SPECIES_MAX species holding
+    at least SPECIES_COVERAGE of plants. Each is scored by mean silhouette
+    on a sample of plants, with distances in log shared bytes (minor plants
+    count 0), less SPECIES_PENALTY per
+    species, and the best score wins. Without the penalty, silhouette on
+    drifting genomes keeps creeping up as lineages split into sub-families
+    (by ~0.001-0.005 a species), so the cap would decide; a genuinely separate
+    lineage, even a small one, adds much more. If even the best silhouette is under
+    SPECIES_MIN_SILHOUETTE the population is one species. If no candidate
+    meets the coverage, the one with the most coverage is used. Returns
+    (cut, info) where info describes the choice."""
+    from scipy.cluster.hierarchy import fcluster
+    from scipy.spatial.distance import pdist, squareform
+    n = len(genomes)
     size = np.concatenate([np.ones(n), Z[:, 3]])
-    left, right = Z[:, 0].astype(int), Z[:, 1].astype(int)
-    real = np.minimum(size[left], size[right]) >= min_size
-    h = np.sort(Z[real, 2])[-top:]
+    real = np.minimum(size[Z[:, 0].astype(int)], size[Z[:, 1].astype(int)]) >= min_count
+    h = np.unique(Z[real, 2])[::-1][:60]          # highest real splits first
+    one = (float(Z[-1, 2]) + 1.0, {"species": 1, "coverage": 1.0, "silhouette": float("nan"),
+                                   "reason": "no clear split"})
     if len(h) == 0:
-        return float(Z[-1, 2]) + 1          # no real split: one group
-    if len(h) == 1:
-        return float(h[0]) - 1e-6           # split there
-    gaps = np.diff(h)
-    i = int(np.argmax(gaps))
-    return float((h[i] + h[i + 1]) / 2)
+        return one
+    rng = np.random.default_rng(seed)
+    sample = np.sort(rng.choice(n, size=min(n, SILHOUETTE_SAMPLE), replace=False))
+    # Score on log shared bytes (the relatedness heatmap's scale): drift
+    # pushes byte differences of relatives towards those of strangers, which
+    # would shrink silhouettes towards 0 as a run ages; shared-byte ratios
+    # between relatives and strangers stay large.
+    L = genomes.shape[1]
+    diff = pdist(genomes[sample], metric="hamming") * L
+    D = squareform(np.log(L / np.maximum(L - diff, 1.0)))
+    cands = []
+    heights = np.unique(Z[:, 2])
+    for hi in h:
+        # Just under this split: lower cuts only detach more outliers
+        below = heights[heights < hi]
+        cut = float((hi + below[-1]) / 2) if len(below) else float(hi) / 2
+        labels = _species_labels(fcluster(Z, t=cut, criterion="distance"), min_count)
+        k = int(labels.max() + 1)
+        if k > SPECIES_MAX:
+            continue
+        cov = float((labels >= 0).mean())
+        cands.append((cut, k, cov, labels))
+    if not cands:
+        return one
+    ok = [c for c in cands if c[2] >= SPECIES_COVERAGE]
+    pool = [c for c in (ok or [max(cands, key=lambda c: c[2])]) if c[1] >= 2]
+    if not pool:
+        return one
+    scored = [(cut, k, cov, _silhouette(D, labels[sample])) for cut, k, cov, labels in pool]
+    best_sil = max(sc[3] for sc in scored)
+    if best_sil < SPECIES_MIN_SILHOUETTE:
+        return one[0], dict(one[1], silhouette=best_sil,
+                            reason="no split separates the genomes clearly")
+    cut, k, cov, sil = max(scored, key=lambda sc: (sc[3] - SPECIES_PENALTY * sc[1], -sc[1]))
+    reason = ("best separation, less a penalty per species"
+              if ok else f"no split puts {SPECIES_COVERAGE:.0%} of plants in species; most coverage")
+    return cut, {"species": k, "coverage": cov, "silhouette": sil, "best_silhouette": best_sil,
+                 "reason": reason}
 
 
-def cluster_species(genomes: np.ndarray, threshold, min_size: int):
-    """Group genomes whose clusters differ by at most `threshold` bytes on
-    average (average linkage); threshold None picks it with auto_cut. Labels
-    are 0.. by size, largest first; plants in groups smaller than min_size get
-    -1. Returns (labels, leaf_order, condensed distances, n_groups_any_size,
-    threshold used)."""
+def cluster_species(genomes: np.ndarray, threshold, min_size: int, seed: int = 0):
+    """Average-linkage clusters on genome byte differences. With threshold
+    None the cut comes from choose_species_cut and groups under
+    max(min_size, SPECIES_MIN_SHARE of plants) are minor; with a threshold
+    (bytes) groups under min_size are. Labels are 0.. by size, largest first;
+    minor plants get -1. Returns (labels, leaf_order, condensed distances,
+    n_groups_any_size, cut used, info)."""
     from scipy.spatial.distance import pdist
     from scipy.cluster.hierarchy import linkage, fcluster, leaves_list
 
     n = len(genomes)
     if n < 2:
-        return np.zeros(n, dtype=int), np.arange(n), np.zeros(0), n, threshold or 0.0
+        return (np.zeros(n, dtype=int), np.arange(n), np.zeros(0), n, threshold or 0.0,
+                {"reason": "too few plants"})
     d = pdist(genomes, metric="hamming") * genomes.shape[1]
     Z = linkage(d, method="average")
     if threshold is None:
-        threshold = auto_cut(Z, min_size)
+        min_count = max(min_size, int(np.ceil(SPECIES_MIN_SHARE * n)))
+        threshold, info = choose_species_cut(genomes, Z, min_count, seed)
+    else:
+        min_count, info = min_size, {"reason": "fixed cut"}
     raw = fcluster(Z, t=threshold, criterion="distance")
-    counts = Counter(raw.tolist())
-    labels = np.full(n, -1, dtype=int)
-    for rank, (cl, size) in enumerate(sorted(counts.items(), key=lambda kv: -kv[1])):
-        if size < min_size:
-            break
-        labels[raw == cl] = rank
-    return labels, leaves_list(Z), d, len(counts), threshold
+    labels = _species_labels(raw, min_count)
+    info["min_count"] = min_count
+    return labels, leaves_list(Z), d, len(set(raw.tolist())), threshold, info
 
 
 def species_name(label: int) -> str:
@@ -1504,8 +1598,8 @@ def main():
                         help="big_sim.sh sim.log, for a whole-run population plot")
     parser.add_argument("--species-threshold", type=float, default=None,
                         help="Average-linkage cut: genomes whose groups differ by at most "
-                             "this many bytes on average are one species (default: the "
-                             "widest gap between the dendrogram's top merge heights)")
+                             "this many bytes on average are one species (default: chosen per "
+                             "snapshot, see choose_species_cut)")
     parser.add_argument("--min-species-size", type=int, default=10,
                         help="Smaller groups are reported together as 'minor'")
     parser.add_argument("--max-species-sections", type=int, default=8,
@@ -1603,9 +1697,9 @@ def main():
         print(f"[INFO] Subsampled to {args.max_plants} plants")
 
     print(f"Clustering {len(pop)} genomes into species...")
-    labels, leaf_order, cond_d, n_groups, species_cut = cluster_species(
-        pop.genomes, args.species_threshold, args.min_species_size)
-    print(f"  cut at {species_cut:.0f} bytes")
+    labels, leaf_order, cond_d, n_groups, species_cut, species_info = cluster_species(
+        pop.genomes, args.species_threshold, args.min_species_size, args.seed)
+    print(f"  cut at {species_cut:.0f} bytes: {species_info}")
     n_species = int(labels.max() + 1) if (labels >= 0).any() else 0
     palette = make_palette(n_species)
     shares = np.array([(labels == sp).mean() for sp in range(n_species)])
@@ -1629,7 +1723,7 @@ def main():
         md(f"| Seeds in flight | {s['seeds']:,} |")
         md(f"| Cells per plant | {s['mean_cells']:.1f} mean, {s['max_cells']} max |")
         md(f"| Plant age | {s['mean_age']:,.0f} mean, {s['median_age']:,.0f} median ticks |")
-    md(f"| Species (≥{args.min_species_size} plants) | {n_species} "
+    md(f"| Species (≥{species_info['min_count']} plants) | {n_species} "
        f"({n_groups} groups of any size); effective number {eff_species:.1f} |")
     if n_species:
         md(f"| Largest species | {species_name(0)}, {shares[0] * 100:.0f}% of plants |")
@@ -1719,10 +1813,20 @@ def main():
     md("## Species")
     md()
     md(f"{len(pop):,} {pop.source}, grouped by average-linkage clustering on genome byte "
-       f"differences, cut at {species_cut:.0f} bytes"
-       f"{' (picked at the widest gap between merge heights)' if args.species_threshold is None else ''}"
-       f". Groups under "
-       f"{args.min_species_size} plants are shown as *minor*.")
+       f"differences, cut at {species_cut:.0f} bytes. Groups under "
+       f"{species_info['min_count']} plants are shown as *minor*.")
+    if args.species_threshold is None:
+        md()
+        sil = species_info.get("silhouette", float("nan"))
+        best = species_info.get("best_silhouette", sil)
+        md(f"The cut is chosen per snapshot: of the cuts giving at most {SPECIES_MAX} species "
+           f"that hold {SPECIES_COVERAGE:.0%}+ of plants (a species is at least "
+           f"{SPECIES_MIN_SHARE:.0%} of plants), the best separated (mean silhouette on log "
+           f"shared bytes, minor plants counting 0, less {SPECIES_PENALTY} per species, so "
+           f"sub-families that "
+           f"barely improve it stay together); under {SPECIES_MIN_SILHOUETTE} it is one "
+           f"species. Here: "
+           f"{species_info['reason']}, silhouette {sil:.3f} (best {best:.3f}).")
     md()
     md(f"![Species sizes]({plot_species_composition(labels, palette, img_dir, n_species)})")
     md()
@@ -1778,7 +1882,7 @@ def main():
         if L >= 8:
             sub = pop.genomes[:, mask]
             ex_thr = args.exec_species_cut * L
-            ex_labels, ex_order, ex_d, ex_groups, _ = cluster_species(sub, ex_thr, args.min_species_size)
+            ex_labels, ex_order, ex_d, ex_groups, _, _ = cluster_species(sub, ex_thr, args.min_species_size)
             n_ex = int(ex_labels.max() + 1) if (ex_labels >= 0).any() else 0
             md("### Relatedness in the executed region")
             md()
