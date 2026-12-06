@@ -563,7 +563,7 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=5
                      title="Genome relatedness", fname="relatedness.png") -> str:
     """Pairwise byte-difference heatmap, rows in dendrogram order, with a species
     colour strip along both axes."""
-    from matplotlib.colors import ListedColormap
+    from matplotlib.colors import ListedColormap, LogNorm
     n = len(genomes)
     order = np.asarray(leaf_order)
     if n > max_plants:
@@ -581,7 +581,13 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=5
     strip_t = fig.add_axes([0.08, 0.885, 0.74, 0.02])
     cax = fig.add_axes([0.85, 0.06, 0.025, 0.82])
 
-    im = ax.imshow(D, cmap="inferno", vmin=0, vmax=g.shape[1] * 0.75,
+    # Colour by bytes shared, on a log scale from the chance level (1 in 256)
+    # up: unrelated genomes differ in nearly every byte, so on a linear
+    # difference scale a lineage sharing ~10% of its bytes looks like noise.
+    L = g.shape[1]
+    chance = L / 256
+    shared = np.maximum(L - D, chance)
+    im = ax.imshow(shared, cmap="inferno", norm=LogNorm(vmin=chance, vmax=L),
                    interpolation="nearest", aspect="auto")
     ax.set_xticks([])
     ax.set_yticks([])
@@ -604,7 +610,7 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=5
                 strip_l.text(-0.6, (start + i - 1) / 2, species_name(lab[start]),
                              ha="right", va="center", fontsize=8, color="white")
             start = i
-    fig.colorbar(im, cax=cax, label="bytes different")
+    fig.colorbar(im, cax=cax, label=f"bytes shared, of {L} (log scale; bottom = chance)")
     strip_t.set_title(f"{title} — {len(order)} plants, dendrogram order", fontsize=10)
     fig.savefig(os.path.join(img_dir, fname), dpi=150, bbox_inches="tight")
     plt.close(fig)
