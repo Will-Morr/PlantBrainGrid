@@ -9,7 +9,7 @@
 #   e.g. ./big_sim.sh 2048 64 --headless            (runs until stopped; output also goes to the run's sim.log)
 #        ./big_sim.sh 350 --headless                (seed defaults to 64)
 #        ./big_sim.sh --resume runs/20261206_003431_350_s64
-#        ./big_sim.sh 350 --genome bigleaf_reproducer --headless
+#        ./big_sim.sh 350 --genome bigleaf_reproducer --headless --spread   (founders scattered over the map)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 

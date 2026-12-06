@@ -1,22 +1,19 @@
 ; Big Leaf reproducer (MVP)
 ;
-; reproducer.asm with BigLeaf in place of SmallLeaf, plus the least it took
-; to make that viable (a straight swap dies out within ~500 ticks):
-;   - Roots go down before the leaves, so income starts before the expensive
-;     cells. A BigLeaf costs 25 energy + 10 nutrients to build and 0.4 water
-;     + 0.3 nutrients a tick to keep.
-;   - A TapRoot for water and a second FiberRoot for nutrients; with one
-;     fiber root plants run out of nutrients, with only roots for one of the
-;     two they run out of the other.
-;   - Seeds carry the most energy and water a seed can hold (255 -> 100 each)
-;     and ~40 nutrients (100); a seedling's build costs 98 energy, 20 nutrients.
+; One BigLeaf, one FiberRoot, one Anther. Seeds and timing are as in
+; reproducer.asm, but the leaf goes down first: a seed's ~39 energy covers the
+; 25-energy BigLeaf, whose 5 energy a tick then pays for the root and anther.
 ;
-; Body: Primary + FiberRoot (+0,+1) + TapRoot (+0,+2) + FiberRoot (-1,+1)
-;       + BigLeaf (+1,0) + BigLeaf (-1,0) + Anther (+0,-1)
+; Body: Primary + BigLeaf (+1,0) + FiberRoot (+0,+1) + Anther (+0,-1)
+;   Build: 25 + 8 + 10 = 43 energy, 10 nutrients
+;   Upkeep: BigLeaf 0.4 water + 0.3 nutrients a tick; primary, root and anther
+;   0.5 energy a tick
 ;
-; Timing and mating are unchanged from reproducer.asm: the brain advances one
-; byte per tick after each HALT, then MATE_BY_SIZE 128, 1 and LAUNCH_SEED
-; once per cycle.
+; Only viable in parts of the map: the root's income is the tile's water and
+; nutrient level times its rate, and nutrients come in patches (most tiles
+; have none), so plants live only where the root sits on wet, nutrient-rich
+; ground. With founders spread over the map (single_reproducer.py --spread)
+; the few that land on a patch take hold and spread from there.
 
     JUMP main   ; bytes 0-2
     .db 0x00    ; byte 3: scratch
@@ -26,15 +23,9 @@
 
     .fill 50, 0x00
 main:
-    PLACE_CELL FiberRoot, +0, +1
-    .fill 25, 0x01
-    PLACE_CELL TapRoot,   +0, +2
-    .fill 25, 0x01
-    PLACE_CELL FiberRoot, -1, +1
-    .fill 25, 0x01
     PLACE_CELL BigLeaf,   +1,  0
     .fill 25, 0x01
-    PLACE_CELL BigLeaf,   -1,  0
+    PLACE_CELL FiberRoot, +0, +1
     .fill 25, 0x01
     PLACE_CELL Anther,    +0, -1
     .fill 25, 0x01
@@ -43,5 +34,5 @@ reproduce:
     .fill 100, 0x01
 
     MATE_BY_SIZE 128, 1
-    LAUNCH_SEED RandomMix, 255, 255, 100, 15, +0, +0, random
+    LAUNCH_SEED RandomMix, 100, 10, 50, 15, +0, +0, random
     JUMP 0

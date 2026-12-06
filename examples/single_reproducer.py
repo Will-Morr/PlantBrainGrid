@@ -49,8 +49,22 @@ def _find_latest_backup(backup_dir="sim_backup"):
 DEFAULT_GENOME = os.path.join(os.path.dirname(__file__), 'reproducer.bin')
 
 
-def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME):
-    """Create the simulation and seed it with 20 random-genome plants at the centre.
+def _founder_positions(width, height, seed, spread, n=20):
+    """Where the n founders start: a row at the centre, or (spread) random
+    distinct tiles over the whole map, fixed by the seed."""
+    if not spread:
+        cx, cy = width // 2, height // 2
+        return [(cx + i * 3, cy) for i in range(-n // 2, n - n // 2)]
+    rng = random.Random(seed)
+    pos = set()
+    while len(pos) < n:
+        pos.add((rng.randrange(10, width - 10), rng.randrange(10, height - 10)))
+    return sorted(pos)
+
+
+def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME, spread=False):
+    """Create the simulation and seed it with 20 plants of the given genome, in
+    a row at the centre or (spread) scattered over the map.
 
     If a backup exists in sim_backup/, the most recent one is loaded instead of
     starting fresh. Returns (sim, n_plants, resumed_from) where resumed_from is
@@ -70,9 +84,8 @@ def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME)
     if not is_random:
         genome = list(open(genome_path, 'rb').read())
 
-        cx, cy = width // 2, height // 2
-        for i in range(-10, 10):
-            plant = sim.add_plant(GridCoord(cx + i * 3, cy), genome)
+        for x, y in _founder_positions(width, height, seed, spread):
+            plant = sim.add_plant(GridCoord(x, y), genome)
             plant.resources().energy    = 20000.0
             plant.resources().water     = 1000.0
             plant.resources().nutrients = 1000.0
@@ -84,15 +97,16 @@ def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME)
 
 
 def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=False,
-                 genome_path=DEFAULT_GENOME):
-    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path)
+                 genome_path=DEFAULT_GENOME, spread=False):
+    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path, spread)
     cx, cy = width // 2, height // 2
 
     print(f"World:  {width}x{height}  seed={seed}")
     if resumed_from:
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
-        print(f"Start:  {n_plants} plants at centre ({os.path.basename(genome_path)})")
+        where = "spread over the map" if spread else "at centre"
+        print(f"Start:  {n_plants} plants {where} ({os.path.basename(genome_path)})")
     print()
 
     report_every = max(1, ticks // 20) if ticks else 1000
@@ -120,24 +134,25 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
 
 
 def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ticks_per_frame=50, is_random=False,
-               genome_path=DEFAULT_GENOME):
+               genome_path=DEFAULT_GENOME, spread=False):
     try:
         import pyray as rl
         from plantbraingrid.visualization import run_viewer
     except ImportError:
         print("raylib not available (pip install raylib). Falling back to headless.")
         run_headless(width, height, seed, ticks=5000,
-                     backup_every_nth=backup_every_nth, genome_path=genome_path)
+                     backup_every_nth=backup_every_nth, genome_path=genome_path, spread=spread)
         return
 
-    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path)
+    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path, spread)
     cx, cy = width // 2, height // 2
 
     print(f"World:  {width}x{height}  seed={seed}")
     if resumed_from:
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
-        print(f"Start:  {n_plants} plants at centre ({os.path.basename(genome_path)})")
+        where = "spread over the map" if spread else "at centre"
+        print(f"Start:  {n_plants} plants {where} ({os.path.basename(genome_path)})")
     print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  N=step  ,/.=speed  1=water  2=nutrients  click=select")
     print()
 
@@ -186,19 +201,23 @@ def main():
                         help='Print progress every N ticks (default: 50)')
     parser.add_argument('--genome', default=DEFAULT_GENOME,
                         help='Assembled genome (.bin) for the starting plants (default: reproducer.bin)')
+    parser.add_argument('--spread', action='store_true',
+                        help='Scatter the founders over the map instead of a row at the centre')
     parser.add_argument('--random-plants',     type=bool, default=False, dest='random_plants')    
     args = parser.parse_args()
 
     if args.headless:
         run_headless(args.width, args.height, args.seed, args.ticks,
                      backup_every_nth=args.backup_every_nth,
-                     is_random=args.random_plants, genome_path=args.genome)
+                     is_random=args.random_plants, genome_path=args.genome,
+                     spread=args.spread)
     else:
         run_visual(args.width, args.height, args.seed,
                    fullscreen=args.fullscreen,
                    backup_every_nth=args.backup_every_nth,
                    ticks_per_frame=args.ticks_per_frame,
-                   is_random=args.random_plants, genome_path=args.genome)
+                   is_random=args.random_plants, genome_path=args.genome,
+                     spread=args.spread)
 
 
 if __name__ == '__main__':
