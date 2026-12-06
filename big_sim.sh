@@ -2,10 +2,14 @@
 # Large sim from this checkout; rebuilds any C++ edits first. Output persists in runs/<timestamp>_<size>_s<seed>/.
 # Resumes the run with the most recently written checkpoint for this size and seed;
 # --restart starts a fresh one, --resume <run dir> resumes that run (size and seed come from its name).
-# Usage: ./big_sim.sh [size] [seed] [--restart | --resume <run dir>] [extra flags]   (defaults: 1024, 64)
+# --genome <name> starts plants from examples/<name>.asm instead of reproducer.asm; those runs are
+# kept apart as runs/<timestamp>_<size>_s<seed>_<name>/ (pass the same --genome to resume them).
+# Usage: ./big_sim.sh [size] [seed] [--restart | --resume <run dir>] [--genome <name>] [extra flags]
+#        (defaults: 1024, 64, reproducer)
 #   e.g. ./big_sim.sh 2048 64 --headless            (runs until stopped; output also goes to the run's sim.log)
 #        ./big_sim.sh 350 --headless                (seed defaults to 64)
 #        ./big_sim.sh --resume runs/20261206_003431_350_s64
+#        ./big_sim.sh 350 --genome bigleaf_reproducer --headless
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
@@ -14,6 +18,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 # taken for the seed). --restart and --resume may appear anywhere.
 RESTART=0
 RESUME=""
+GENOME=reproducer
 POSITIONAL=()
 EXTRA=()
 ARGS=("$@")
@@ -27,6 +32,11 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
         [[ -n $RESUME ]] || { echo "--resume needs a run directory" >&2; exit 2; }
     elif [[ $a == --resume=* ]]; then
         RESUME=${a#--resume=}
+    elif [[ $a == --genome ]]; then
+        i=$((i + 1))
+        GENOME=${ARGS[i]:-}
+    elif [[ $a == --genome=* ]]; then
+        GENOME=${a#--genome=}
     elif [[ ${#EXTRA[@]} -eq 0 && $a != -* && ${#POSITIONAL[@]} -lt 2 ]]; then
         POSITIONAL+=("$a")
     else
@@ -39,9 +49,10 @@ if [[ -n $RESUME ]]; then
     [[ -f $RESUME ]] && RESUME=$(dirname "$(dirname "$RESUME")")   # a checkpoint file: use its run
     [[ -d $RESUME/sim_backup ]] || { echo "No sim_backup/ checkpoints in $RESUME" >&2; exit 2; }
     RUN=$(cd "$RESUME" && pwd)
-    if [[ $(basename "$RUN") =~ _([0-9]+)_s([0-9]+)$ ]]; then
+    if [[ $(basename "$RUN") =~ _([0-9]+)_s([0-9]+)(_([A-Za-z0-9_]+))?$ ]]; then
         SIZE=${POSITIONAL[0]:-${BASH_REMATCH[1]}}
         SEED=${POSITIONAL[1]:-${BASH_REMATCH[2]}}
+        GENOME=${BASH_REMATCH[4]:-$GENOME}
     else
         SIZE=${POSITIONAL[0]:-1024}
         SEED=${POSITIONAL[1]:-64}
@@ -53,19 +64,24 @@ fi
 for v in "$SIZE" "$SEED"; do
     [[ $v =~ ^[0-9]+$ ]] || { echo "size and seed must be numbers (got '$v')" >&2; exit 2; }
 done
+GENOME=${GENOME%.asm}
+GENOME=${GENOME##*/}
+[[ -f $ROOT/examples/$GENOME.asm ]] || { echo "No examples/$GENOME.asm" >&2; exit 2; }
+SUFFIX=""
+[[ $GENOME == reproducer ]] || SUFFIX="_$GENOME"
 
 if [[ -n $RESUME ]]; then
     echo "Resuming $RUN"
 else
     # Run with this size and seed whose newest checkpoint was written most recently
     # (so a checkpoint copied in from another machine counts as the latest)
-    LATEST=$(ls -td "$ROOT"/runs/*_"${SIZE}"_s"${SEED}"/sim_backup/* 2> /dev/null | head -1 || true)
+    LATEST=$(ls -td "$ROOT"/runs/*_"${SIZE}"_s"${SEED}${SUFFIX}"/sim_backup/* 2> /dev/null | head -1 || true)
     LATEST=${LATEST%/sim_backup/*}
     if [[ $RESTART == 0 && -n $LATEST ]]; then
         RUN=$LATEST
         echo "Resuming $RUN (pass --restart for a fresh run, --resume <run dir> to pick one)"
     else
-        RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${SIZE}_s${SEED}"
+        RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${SIZE}_s${SEED}${SUFFIX}"
         mkdir -p "$RUN"
         echo "Starting a fresh run in $RUN"
     fi
@@ -85,8 +101,9 @@ for so in "$ROOT"/build-sim/_plantbraingrid*.so; do
     cmp -s "$so" "$dest" || { cp "$so" "$dest.tmp$$" && mv -f "$dest.tmp$$" "$dest"; }
 done
 
-python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/reproducer.asm"
+python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/$GENOME.asm"
 echo "Output: $RUN"
 cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
 python3 -u "$ROOT/examples/single_reproducer.py" --seed "$SEED" --width "$SIZE" --height "$SIZE" \
-  --ticks-per-frame 500 --backup-every-nth 10000 ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -a sim.log
+  --ticks-per-frame 500 --backup-every-nth 10000 --genome "$ROOT/examples/$GENOME.bin" \
+  ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -a sim.log

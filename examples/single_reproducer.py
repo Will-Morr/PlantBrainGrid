@@ -46,7 +46,10 @@ def _find_latest_backup(backup_dir="sim_backup"):
     return os.path.join(backup_dir, entries[0]) if entries else None
 
 
-def _build_sim(width, height, seed, is_random=False):
+DEFAULT_GENOME = os.path.join(os.path.dirname(__file__), 'reproducer.bin')
+
+
+def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME):
     """Create the simulation and seed it with 20 random-genome plants at the centre.
 
     If a backup exists in sim_backup/, the most recent one is loaded instead of
@@ -65,7 +68,6 @@ def _build_sim(width, height, seed, is_random=False):
 
     n_placed = 0
     if not is_random:
-        genome_path = os.path.join(os.path.dirname(__file__), 'reproducer.bin')
         genome = list(open(genome_path, 'rb').read())
 
         cx, cy = width // 2, height // 2
@@ -81,15 +83,16 @@ def _build_sim(width, height, seed, is_random=False):
     return sim, n_placed, None
 
 
-def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=False):
-    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random)
+def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=False,
+                 genome_path=DEFAULT_GENOME):
+    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path)
     cx, cy = width // 2, height // 2
 
     print(f"World:  {width}x{height}  seed={seed}")
     if resumed_from:
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
-        print(f"Start:  {n_plants} random plants at centre")
+        print(f"Start:  {n_plants} plants at centre ({os.path.basename(genome_path)})")
     print()
 
     report_every = max(1, ticks // 20) if ticks else 1000
@@ -116,24 +119,25 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
     print(f"Done — {final} plant{'s' if final != 1 else ''} alive after {ticks} ticks.")
 
 
-def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ticks_per_frame=50, is_random=False):
+def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ticks_per_frame=50, is_random=False,
+               genome_path=DEFAULT_GENOME):
     try:
         import pyray as rl
         from plantbraingrid.visualization import run_viewer
     except ImportError:
         print("raylib not available (pip install raylib). Falling back to headless.")
         run_headless(width, height, seed, ticks=5000,
-                     backup_every_nth=backup_every_nth)
+                     backup_every_nth=backup_every_nth, genome_path=genome_path)
         return
 
-    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random)
+    sim, n_plants, resumed_from = _build_sim(width, height, seed, is_random, genome_path)
     cx, cy = width // 2, height // 2
 
     print(f"World:  {width}x{height}  seed={seed}")
     if resumed_from:
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
-        print(f"Start:  {n_plants} random plants at centre")
+        print(f"Start:  {n_plants} plants at centre ({os.path.basename(genome_path)})")
     print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  N=step  ,/.=speed  1=water  2=nutrients  click=select")
     print()
 
@@ -180,19 +184,21 @@ def main():
     parser.add_argument('--ticks-per-frame', type=int, default=50,
                         dest='ticks_per_frame',
                         help='Print progress every N ticks (default: 50)')
+    parser.add_argument('--genome', default=DEFAULT_GENOME,
+                        help='Assembled genome (.bin) for the starting plants (default: reproducer.bin)')
     parser.add_argument('--random-plants',     type=bool, default=False, dest='random_plants')    
     args = parser.parse_args()
 
     if args.headless:
         run_headless(args.width, args.height, args.seed, args.ticks,
                      backup_every_nth=args.backup_every_nth,
-                     is_random=args.random_plants)
+                     is_random=args.random_plants, genome_path=args.genome)
     else:
         run_visual(args.width, args.height, args.seed,
                    fullscreen=args.fullscreen,
                    backup_every_nth=args.backup_every_nth,
                    ticks_per_frame=args.ticks_per_frame,
-                   is_random=args.random_plants)
+                   is_random=args.random_plants, genome_path=args.genome)
 
 
 if __name__ == '__main__':
