@@ -1,11 +1,30 @@
 #!/usr/bin/env bash
-# Fresh large sim from this checkout; rebuilds any C++ edits first. Output persists in runs/<timestamp>/.
-# Usage: ./big_sim.sh [size] [seed] [extra flags]   (defaults: 1024, 64)
-#   e.g. ./big_sim.sh 2048 64 --headless --ticks 200000
+# Large sim from this checkout; rebuilds any C++ edits first. Output persists in runs/<timestamp>_<size>_s<seed>/.
+# Resumes the latest run with the same size and seed; --restart starts a fresh one.
+# Usage: ./big_sim.sh [size] [seed] [--restart] [extra flags]   (defaults: 1024, 64)
+#   e.g. ./big_sim.sh 2048 64 --headless            (runs until stopped; output also goes to the run's sim.log)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${1:-1024}_s${2:-64}"
-mkdir -p "$RUN"
+
+RESTART=0
+ARGS=()
+for a in "$@"; do
+    if [[ $a == --restart ]]; then RESTART=1; else ARGS+=("$a"); fi
+done
+set -- "${ARGS[@]}"
+SIZE=${1:-1024}
+SEED=${2:-64}
+
+# Newest run with this size and seed that has saved a checkpoint
+LATEST=$(ls -d "$ROOT"/runs/*_"${SIZE}"_s"${SEED}"/sim_backup 2> /dev/null | sort | tail -1 || true)
+LATEST=${LATEST%/sim_backup}
+if [[ $RESTART == 0 && -n $LATEST ]]; then
+    RUN=$LATEST
+    echo "Resuming $RUN (pass --restart for a fresh run)"
+else
+    RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${SIZE}_s${SEED}"
+    mkdir -p "$RUN"
+fi
 source "$ROOT/venv/bin/activate"
 
 # Separate release build dir so setup.sh's Debug/Release switching never forces a full rebuild
@@ -23,6 +42,6 @@ done
 
 python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/reproducer.asm"
 echo "Output: $RUN"
-cd "$RUN"   # fresh dir, so it never resumes an old sim_backup/
-python3 "$ROOT/examples/single_reproducer.py" --seed "${2:-64}" --width "${1:-1024}" --height "${1:-1024}" \
-  --ticks-per-frame 500 --backup-every-nth 10000 "${@:3}"
+cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
+python3 -u "$ROOT/examples/single_reproducer.py" --seed "$SEED" --width "$SIZE" --height "$SIZE" \
+  --ticks-per-frame 500 --backup-every-nth 10000 "${@:3}" 2>&1 | tee -a sim.log

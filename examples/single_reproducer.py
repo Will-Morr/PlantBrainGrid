@@ -22,6 +22,7 @@ Controls (visual mode):
 """
 
 import argparse
+import itertools
 import os
 import random
 import sys
@@ -94,10 +95,10 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
         print(f"Start:  {n_plants} random plants at centre")
     print()
 
-    report_every = max(1, ticks // 20)
+    report_every = max(1, ticks // 20) if ticks else 1000
     tick_offset = sim.tick()
 
-    for tick in range(ticks):
+    for tick in (range(ticks) if ticks else itertools.count()):  # 0 = until stopped
         stats = sim.advance_tick()
 
         if tick % report_every == 0 or tick == ticks - 1:
@@ -216,8 +217,8 @@ def main():
     parser.add_argument('--width',    type=int, default=64)
     parser.add_argument('--height',   type=int, default=64)
     parser.add_argument('--seed',     type=int, default=42)
-    parser.add_argument('--ticks',    type=int, default=3000,
-                        help='Ticks to run in headless mode (default: 3000)')
+    parser.add_argument('--ticks',    type=int, default=0,
+                        help='Ticks to run in headless mode (0 = until stopped, default)')
     parser.add_argument('--headless', action='store_true',
                         help='Run without visualization even if raylib is available')
     parser.add_argument('--fullscreen', action='store_true',
