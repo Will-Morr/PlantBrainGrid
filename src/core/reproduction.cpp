@@ -179,7 +179,7 @@ float ReproductionSystem::calculate_mate_score(
 
         if (criterion.type == MATE_CRIT_DISTANCE) {
             value = search_state.max_distance - distance;
-        } else if (criterion.type == MATE_CRIT_SIMILARITY || criterion.type == MATE_CRIT_DIFFERENCE) {
+        } else if (criterion.type == MATE_CRIT_DIFFERENCE) {
             const auto& m_genome = mother.brain().memory();
             const auto& c_genome = plant.brain().memory();
             size_t min_size = std::min(m_genome.size(), c_genome.size());
@@ -192,7 +192,7 @@ float ReproductionSystem::calculate_mate_score(
             }
 
             float similarity = static_cast<float>(matches) / static_cast<float>(min_size);
-            value = (criterion.type == MATE_CRIT_SIMILARITY) ? similarity : (1.0f - similarity);
+            value = 1.0f - similarity;
             value *= 255.0f;  // Scale to match other criteria
         } else {
             value = get_criterion_value(candidate, plant, criterion);

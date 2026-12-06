@@ -282,7 +282,6 @@ Byte 7: placement_mode (0 = exact direction, 1 = random within range)
 | 0x03 | Water level |
 | 0x04 | Nutrient level |
 | 0x05 | Distance (closer = higher) |
-| 0x06 | Genome similarity |
 | 0x07 | Genome difference |
 
 ---

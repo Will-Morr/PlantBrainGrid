@@ -497,7 +497,6 @@ Mate selection works by accumulating weighted criteria, then launching a seed. E
 | 0x83 | MATE_BY_WATER | max_dist8, magnitude8 | Prefer mates with more water |
 | 0x84 | MATE_BY_NUTRIENTS | max_dist8, magnitude8 | Prefer mates with more nutrients |
 | 0x85 | MATE_BY_DISTANCE | max_dist8, magnitude8 | Prefer closer/farther mates |
-| 0x86 | MATE_BY_SIMILARITY | max_dist8, magnitude8 | Prefer genetically similar mates |
 | 0x87 | MATE_BY_DIFFERENCE | max_dist8, magnitude8 | Prefer genetically different mates |
 | 0x88 | MATE_BY_CELL_COUNT | max_dist8, cell_type8, target8, magnitude8 | Prefer mates by count of a specific cell type |
 | 0x89 | LAUNCH_SEED | energy8, water8, nutrients8, dx8, dy8, dist8, recomb8, mutations8 | Launch a seed with the selected mate |
