@@ -67,7 +67,7 @@ full tracing, so its output is ground truth:
 
 ```bash
 source venv/bin/activate
-tools/brain_probe.py species runs/<run>              # species census of the newest save
+tools/brain_probe.py species runs/<run>              # species of the newest save (= overview's S1, S2...)
 tools/brain_probe.py probe runs/<run>                # trace the most common species, 20 ticks
 tools/brain_probe.py probe runs/<run> --species 3 --until-cycle --ticks 2000 --isolate 30
 tools/brain_probe.py probe runs/<run> --plant ID --json      # structured; --steps for every step

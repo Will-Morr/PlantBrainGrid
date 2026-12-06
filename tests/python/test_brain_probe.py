@@ -113,17 +113,47 @@ def test_species_census_groups_genomes():
     from plantbraingrid.brain_probe import species_census
     rng = random.Random(1)
     a, b = rng.randbytes(1024), rng.randbytes(1024)
-    sim = pbg.Simulation(64, 64, 3)
-    for i in range(6):
+    sim = pbg.Simulation(128, 128, 3)
+    for i in range(20):
         mutant = bytearray(a)
         mutant[100 + i] ^= 0xFF  # a few bytes apart: same species
-        sim.add_plant(pbg.GridCoord(4 + 4 * i, 10), list(mutant))
-    for i in range(3):
-        sim.add_plant(pbg.GridCoord(4 + 4 * i, 40), list(b))
+        sim.add_plant(pbg.GridCoord(4 + 5 * i, 10), list(mutant))
+    for i in range(12):
+        mutant = bytearray(b)
+        mutant[300 + i] ^= 0xFF
+        sim.add_plant(pbg.GridCoord(4 + 5 * i, 40), list(mutant))
     census = species_census(sim)
-    assert [s["size"] for s in census] == [6, 3]
+    assert [s["size"] for s in census] == [20, 12]
+    assert census[0]["_minor_plants"] == 0
     assert census[0]["representative_pos"][1] == 10
     assert census[1]["cells_per_plant"] == {"Primary": 1.0}
+
+
+def test_census_matches_overview_species():
+    """brain_probe and generate_overview share one species definition."""
+    import numpy as np
+    from plantbraingrid.species import cluster_species, species_labels
+    rng = np.random.default_rng(0)
+    root = rng.integers(0, 256, 1024, dtype=np.uint8)
+    parts = []
+    for n in (60, 40, 25):
+        f = root.copy()
+        redo = rng.random(1024) > 0.3
+        f[redo] = rng.integers(0, 256, redo.sum(), dtype=np.uint8)
+        g = np.repeat(f[None], n, axis=0)
+        redo = rng.random(g.shape) > 0.5
+        g[redo] = rng.integers(0, 256, redo.sum(), dtype=np.uint8)
+        parts.append(g)
+    G = np.concatenate(parts)
+    labels, info = species_labels(G)
+    assert (labels == cluster_species(G, None, 10)[0]).all()
+    assert info["species"] == 3
+    # Sampled path: every plant still gets the lineage it came from
+    sampled, _ = species_labels(G, max_plants=80)
+    assert (sampled >= 0).all()
+    truth = np.repeat([0, 1, 2], [60, 40, 25])
+    for t in range(3):
+        assert len(set(sampled[truth == t].tolist())) == 1
 
 
 def test_cli_species_probe_and_disasm(tmp_path, capsys):
@@ -138,7 +168,7 @@ def test_cli_species_probe_and_disasm(tmp_path, capsys):
     sim.save_state(str(run / "0000000000000000"))
 
     main(["species", str(tmp_path / "run")])
-    assert "4 living plants; 1 species" in capsys.readouterr().out
+    assert "4 living plants; 1 species, 0 plants in none" in capsys.readouterr().out
 
     main(["probe", str(tmp_path / "run"), "--ticks", "2", "--json"])
     r = json.loads(capsys.readouterr().out)

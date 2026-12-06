@@ -1,15 +1,13 @@
-"""Species cut in tools/generate_overview.py: on drifting genomes it should
+"""Species cut (plantbraingrid.species, used by generate_overview and
+brain_probe): on drifting genomes it should
 find the lineages, put most plants in a species, and give 1-10 species."""
-import os
-import sys
 
 import numpy as np
 import pytest
 
 pytest.importorskip("scipy")
 pytest.importorskip("matplotlib")
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
-from generate_overview import cluster_species  # noqa: E402
+from plantbraingrid.species import cluster_species
 
 
 def drifted(base, n, keep, rng):

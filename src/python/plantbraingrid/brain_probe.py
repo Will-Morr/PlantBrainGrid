@@ -136,52 +136,28 @@ def plant_at(sim, x: int, y: int) -> Optional[int]:
 
 # ─── Species census ─────────────────────────────────────────────────────────
 
-def species_census(sim, threshold: int = 250, sample: int = 4000, top: int = 50,
-                   seed: int = 0) -> List[dict]:
-    """Group living plants into species by active-genome Hamming distance.
-
-    Distances are estimated on 256 random byte positions (scaled to the full
-    genome). Leaders are found by leader clustering on a random sample of
-    `sample` plants (a plant joins the first leader within `threshold`
-    differing bytes); then every plant joins its nearest leader within the
-    threshold. Species come back largest first; the `top` largest get full
+def species_census(sim, top: int = 50, seed: int = 0) -> List[dict]:
+    """Group living plants into species with plantbraingrid.species, the
+    definition tools/generate_overview.py uses too (same labels: S1 there is
+    rank 1 here). Species come back largest first; the `top` largest get full
     details and a representative (the member closest to the species'
-    per-byte consensus genome), the rest only a size and their leader.
-    """
+    per-byte consensus genome), the rest only a size. The first entry also
+    carries the minor-plant count and how the cut was chosen."""
     import numpy as np
+    from plantbraingrid.species import species_labels
 
     plants = [p for p in sim.plants() if p.is_alive()]
     if not plants:
         return []
-    rng = np.random.default_rng(seed)
     ids = np.array([p.id() for p in plants], dtype=np.uint64)
     mem = np.stack([np.frombuffer(p.brain().memory(), dtype=np.uint8) for p in plants])
-    cols = np.sort(rng.choice(mem.shape[1], min(256, mem.shape[1]), replace=False))
-    proj = np.ascontiguousarray(mem[:, cols])
-    th = threshold * len(cols) / mem.shape[1]
+    label, info = species_labels(mem, seed=seed)
 
-    order = rng.permutation(len(plants))[:sample]
-    leaders: List[int] = []
-    unassigned = order
-    while unassigned.size:
-        lead = unassigned[0]
-        leaders.append(int(lead))
-        unassigned = unassigned[(proj[unassigned] != proj[lead]).sum(axis=1) > th]
-
-    label = np.full(len(plants), -1)
-    best = np.full(len(plants), np.inf)
-    for k, lead in enumerate(leaders):
-        d = (proj != proj[lead]).sum(axis=1)
-        better = (d < best) & (d <= th)
-        label[better] = k
-        best[better] = d[better]
-
-    sizes = np.bincount(label[label >= 0], minlength=len(leaders))
-    ranked = [k for k in np.argsort(-sizes, kind="stable") if sizes[k] > 0]
     out = []
-    for rank, k in enumerate(ranked, 1):
+    for k in range(int(label.max()) + 1):
         members = np.nonzero(label == k)[0]
-        entry = {"rank": rank, "size": int(members.size), "leader": int(ids[leaders[k]])}
+        rank = k + 1
+        entry = {"rank": rank, "size": int(members.size)}
         if rank <= top:
             sub = mem[members]
             counts = np.stack([(sub == v).sum(axis=0) for v in range(256)])
@@ -207,26 +183,19 @@ def species_census(sim, threshold: int = 250, sample: int = 4000, top: int = 50,
             })
         out.append(entry)
     if out:
-        out[0]["_unclustered_plants"] = int((label == -1).sum())
-        # How related the population is: distance from a plant to its nearest
-        # other plant, on a sample (full-genome bytes)
-        nn_sample = rng.permutation(len(plants))[:300]
-        if nn_sample.size > 1:
-            sub = mem[nn_sample]
-            nn = [int(np.delete((sub != sub[i]).sum(axis=1), i).min()) for i in range(len(sub))]
-            out[0]["_median_nearest_neighbour_bytes"] = int(np.median(nn))
+        out[0]["_minor_plants"] = int((label == -1).sum())
+        out[0]["_cut"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in info.items()}
     return out
 
 
-def format_census(census: List[dict], total: int, top: int = 20, threshold: int = 250) -> str:
-    lines = [f"{total} living plants; {len(census)} species (Hamming threshold groups)"]
-    if census and census[0].get("_unclustered_plants"):
-        lines[0] += f"; {census[0]['_unclustered_plants']} plants fit no sampled species"
-    if census and "_median_nearest_neighbour_bytes" in census[0]:
-        nn = census[0]["_median_nearest_neighbour_bytes"]
-        lines.append(f"median distance to a plant's nearest relative: {nn} bytes of genome"
-                     + (" (above --threshold: little species structure; unrelated genomes "
-                        "differ in ~900)" if nn > threshold else ""))
+def format_census(census: List[dict], total: int, top: int = 20) -> str:
+    lines = [f"{total} living plants; {len(census)} species"]
+    if census:
+        c = census[0].get("_cut", {})
+        lines[0] += f", {census[0].get('_minor_plants', 0)} plants in none (minor)"
+        if c:
+            lines.append(f"cut at {c.get('cut', 0):.0f} differing bytes ({c.get('reason')}; "
+                         f"silhouette {c.get('silhouette')}); same species as generate_overview")
     lines.append(f"{'rank':>4} {'plants':>7} {'rep id':>10} {'rep pos':>11} "
                  f"{'cells':>6} {'age':>7} {'spread':>6}  body (mean cells per plant)")
     for s in census[:top]:
@@ -239,8 +208,8 @@ def format_census(census: List[dict], total: int, top: int = 20, threshold: int 
                      f"{s['mean_distance_to_consensus']:>6}  {body}")
     if len(census) > top:
         lines.append(f"  ... {len(census) - top} smaller species (--top N to show)")
-    lines.append("spread = mean bytes differing from the species consensus genome. "
-                 "Probe one with: probe <save> --species RANK")
+    lines.append("rank N = S<N> in generate_overview. spread = mean bytes differing from the "
+                 "species consensus genome. Probe one with: probe <save> --species RANK")
     return "\n".join(lines)
 
 
@@ -763,8 +732,6 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--species", type=int, metavar="RANK",
                    help="Representative of the RANK-th most common species (see `species`)")
     g.add_argument("--at", metavar="X,Y", help="Plant owning this tile")
-    g.add_argument("--threshold", type=int, default=250,
-                   help="Species: max differing genome bytes (default 250)")
     s = p.add_argument_group("sandbox (instead of a save)")
     s.add_argument("--genome", help="Genome: .asm, binary file, hex:0102... or random:SEED")
     s.add_argument("--world-size", type=int, default=64)
@@ -795,7 +762,7 @@ def _select(args) -> Tuple[object, int, dict]:
             sys.exit(f"brain_probe: no plant at ({x},{y})")
         return sim, pid, ctx
     rank = args.species or 1
-    census = species_census(sim, threshold=args.threshold, top=rank)
+    census = species_census(sim, top=rank)
     if not 1 <= rank <= len(census):
         sys.exit(f"brain_probe: species rank {rank} out of range (1..{len(census)})")
     sp = census[rank - 1]
@@ -863,10 +830,6 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     sp = sub.add_parser("species", help="Census of a save: species, sizes, representatives")
     sp.add_argument("save")
-    sp.add_argument("--threshold", type=int, default=250,
-                    help="Max differing genome bytes within a species (default 250)")
-    sp.add_argument("--sample", type=int, default=4000,
-                    help="Plants sampled to find species leaders (default 4000)")
     sp.add_argument("--top", type=int, default=20)
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--render", metavar="PNG",
@@ -908,14 +871,13 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.cmd == "species":
         sim, path = load_save(args.save)
-        census = species_census(sim, threshold=args.threshold, sample=args.sample,
-                                top=args.top)
+        census = species_census(sim, top=args.top)
         if args.json:
             print(json.dumps({"save": path, "tick": sim.world().tick(),
                               "plants": sim.plant_count(), "species": census}, indent=1))
         else:
             print(f"save {path} (tick {sim.world().tick()})")
-            print(format_census(census, sim.plant_count(), args.top, args.threshold))
+            print(format_census(census, sim.plant_count(), args.top))
         if args.render:
             from plantbraingrid.body_render import layout_of, render_gallery
             items = []
