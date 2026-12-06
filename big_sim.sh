@@ -1,42 +1,74 @@
 #!/usr/bin/env bash
 # Large sim from this checkout; rebuilds any C++ edits first. Output persists in runs/<timestamp>_<size>_s<seed>/.
-# Resumes the latest run with the same size and seed; --restart starts a fresh one.
-# Usage: ./big_sim.sh [size] [seed] [--restart] [extra flags]   (defaults: 1024, 64)
+# Resumes the run with the most recently written checkpoint for this size and seed;
+# --restart starts a fresh one, --resume <run dir> resumes that run (size and seed come from its name).
+# Usage: ./big_sim.sh [size] [seed] [--restart | --resume <run dir>] [extra flags]   (defaults: 1024, 64)
 #   e.g. ./big_sim.sh 2048 64 --headless            (runs until stopped; output also goes to the run's sim.log)
 #        ./big_sim.sh 350 --headless                (seed defaults to 64)
+#        ./big_sim.sh --resume runs/20261206_003431_350_s64
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 # Leading plain arguments are size and seed; everything from the first flag
 # on is passed to the sim (so a flag's value, e.g. --ticks 200000, is never
-# taken for the seed). --restart may appear anywhere.
+# taken for the seed). --restart and --resume may appear anywhere.
 RESTART=0
+RESUME=""
 POSITIONAL=()
 EXTRA=()
-for a in "$@"; do
+ARGS=("$@")
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+    a=${ARGS[i]}
     if [[ $a == --restart ]]; then
         RESTART=1
+    elif [[ $a == --resume ]]; then
+        i=$((i + 1))
+        RESUME=${ARGS[i]:-}
+        [[ -n $RESUME ]] || { echo "--resume needs a run directory" >&2; exit 2; }
+    elif [[ $a == --resume=* ]]; then
+        RESUME=${a#--resume=}
     elif [[ ${#EXTRA[@]} -eq 0 && $a != -* && ${#POSITIONAL[@]} -lt 2 ]]; then
         POSITIONAL+=("$a")
     else
         EXTRA+=("$a")
     fi
 done
-SIZE=${POSITIONAL[0]:-1024}
-SEED=${POSITIONAL[1]:-64}
+
+if [[ -n $RESUME ]]; then
+    [[ $RESTART == 0 ]] || { echo "--resume and --restart conflict" >&2; exit 2; }
+    [[ -f $RESUME ]] && RESUME=$(dirname "$(dirname "$RESUME")")   # a checkpoint file: use its run
+    [[ -d $RESUME/sim_backup ]] || { echo "No sim_backup/ checkpoints in $RESUME" >&2; exit 2; }
+    RUN=$(cd "$RESUME" && pwd)
+    if [[ $(basename "$RUN") =~ _([0-9]+)_s([0-9]+)$ ]]; then
+        SIZE=${POSITIONAL[0]:-${BASH_REMATCH[1]}}
+        SEED=${POSITIONAL[1]:-${BASH_REMATCH[2]}}
+    else
+        SIZE=${POSITIONAL[0]:-1024}
+        SEED=${POSITIONAL[1]:-64}
+    fi
+else
+    SIZE=${POSITIONAL[0]:-1024}
+    SEED=${POSITIONAL[1]:-64}
+fi
 for v in "$SIZE" "$SEED"; do
     [[ $v =~ ^[0-9]+$ ]] || { echo "size and seed must be numbers (got '$v')" >&2; exit 2; }
 done
 
-# Newest run with this size and seed that has saved a checkpoint
-LATEST=$(ls -d "$ROOT"/runs/*_"${SIZE}"_s"${SEED}"/sim_backup 2> /dev/null | sort | tail -1 || true)
-LATEST=${LATEST%/sim_backup}
-if [[ $RESTART == 0 && -n $LATEST ]]; then
-    RUN=$LATEST
-    echo "Resuming $RUN (pass --restart for a fresh run)"
+if [[ -n $RESUME ]]; then
+    echo "Resuming $RUN"
 else
-    RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${SIZE}_s${SEED}"
-    mkdir -p "$RUN"
+    # Run with this size and seed whose newest checkpoint was written most recently
+    # (so a checkpoint copied in from another machine counts as the latest)
+    LATEST=$(ls -td "$ROOT"/runs/*_"${SIZE}"_s"${SEED}"/sim_backup/* 2> /dev/null | head -1 || true)
+    LATEST=${LATEST%/sim_backup/*}
+    if [[ $RESTART == 0 && -n $LATEST ]]; then
+        RUN=$LATEST
+        echo "Resuming $RUN (pass --restart for a fresh run, --resume <run dir> to pick one)"
+    else
+        RUN="$ROOT/runs/$(date +%Y%m%d_%H%M%S)_${SIZE}_s${SEED}"
+        mkdir -p "$RUN"
+        echo "Starting a fresh run in $RUN"
+    fi
 fi
 source "$ROOT/venv/bin/activate"
 
