@@ -261,8 +261,6 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("tap_root_nutrient_rate", &Config::tap_root_nutrient_rate)
         .def_readwrite("big_leaf_energy_rate", &Config::big_leaf_energy_rate)
         .def_readwrite("base_resource_cap", &Config::base_resource_cap)
-        .def_readwrite("max_plant_age", &Config::max_plant_age)
-        .def_readwrite("max_cell_age", &Config::max_cell_age)
         .def_readwrite("brain_size", &Config::brain_size)
         .def_readwrite("vision_radius", &Config::vision_radius)
         .def_readwrite("max_instructions_per_tick", &Config::max_instructions_per_tick)
