@@ -1396,6 +1396,27 @@ def plot_lifespan_heatmap(history: dict, death_ages: dict, img_dir: str, mark_ti
 # --run: pick a run's checkpoint and replay it with logging
 # ---------------------------------------------------------------------------
 
+def run_liveness(run_dir: str, stale_after: float = 300.0) -> str | None:
+    """A warning if the run's sim looks stopped: sim.log (written every 1,000
+    ticks) is older than `stale_after` seconds or ends with big_sim.sh's
+    SIM STOPPED line. None if it looks alive."""
+    import time
+    log = os.path.join(run_dir, "sim.log")
+    if not os.path.exists(log):
+        return None
+    with open(log, "rb") as f:
+        f.seek(max(0, os.path.getsize(log) - 4096))
+        lines = f.read().decode(errors="replace").strip().splitlines()
+    last = lines[-1].strip() if lines else ""
+    age = time.time() - os.path.getmtime(log)
+    if last.startswith("SIM STOPPED"):
+        return f"The sim is not running: {last}"
+    if age > stale_after:
+        return (f"The sim looks stopped or crashed: sim.log was last written "
+                f"{age / 60:.0f} min ago (last line: {last!r}).")
+    return None
+
+
 def prepare_run(run_dir: str, snapshot_tick, replay_ticks: int):
     """Return (log_dir, snapshot_path, sim_log, out_dir) for a big_sim.sh run
     directory, replaying the checkpoint once (cached in analysis/<tick>/logs)."""
@@ -1483,12 +1504,16 @@ def main():
 
     out_dir = args.output
     run_dir = os.path.abspath(args.run) if args.run else None
+    sim_warning = None
     if args.run:
         log_dir, snap, sim_log, run_out = prepare_run(os.path.abspath(args.run),
                                                       args.snapshot_tick, args.replay_ticks)
         args.snapshot = args.snapshot or snap
         args.sim_log = args.sim_log or sim_log
         out_dir = out_dir or run_out
+        sim_warning = run_liveness(run_dir)
+        if sim_warning:
+            print(f"\n*** WARNING: {sim_warning} ***\n", file=sys.stderr)
     elif args.log_dir:
         log_dir = os.path.abspath(args.log_dir)
     else:
@@ -1558,6 +1583,9 @@ def main():
     # ── Headline numbers ─────────────────────────────────────────────────────
     md("# Simulation Overview Report")
     md()
+    if sim_warning:
+        md(f"> **Warning:** {sim_warning}")
+        md()
     md("## Summary")
     md()
     md("| | |")
@@ -1876,6 +1904,8 @@ def main():
         f.write("\n".join(md_lines))
         f.write("\n")
     print(f"\nReport written to {md_path}")
+    if sim_warning:
+        print(f"*** WARNING: {sim_warning} ***", file=sys.stderr)
     print(f"Images in {img_dir}/")
 
 

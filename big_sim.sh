@@ -107,3 +107,8 @@ cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
 python3 -u "$ROOT/examples/single_reproducer.py" --seed "$SEED" --width "$SIZE" --height "$SIZE" \
   --ticks-per-frame 500 --backup-every-nth 10000 --genome "$ROOT/examples/$GENOME.bin" \
   ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -a sim.log
+status=${PIPESTATUS[0]}
+# A SIGKILL to the whole process group (e.g. an agent's session being torn down)
+# never reaches this line; tools/generate_overview.py --run also flags a stale sim.log.
+echo "SIM STOPPED $(date '+%F %T') exit status $status" | tee -a sim.log
+exit "$status"
