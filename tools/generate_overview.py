@@ -1107,16 +1107,18 @@ def _cell_rgb(name):
 
 
 def _draw_consensus(ax, cons: dict, min_share=0.2):
-    """Cells with opacity = share of the family that plans them; hatched when
-    plants mostly only attempted the cell without ever holding it."""
+    """Cells in their legend colour, sized by the share of the family that plans
+    them (a full tile = every member); hatched when plants mostly only
+    attempted the cell without ever holding it."""
     from matplotlib.patches import Rectangle
     shown = {off: v for off, v in cons.items() if v[1] >= min_share}
     pts = [(0, 0)] + list(shown)
     ax.add_patch(Rectangle((-0.45, -0.45), 0.9, 0.9, facecolor=_cell_rgb("Primary"),
                            edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
     for (dx, dy), (name, share, held) in shown.items():
-        ax.add_patch(Rectangle((dx - 0.45, dy - 0.45), 0.9, 0.9, facecolor=_cell_rgb(name),
-                               alpha=0.25 + 0.75 * share, linewidth=0.8,
+        side = 0.9 * max(np.sqrt(share), 0.35)  # area tracks share
+        ax.add_patch(Rectangle((dx - side / 2, dy - side / 2), side, side, facecolor=_cell_rgb(name),
+                               linewidth=0.8,
                                edgecolor="white" if held < 0.5 else (0.3, 0.3, 0.3),
                                hatch="///" if held < 0.5 else None))
     _frame_cells(ax, pts)
@@ -1183,7 +1185,7 @@ def plot_plan_gallery(species_fams, plans, palette, img_dir, per_species=4) -> s
                 s.set_color(palette[sp] if c == 0 else "#444444")
     _cell_legend(fig, used)
     fig.suptitle("Body plan families per species (cells each plant held or tried to place; "
-                 "opacity = share of the family)", fontsize=10)
+                 "smaller cell = planned by fewer of the family)", fontsize=10)
     plt.tight_layout(rect=(0, 0.03, 1, 0.97))
     fig.savefig(os.path.join(img_dir, "species_bodies.png"), dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -1531,8 +1533,9 @@ def main():
                f"spot during the {total_ticks:,}-tick replay (plants watched for at least "
                f"{args.min_observed} ticks). Plans are grouped into families by Jaccard "
                f"distance (cut at {args.plan_threshold:g}), so plants that are mid-regrowth or "
-               f"still extending a spine join the family they are building towards. Opacity "
-               f"is the share of the family whose plan has the cell; hatched cells were mostly "
+               f"still extending a spine join the family they are building towards. Cells "
+               f"keep their legend colour and shrink with the share of the family whose plan "
+               f"has them (a full tile = every member); hatched cells were mostly "
                f"attempted but never held. *Growing* = the plan still gained new cells in the "
                f"last quarter of the time the plant was watched.")
             md()
