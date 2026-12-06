@@ -106,6 +106,60 @@ py::array frame_array(const std::shared_ptr<const Frame>& f, const std::vector<T
     return std::move(arr);
 }
 
+py::dict action_dict(const QueuedAction& a) {
+    static const char* kTypes[] = {"PlaceCell", "RemoveCell", "ToggleCell", "LaunchSeed"};
+    py::dict d;
+    d["type"] = kTypes[static_cast<int>(a.type)];
+    if (a.type == ActionType::LaunchSeed && a.seed_params) {
+        const auto& sp = *a.seed_params;
+        d["recomb_method"] = static_cast<int>(sp.recomb_method);
+        d["energy"] = sp.energy;
+        d["water"] = sp.water;
+        d["nutrients"] = sp.nutrients;
+        d["launch_power"] = sp.launch_power;
+        d["dx"] = sp.dx;
+        d["dy"] = sp.dy;
+        d["placement_mode"] = static_cast<int>(sp.placement_mode);
+    } else {
+        d["position"] = py::make_tuple(a.position.x, a.position.y);
+        if (a.type == ActionType::PlaceCell) d["cell_type"] = static_cast<int>(a.cell_type);
+        if (a.type == ActionType::ToggleCell) d["enabled"] = a.toggle_state;
+    }
+    return d;
+}
+
+py::dict trace_dict(const ExecutionTrace& t) {
+    py::dict d;
+    d["start_ip"] = t.start_ip;
+    d["end_ip"] = t.end_ip;
+    d["halted"] = t.halted;
+    d["hit_instruction_limit"] = t.hit_instruction_limit;
+    d["hit_oob_memory"] = t.hit_oob_memory;
+    d["oob_count"] = t.oob_count;
+    py::list actions;
+    for (const auto& a : t.actions) actions.append(action_dict(a));
+    d["actions"] = actions;
+    py::list steps;
+    for (const auto& step : t.steps) {
+        py::dict s;
+        s["ip"] = step.ip;
+        s["opcode"] = step.opcode;
+        s["next_ip"] = step.next_ip;
+        s["args"] = py::bytes(reinterpret_cast<const char*>(step.args.data()), step.args.size());
+        py::list reads;
+        for (const auto& r : step.reads) reads.append(py::make_tuple(r.addr, r.value));
+        s["reads"] = reads;
+        py::list writes;
+        for (const auto& w : step.writes) writes.append(py::make_tuple(w.addr, w.old_value, w.new_value));
+        s["writes"] = writes;
+        s["action"] = step.action < 0 ? py::object(py::none()) : py::object(py::int_(step.action));
+        s["oob"] = step.oob;
+        steps.append(s);
+    }
+    d["steps"] = steps;
+    return d;
+}
+
 py::object plant_snapshot(const PlantSnapshot& s) {
     py::dict d;
     d["id"] = s.id;
@@ -296,21 +350,12 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("last_trace", [](const Brain& b) -> py::object {
             const auto& trace = b.last_trace();
             if (!trace.has_value()) return py::none();
-            // Return as dict for simplicity
-            py::dict d;
-            d["hit_instruction_limit"] = trace->hit_instruction_limit;
-            d["hit_oob_memory"] = trace->hit_oob_memory;
-            d["oob_count"] = trace->oob_count;
-            py::list steps;
-            for (const auto& step : trace->steps) {
-                py::dict s;
-                s["ip"] = step.ip;
-                s["opcode"] = step.opcode;
-                steps.append(s);
-            }
-            d["steps"] = steps;
-            return d;
-        })
+            return trace_dict(*trace);
+        }, "Dict describing the last execute_tick while tracing was enabled "
+           "(steps with args, reads, writes, next_ip and queued action; "
+           "start_ip, end_ip, halted, actions, limit and OOB flags), or None")
+        .def("last_skipped_instructions", &Brain::last_skipped_instructions)
+        .def("last_register", &Brain::last_register)
         .def("enable_coverage", &Brain::enable_coverage, py::arg("enable") = true,
              "Count code fetches per memory address (opcodes and their arguments) "
              "from now on. Observation only.")

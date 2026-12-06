@@ -45,7 +45,11 @@ void Brain::randomize_range(uint16_t start, uint16_t length, Rng& rng) {
     uint64_t bits = 0;
     for (uint16_t i = 0; i < length && (start + i) < memory_.size(); ++i) {
         if (i % 8 == 0) bits = rng();
-        memory_[start + i] = static_cast<uint8_t>(bits >> (8 * (i % 8)));
+        const auto value = static_cast<uint8_t>(bits >> (8 * (i % 8)));
+        if (trace_step_) {
+            trace_step_->writes.push_back({static_cast<uint16_t>(start + i), memory_[start + i], value});
+        }
+        memory_[start + i] = value;
     }
 }
 
@@ -87,9 +91,11 @@ uint16_t Brain::pop_stack() {
     return addr;
 }
 
+template <bool Trace>
 uint8_t Brain::read_arg() {
     if (!coverage_.empty() && ip_ < coverage_.size()) ++coverage_[ip_];
     uint8_t val = read(ip_);
+    if constexpr (Trace) trace_step_->args.push_back(val);
     ++ip_;
     if (ip_ >= memory_.size()) {
         ip_ = 0;  // Wrap around
@@ -97,38 +103,28 @@ uint8_t Brain::read_arg() {
     return val;
 }
 
+template <bool Trace>
 uint16_t Brain::read_arg16() {
-    uint8_t low = read_arg();
-    uint8_t high = read_arg();
+    uint8_t low = read_arg<Trace>();
+    uint8_t high = read_arg<Trace>();
     return static_cast<uint16_t>(low) | (static_cast<uint16_t>(high) << 8);
 }
 
+template <bool Trace>
 int8_t Brain::read_arg_signed() {
-    return static_cast<int8_t>(read_arg());
+    return static_cast<int8_t>(read_arg<Trace>());
 }
 
+template <bool Trace>
 int8_t Brain::read_offset_arg() {
-    int8_t val = static_cast<int8_t>(read_arg());
+    int8_t val = static_cast<int8_t>(read_arg<Trace>());
     return std::clamp(val, static_cast<int8_t>(-31), static_cast<int8_t>(31));
 }
 
-std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, Rng& rng) {
+template <bool Trace>
+uint32_t Brain::run_instructions(Plant& plant, const World& world, Rng& rng,
+                                 std::vector<QueuedAction>& actions) {
     const auto& cfg = get_config();
-    std::vector<QueuedAction> actions;
-
-    // Clear mate search state from previous tick
-    mate_search_.criteria.clear();
-    mate_search_.max_distance = 0.0f;
-    mate_search_.selected_mate_id = 0;
-
-    call_stack_.clear();
-    halted_ = false;
-    oob_count_ = 0;
-
-    if (trace_enabled_) {
-        last_trace_ = ExecutionTrace{};
-    }
-
     uint32_t instruction_count = 0;
     const uint32_t limit = cfg.max_instructions_per_tick;
     last_skipped_ = 0;
@@ -149,7 +145,7 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
         generation = 1;
     }
     // Tracing records every step, so it runs without skipping
-    bool may_skip = !trace_enabled_;
+    bool may_skip = !Trace;
 
     while (!halted_ && instruction_count < limit) {
         if (may_skip && ip_ < visits.size()) {
@@ -172,7 +168,16 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
         const size_t actions_before = actions.size();
         const size_t criteria_before = mate_search_.criteria.size();
         const uint32_t oob_before = oob_count_;
-        if (!execute_instruction(plant, world, rng, actions)) {
+        const bool more = execute_instruction<Trace>(plant, world, rng, actions);
+        if constexpr (Trace) {
+            trace_step_->next_ip = ip_;
+            trace_step_->oob = static_cast<uint16_t>(oob_count_ - oob_before);
+            if (actions.size() != actions_before) {
+                trace_step_->action = static_cast<int32_t>(actions_before);
+            }
+            trace_step_ = nullptr;
+        }
+        if (!more) {
             break;
         }
         if (actions.size() != actions_before || mate_search_.criteria.size() != criteria_before ||
@@ -180,6 +185,36 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
             ++effects_;
         }
         ++instruction_count;
+    }
+    return instruction_count;
+}
+
+std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, Rng& rng) {
+    const auto& cfg = get_config();
+    std::vector<QueuedAction> actions;
+
+    // Clear mate search state from previous tick
+    mate_search_.criteria.clear();
+    mate_search_.max_distance = 0.0f;
+    mate_search_.selected_mate_id = 0;
+
+    call_stack_.clear();
+    halted_ = false;
+    oob_count_ = 0;
+
+    if (trace_enabled_) {
+        last_trace_ = ExecutionTrace{};
+        last_trace_->start_ip = ip_;
+    }
+
+    const uint32_t instruction_count = trace_enabled_
+        ? run_instructions<true>(plant, world, rng, actions)
+        : run_instructions<false>(plant, world, rng, actions);
+
+    if (trace_enabled_ && last_trace_) {
+        last_trace_->end_ip = ip_;
+        last_trace_->halted = halted_;
+        last_trace_->actions = actions;
     }
 
     // Apply penalties
@@ -203,34 +238,41 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
     return actions;
 }
 
+template <bool Trace>
 bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std::vector<QueuedAction>& actions) {
     const auto& cfg = get_config();
 
     // Fetch and decode
     uint16_t start_ip = ip_;
-    uint8_t raw_opcode = read_arg();
+    uint8_t raw_opcode = read_arg();  // before the step exists
     uint8_t opcode = raw_opcode % NUM_OPCODES;
 
-    if (trace_enabled_ && last_trace_) {
+    if constexpr (Trace) {
         ExecutionStep step;
         step.ip = start_ip;
         step.opcode = opcode;
-        last_trace_->steps.push_back(step);
+        last_trace_->steps.push_back(std::move(step));
+        trace_step_ = &last_trace_->steps.back();
     }
 
     // Helper to check memory bounds and track OOB
     // Resolves register addressing before access.
     auto safe_read = [this](uint16_t addr) -> uint8_t {
         addr = resolve_address(addr);
+        const uint8_t value = addr < memory_.size() ? memory_[addr] : 0;
+        if constexpr (Trace) trace_step_->reads.push_back({addr, value});
         if (addr >= memory_.size()) {
             ++oob_count_;
             return 0;
         }
-        return memory_[addr];
+        return value;
     };
 
     auto safe_write = [this](uint16_t addr, uint8_t val) {
         addr = resolve_address(addr);
+        if constexpr (Trace) {
+            trace_step_->writes.push_back({addr, addr < memory_.size() ? memory_[addr] : uint8_t{0}, val});
+        }
         if (addr >= memory_.size()) {
             ++oob_count_;
             return;
@@ -251,13 +293,13 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             return false;
 
         case OP_JUMP: {
-            uint16_t addr = read_arg16();
+            uint16_t addr = read_arg16<Trace>();
             ip_ = addr % memory_.size();
             break;
         }
 
         case OP_JUMP_REL: {
-            int8_t offset = read_arg_signed();
+            int8_t offset = read_arg_signed<Trace>();
             int32_t new_ip = static_cast<int32_t>(ip_) + offset;
             while (new_ip < 0) new_ip += memory_.size();
             ip_ = static_cast<uint16_t>(new_ip % memory_.size());
@@ -265,8 +307,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_JUMP_IF_ZERO: {
-            uint16_t test_addr = read_arg16();
-            uint16_t jump_addr = read_arg16();
+            uint16_t test_addr = read_arg16<Trace>();
+            uint16_t jump_addr = read_arg16<Trace>();
             if (safe_read(test_addr) == 0) {
                 ip_ = jump_addr % memory_.size();
             }
@@ -274,9 +316,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_JUMP_IF_NEQ: {
-            uint16_t test_addr = read_arg16();
-            uint8_t compare_val = read_arg();
-            uint16_t jump_addr = read_arg16();
+            uint16_t test_addr = read_arg16<Trace>();
+            uint8_t compare_val = read_arg<Trace>();
+            uint16_t jump_addr = read_arg16<Trace>();
             if (safe_read(test_addr) != compare_val) {
                 ip_ = jump_addr % memory_.size();
             }
@@ -284,7 +326,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_CALL: {
-            uint16_t addr = read_arg16();
+            uint16_t addr = read_arg16<Trace>();
             push_stack(ip_);
             ip_ = addr % memory_.size();
             break;
@@ -296,9 +338,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_JUMP_GT: {
-            uint16_t a_addr = read_arg16();
-            uint16_t b_addr = read_arg16();
-            uint16_t jump_addr = read_arg16();
+            uint16_t a_addr = read_arg16<Trace>();
+            uint16_t b_addr = read_arg16<Trace>();
+            uint16_t jump_addr = read_arg16<Trace>();
             if (safe_read(a_addr) > safe_read(b_addr)) {
                 ip_ = jump_addr % memory_.size();
             }
@@ -306,9 +348,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_JUMP_EQ: {
-            uint16_t a_addr = read_arg16();
-            uint16_t b_addr = read_arg16();
-            uint16_t jump_addr = read_arg16();
+            uint16_t a_addr = read_arg16<Trace>();
+            uint16_t b_addr = read_arg16<Trace>();
+            uint16_t jump_addr = read_arg16<Trace>();
             if (safe_read(a_addr) == safe_read(b_addr)) {
                 ip_ = jump_addr % memory_.size();
             }
@@ -316,9 +358,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_JUMP_LT: {
-            uint16_t a_addr = read_arg16();
-            uint16_t b_addr = read_arg16();
-            uint16_t jump_addr = read_arg16();
+            uint16_t a_addr = read_arg16<Trace>();
+            uint16_t b_addr = read_arg16<Trace>();
+            uint16_t jump_addr = read_arg16<Trace>();
             if (safe_read(a_addr) < safe_read(b_addr)) {
                 ip_ = jump_addr % memory_.size();
             }
@@ -327,127 +369,127 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         // Memory Operations
         case OP_LOAD_IMM: {
-            uint16_t addr = read_arg16();
-            uint8_t val = read_arg();
+            uint16_t addr = read_arg16<Trace>();
+            uint8_t val = read_arg<Trace>();
             safe_write(addr, val);
             break;
         }
 
         case OP_COPY: {
-            uint16_t dest = read_arg16();
-            uint16_t src = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t src = read_arg16<Trace>();
             safe_write(dest, safe_read(src));
             break;
         }
 
         case OP_ADD: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) + safe_read(b));
             break;
         }
 
         case OP_SUB: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) - safe_read(b));
             break;
         }
 
         case OP_MUL: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) * safe_read(b));
             break;
         }
 
         case OP_DIV: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             uint8_t divisor = safe_read(b);
             safe_write(dest, divisor == 0 ? 0 : safe_read(a) / divisor);
             break;
         }
 
         case OP_MOD: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             uint8_t divisor = safe_read(b);
             safe_write(dest, divisor == 0 ? 0 : safe_read(a) % divisor);
             break;
         }
 
         case OP_AND: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) & safe_read(b));
             break;
         }
 
         case OP_OR: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) | safe_read(b));
             break;
         }
 
         case OP_XOR: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) ^ safe_read(b));
             break;
         }
 
         case OP_NOT: {
-            uint16_t dest = read_arg16();
-            uint16_t src = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t src = read_arg16<Trace>();
             safe_write(dest, ~safe_read(src));
             break;
         }
 
         case OP_SHL: {
-            uint16_t dest = read_arg16();
-            uint16_t src = read_arg16();
-            uint8_t amount = read_arg();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t src = read_arg16<Trace>();
+            uint8_t amount = read_arg<Trace>();
             safe_write(dest, safe_read(src) << (amount & 7));
             break;
         }
 
         case OP_SHR: {
-            uint16_t dest = read_arg16();
-            uint16_t src = read_arg16();
-            uint8_t amount = read_arg();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t src = read_arg16<Trace>();
+            uint8_t amount = read_arg<Trace>();
             safe_write(dest, safe_read(src) >> (amount & 7));
             break;
         }
 
         case OP_CMP_LT: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) < safe_read(b) ? 1 : 0);
             break;
         }
 
         case OP_CMP_EQ: {
-            uint16_t dest = read_arg16();
-            uint16_t a = read_arg16();
-            uint16_t b = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t a = read_arg16<Trace>();
+            uint16_t b = read_arg16<Trace>();
             safe_write(dest, safe_read(a) == safe_read(b) ? 1 : 0);
             break;
         }
 
         case OP_LOAD_IND: {
-            uint16_t dest = read_arg16();
-            uint16_t addr_ptr = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
+            uint16_t addr_ptr = read_arg16<Trace>();
             uint16_t indirect_addr = safe_read(addr_ptr) |
                                      (static_cast<uint16_t>(safe_read(addr_ptr + 1)) << 8);
             safe_write(dest, safe_read(indirect_addr));
@@ -455,8 +497,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_STORE_IND: {
-            uint16_t addr_ptr = read_arg16();
-            uint16_t src = read_arg16();
+            uint16_t addr_ptr = read_arg16<Trace>();
+            uint16_t src = read_arg16<Trace>();
             uint16_t indirect_addr = safe_read(addr_ptr) |
                                      (static_cast<uint16_t>(safe_read(addr_ptr + 1)) << 8);
             safe_write(indirect_addr, safe_read(src));
@@ -464,17 +506,17 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_RANDOMIZE: {
-            uint16_t start = read_arg16();
-            uint8_t length = read_arg();
+            uint16_t start = read_arg16<Trace>();
+            uint8_t length = read_arg<Trace>();
             randomize_range(start, length, rng);
             break;
         }
 
         // World Sensing
         case OP_SENSE_WATER: {
-            uint16_t dest = read_arg16();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint16_t dest = read_arg16<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -487,9 +529,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_NUTRIENTS: {
-            uint16_t dest = read_arg16();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint16_t dest = read_arg16<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -502,16 +544,16 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_LIGHT: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(world.current_light_multiplier() * 255);
             safe_write(dest, value);
             break;
         }
 
         case OP_SENSE_CELL: {
-            uint16_t dest = read_arg16();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint16_t dest = read_arg16<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = static_cast<uint8_t>(CellType::Empty);
@@ -526,9 +568,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_FIRE: {
-            uint16_t dest = read_arg16();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint16_t dest = read_arg16<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -540,9 +582,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_OWNED: {
-            uint16_t dest = read_arg16();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint16_t dest = read_arg16<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -554,7 +596,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_SELF_ENERGY: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(std::min(255.0f,
                 plant.resources().energy * cfg.resource_sense_scale));
             safe_write(dest, value);
@@ -562,7 +604,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_SELF_WATER: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(std::min(255.0f,
                 plant.resources().water * cfg.resource_sense_scale));
             safe_write(dest, value);
@@ -570,7 +612,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_SELF_NUTRIENTS: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(std::min(255.0f,
                 plant.resources().nutrients * cfg.resource_sense_scale));
             safe_write(dest, value);
@@ -578,21 +620,21 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_SENSE_CELL_COUNT: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(std::min(255UL, plant.cell_count()));
             safe_write(dest, value);
             break;
         }
 
         case OP_SENSE_AGE: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(std::min(255UL, plant.age() / 100));
             safe_write(dest, value);
             break;
         }
 
         case OP_SENSE_SEASON: {
-            uint16_t dest = read_arg16();
+            uint16_t dest = read_arg16<Trace>();
             uint8_t value = static_cast<uint8_t>(world.current_season_index());
             safe_write(dest, value);
             break;
@@ -600,9 +642,9 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         // Plant Actions
         case OP_PLACE_CELL: {
-            uint8_t type_byte = read_arg();
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            uint8_t type_byte = read_arg<Trace>();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
 
             CellType type = static_cast<CellType>(type_byte % 14);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
@@ -617,16 +659,16 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_ROTATE_CELL: {
             // Orientation removed — read and discard 3 args (NOP)
-            read_arg_signed();
-            read_arg_signed();
-            read_arg_signed();
+            read_arg_signed<Trace>();
+            read_arg_signed<Trace>();
+            read_arg_signed<Trace>();
             break;
         }
 
         case OP_TOGGLE_CELL: {
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
-            uint8_t enabled = read_arg();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
+            uint8_t enabled = read_arg<Trace>();
 
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
@@ -639,8 +681,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_REMOVE_CELL: {
-            int8_t dx = read_offset_arg();
-            int8_t dy = read_offset_arg();
+            int8_t dx = read_offset_arg<Trace>();
+            int8_t dy = read_offset_arg<Trace>();
 
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
@@ -653,66 +695,66 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         // Reproduction — each MATE_BY_* opcode adds one criterion and updates max_distance
         case OP_MATE_BY_SIZE: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_SIZE, magnitude});
             break;
         }
 
         case OP_MATE_BY_AGE: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_AGE, magnitude});
             break;
         }
 
         case OP_MATE_BY_ENERGY: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_ENERGY, magnitude});
             break;
         }
 
         case OP_MATE_BY_WATER: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_WATER, magnitude});
             break;
         }
 
         case OP_MATE_BY_NUTRIENTS: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_NUTRIENTS, magnitude});
             break;
         }
 
         case OP_MATE_BY_DISTANCE: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_DISTANCE, magnitude});
             break;
         }
 
         case OP_MATE_BY_DIFFERENCE: {
-            uint8_t max_dist = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_DIFFERENCE, magnitude});
             break;
         }
 
         case OP_MATE_BY_CELL_COUNT: {
-            uint8_t max_dist  = read_arg();
-            uint8_t cell_type = read_arg();
-            uint8_t target    = read_arg();
-            uint8_t magnitude = read_arg();
+            uint8_t max_dist  = read_arg<Trace>();
+            uint8_t cell_type = read_arg<Trace>();
+            uint8_t target    = read_arg<Trace>();
+            uint8_t magnitude = read_arg<Trace>();
             mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
             mate_search_.criteria.push_back({MATE_CRIT_CELL_COUNT, magnitude, cell_type, target});
             break;
@@ -720,14 +762,14 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_LAUNCH_SEED: {
             // Read fixed 8-byte parameter block
-            uint8_t recomb = read_arg();
-            uint8_t energy = read_arg();
-            uint8_t water = read_arg();
-            uint8_t nutrients = read_arg();
-            uint8_t power = read_arg();
-            int8_t dx = read_arg_signed();
-            int8_t dy = read_arg_signed();
-            uint8_t placement = read_arg();
+            uint8_t recomb = read_arg<Trace>();
+            uint8_t energy = read_arg<Trace>();
+            uint8_t water = read_arg<Trace>();
+            uint8_t nutrients = read_arg<Trace>();
+            uint8_t power = read_arg<Trace>();
+            int8_t dx = read_arg_signed<Trace>();
+            int8_t dy = read_arg_signed<Trace>();
+            uint8_t placement = read_arg<Trace>();
 
             QueuedAction action;
             action.type = ActionType::LaunchSeed;

@@ -154,6 +154,22 @@ pytest tests/python/test_integration.py -v   # Integration tests only
 
 ## Tools
 
+### Brain Probe
+
+Characterizes what a plant's brain actually executes and changes, by running it
+in the C++ VM with full tracing: a species census of a save, then per-tick
+execution, the live code with execution counts, branch outcomes and the values
+each instruction read and wrote, memory touched (including self-modifying code
+and state carried between ticks), and every queued action with its outcome.
+
+```bash
+python tools/brain_probe.py species runs/<run>                   # what lives there
+python tools/brain_probe.py probe runs/<run> --species 1 --ticks 50
+python tools/brain_probe.py probe runs/<run> --plant 123456 --until-cycle --ticks 2000 --isolate 30
+python tools/brain_probe.py probe --genome examples/reproducer.asm --json
+python tools/brain_probe.py disasm runs/<run> --plant 123456
+```
+
 ### Brain Assembler
 
 Converts human-readable assembly into 1024-byte brain bytecodes. Supports labels, `.define`, `.org`, `.db`, and `.fill` directives.
@@ -384,9 +400,11 @@ src/python/plantbraingrid/
   main.py           CLI entry point
   visualization.py  raylib renderer
   brain_viewer.py   Hex dump and disassembler (pure Python)
+  brain_probe.py    Traced brain execution reports (tools/brain_probe.py)
 
 tools/
   brain_assembler.py      .asm → bytecode
+  brain_probe.py          What a plant's brain executes and changes
   genome_analyzer.py      Genome statistics
   run_logged.py           Logged simulation runner (→ Parquet)
   generate_overview.py    Markdown report from logs

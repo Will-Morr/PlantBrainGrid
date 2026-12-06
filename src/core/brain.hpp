@@ -40,15 +40,37 @@ struct QueuedAction {
     std::optional<SeedParams> seed_params;
 };
 
-// Execution trace for visualization
+// Execution trace for debugging, visualization and reverse engineering.
+// Recorded only while tracing is enabled; addresses are after register
+// resolution (0-7 are the registers; >= memory size is out of bounds).
+struct MemRead {
+    uint16_t addr;
+    uint8_t value;
+};
+
+struct MemWrite {
+    uint16_t addr;
+    uint8_t old_value;
+    uint8_t new_value;
+};
+
 struct ExecutionStep {
     uint16_t ip;
-    uint8_t opcode;
-    std::vector<uint8_t> args;
+    uint8_t opcode;               // decoded (raw byte % NUM_OPCODES)
+    uint16_t next_ip = 0;         // ip after the instruction (jump target if taken)
+    std::vector<uint8_t> args;    // argument bytes as read when executed
+    std::vector<MemRead> reads;   // data reads (operand fetches excluded)
+    std::vector<MemWrite> writes; // data writes, including unchanged values
+    int32_t action = -1;          // index into ExecutionTrace::actions, or -1
+    uint16_t oob = 0;             // out-of-bounds accesses by this step
 };
 
 struct ExecutionTrace {
     std::vector<ExecutionStep> steps;
+    std::vector<QueuedAction> actions;  // everything the tick queued, in order
+    uint16_t start_ip = 0;
+    uint16_t end_ip = 0;
+    bool halted = false;
     bool hit_instruction_limit = false;
     bool hit_oob_memory = false;
     uint32_t oob_count = 0;
@@ -164,18 +186,30 @@ private:
     // Last-referenced register index (for register addressing mode)
     uint8_t last_register_ = 0;
 
+    // Step being recorded while tracing (null otherwise)
+    ExecutionStep* trace_step_ = nullptr;
+
     // Resolve a 16-bit address: if MSB set, redirect to registers
     uint16_t resolve_address(uint16_t addr);
 
-    // Execute a single instruction, returns true if should continue
+    // Run instructions until HALT or the limit; returns the count executed
+    // (including skipped ones)
+    template <bool Trace>
+    uint32_t run_instructions(Plant& plant, const World& world, Rng& rng,
+                              std::vector<QueuedAction>& actions);
+
+    // Execute a single instruction, returns true if should continue. The
+    // Trace instantiation records into trace_step_; the other has no tracing
+    // code at all, so tracing costs nothing when off.
+    template <bool Trace>
     bool execute_instruction(Plant& plant, const World& world, Rng& rng, std::vector<QueuedAction>& actions);
 
     // Read argument bytes from memory (advances ip)
-    uint8_t read_arg();
-    uint16_t read_arg16();
-    int8_t read_arg_signed();
+    template <bool Trace = false> uint8_t read_arg();
+    template <bool Trace = false> uint16_t read_arg16();
+    template <bool Trace = false> int8_t read_arg_signed();
     // Read a spatial offset arg: two's complement byte clamped to -31..+31.
-    int8_t read_offset_arg();
+    template <bool Trace = false> int8_t read_offset_arg();
 };
 
 }  // namespace pbg

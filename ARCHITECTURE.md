@@ -84,7 +84,7 @@ Brain
 ├── memory: vector<uint8_t>     // Default 1024 bytes
 ├── ip: uint16_t                // Instruction pointer
 ├── halted: bool                // Stop execution this tick
-├── execution_history: optional<ExecutionTrace>  // For visualization
+├── execution_history: optional<ExecutionTrace>  // While tracing: each step's args, reads, writes, next ip, action
 ```
 
 **Execution Model:**
@@ -321,6 +321,7 @@ PlantBrainGrid/
 │       ├── visualization.py    # raylib rendering
 │       ├── ui.py               # UI controls
 │       ├── brain_viewer.py     # Brain execution visualizer
+│       ├── brain_probe.py      # Traced execution reports (what a brain runs and changes)
 │       └── main.py             # Entry point
 │
 ├── tests/
@@ -340,6 +341,7 @@ PlantBrainGrid/
 │
 ├── tools/
 │   ├── brain_assembler.py      # Human-readable -> bytecode
+│   ├── brain_probe.py          # CLI for plantbraingrid.brain_probe
 │   └── genome_analyzer.py      # Analyze evolved genomes
 │
 └── examples/

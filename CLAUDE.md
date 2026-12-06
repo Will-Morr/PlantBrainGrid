@@ -59,6 +59,34 @@ Python list of every plant. Use `sim.plant_count()`,
 `sim.plants_in_rect(x0, y0, x1, y1)`, `sim.find_plant(id)` and
 `world.view(x, y, w, h)` (NumPy arrays of a grid rectangle) instead.
 
+## Reverse engineering brains
+
+Use `tools/brain_probe.py` (also `python -m plantbraingrid.brain_probe`)
+rather than writing tracing scripts. It runs real plants in the C++ VM with
+full tracing, so its output is ground truth:
+
+```bash
+source venv/bin/activate
+tools/brain_probe.py species runs/<run>              # species census of the newest save
+tools/brain_probe.py probe runs/<run>                # trace the most common species, 20 ticks
+tools/brain_probe.py probe runs/<run> --species 3 --until-cycle --ticks 2000 --isolate 30
+tools/brain_probe.py probe runs/<run> --plant ID --json      # structured; --steps for every step
+tools/brain_probe.py probe --genome examples/reproducer.asm  # or a .bin, hex:..., random:SEED
+tools/brain_probe.py disasm runs/<run> --plant ID --from 0x40
+```
+
+A probe reports per-tick execution (instructions, start/end IP, HALT or
+limit, OOB, idle tail), the live code only (execution counts, branch
+outcomes, values read and written), control flow edges, every memory address
+touched (register / data / CODE = self-modifying, state carried between
+ticks), the net memory diff, and every queued action with its outcome.
+Evolved brains often HALT after a few instructions and crawl through memory
+over many ticks; the report estimates the ticks per pass, and
+`--until-cycle` with `--isolate R` (drop plants more than R tiles away, so
+ticks are cheap) covers a whole pass. In Python, `Brain.enable_tracing(True)`
+then `last_trace()` gives the same per-step data (args, reads, writes,
+next_ip, action) for one tick.
+
 ## Testing the viewer
 
 Never open viewer windows on the user's desktop. Run them on a virtual display

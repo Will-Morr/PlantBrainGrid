@@ -97,6 +97,7 @@ def decode_instruction(mem: bytes, ip: int) -> Optional[Tuple[str, List[int], in
     """Decode one instruction at ip.
 
     Returns (mnemonic, args, next_ip) or None if ip is out of bounds.
+    next_ip may be past the end of memory when operands wrapped around.
     """
     size = len(mem)
     if ip >= size:
@@ -108,16 +109,15 @@ def decode_instruction(mem: bytes, ip: int) -> Optional[Tuple[str, List[int], in
 
     info = OPCODES.get(opcode)
     if info is None:
-        return (f"UNK(0x{opcode:02X})", [], ip)
+        # Undefined opcodes execute as no-ops
+        return (f"nop(0x{opcode:02X})", [], ip)
 
     name, arg_bytes = info
     args = []
     for _ in range(arg_bytes):
-        if ip >= size:
-            args.append(0)
-        else:
-            args.append(mem[ip])
-            ip += 1
+        # Operands past the end of memory wrap to address 0, as in the VM
+        args.append(mem[ip % size])
+        ip += 1
 
     return (name, args, ip)
 
@@ -141,7 +141,7 @@ def _fmt_addr(addr: int) -> str:
 
 def format_instruction(name: str, args: List[int]) -> str:
     """Format an instruction into a human-readable string."""
-    if name in ("NOP", "HALT", "RET"):
+    if name in ("NOP", "HALT", "RET") or not args:
         return name
 
     if name == "JUMP":
@@ -295,7 +295,7 @@ def disassemble(mem: bytes, start: int = 0, max_instructions: int = 50) -> str:
             break
 
         name, args, next_ip = result
-        instr_bytes = mem[ip:next_ip]
+        instr_bytes = bytes(mem[i % len(mem)] for i in range(ip, next_ip))
         bytes_str = " ".join(f"{b:02X}" for b in instr_bytes)
         formatted = format_instruction(name, args)
 
@@ -376,7 +376,7 @@ class BrainViewer:
 
         for i, step in enumerate(trace.steps[:50]):
             opcode = step.opcode % NUM_OPCODES
-            info = OPCODES.get(opcode, (f"UNK(0x{opcode:02X})", 0))
+            info = OPCODES.get(opcode, (f"nop(0x{opcode:02X})", 0))
             lines.append(f"  {i:3d}  0x{step.ip:04X}: {info[0]}")
 
         if len(trace.steps) > 50:

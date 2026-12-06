@@ -806,3 +806,78 @@ TEST_CASE("Loop skipping never changes what a brain does (many random genomes)",
           "[.][slow][brain][loops]") {
     check_random_genomes_loop_skipping(2024, 3000);
 }
+
+// ─── Tracing ────────────────────────────────────────────────────────────────
+
+TEST_CASE("A trace records each step's operands, data accesses and actions", "[brain][trace]") {
+    // [P+100] = 7; COPY r3 <- [P+100]; JUMP_IF_ZERO r3 (not taken);
+    // PLACE_CELL SmallLeaf (+1,0); HALT
+    const uint8_t reg3[2] = {0x03, 0x80};  // MSB set: register 3
+    auto g = program({OP_LOAD_IMM, P + 100, 0, 7,
+                      OP_COPY, reg3[0], reg3[1], P + 100, 0,
+                      OP_JUMP_IF_ZERO, reg3[0], reg3[1], 0, 0,
+                      OP_PLACE_CELL, static_cast<uint8_t>(CellType::SmallLeaf), 1, 0,
+                      OP_HALT});
+    Plant plant = make_test_plant(g);
+    plant.brain().enable_tracing(true);
+    Rng rng(1);
+    auto actions = plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+
+    const auto& t = plant.brain().last_trace();
+    REQUIRE(t.has_value());
+    REQUIRE(t->start_ip == P);
+    REQUIRE(t->halted);
+    REQUIRE(t->end_ip == P + 19);
+    REQUIRE(t->steps.size() == 5);
+
+    const auto& load = t->steps[0];
+    REQUIRE(load.opcode == OP_LOAD_IMM);
+    REQUIRE(load.args == std::vector<uint8_t>{P + 100, 0, 7});
+    REQUIRE(load.next_ip == P + 4);
+    REQUIRE(load.reads.empty());
+    REQUIRE(load.writes.size() == 1);
+    REQUIRE(load.writes[0].addr == P + 100);
+    REQUIRE(load.writes[0].old_value == 0);
+    REQUIRE(load.writes[0].new_value == 7);
+
+    const auto& copy = t->steps[1];
+    REQUIRE(copy.reads.size() == 1);
+    REQUIRE(copy.reads[0].addr == P + 100);
+    REQUIRE(copy.reads[0].value == 7);
+    REQUIRE(copy.writes.size() == 1);
+    REQUIRE(copy.writes[0].addr == 3);  // register resolved
+    REQUIRE(copy.writes[0].new_value == 7);
+
+    const auto& jz = t->steps[2];
+    REQUIRE(jz.next_ip == P + 14);  // fell through
+    REQUIRE(jz.action == -1);
+
+    const auto& place = t->steps[3];
+    REQUIRE(place.action == 0);
+    REQUIRE(t->actions.size() == 1);
+    REQUIRE(t->actions[0].type == ActionType::PlaceCell);
+    REQUIRE(t->actions[0].position == GridCoord{51, 50});
+    REQUIRE(actions.size() == 1);
+}
+
+TEST_CASE("A trace records out-of-bounds and RANDOMIZE writes", "[brain][trace]") {
+    // COPY [0x7000] <- [P]  (OOB write); RANDOMIZE [P+200], 3; HALT
+    auto g = program({OP_COPY, 0x00, 0x70, P, 0,
+                      OP_RANDOMIZE, P + 200, 0, 3,
+                      OP_HALT});
+    Plant plant = make_test_plant(g);
+    plant.brain().enable_tracing(true);
+    Rng rng(1);
+    plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+
+    const auto& t = plant.brain().last_trace();
+    REQUIRE(t->steps[0].oob == 1);
+    REQUIRE(t->steps[0].writes.size() == 1);
+    REQUIRE(t->steps[0].writes[0].addr == 0x7000);
+    const auto& rnd = t->steps[1];
+    REQUIRE(rnd.writes.size() == 3);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(rnd.writes[i].addr == P + 200 + i);
+        REQUIRE(rnd.writes[i].new_value == plant.brain().read(P + 200 + i));
+    }
+}
