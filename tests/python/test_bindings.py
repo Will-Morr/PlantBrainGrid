@@ -402,3 +402,34 @@ def test_tick_stats_fields():
     assert stats.seeds_launched >= 0
     assert stats.seeds_germinated >= 0
     assert stats.plants_died >= 0
+
+
+class TestPlacementLog:
+    """Simulation.enable_placement_log / take_placement_log."""
+
+    @staticmethod
+    def _placer_sim():
+        sim = pbg.Simulation(40, 40, 1)
+        sim.enable_placement_log(True)
+        # PLACE_CELL leaf (+1,0), fiber root (-1,0), leaf (0,+2) — the last is
+        # not adjacent to the plant yet
+        genome = [0] * 8 + [0x60, 2, 1, 0, 0x60, 4, 0xFF, 0, 0x60, 2, 0, 2] + [0] * 1004
+        plant = sim.add_plant(pbg.GridCoord(20, 20), genome)
+        plant.resources().energy = 500.0
+        return sim
+
+    def test_off_by_default(self):
+        sim = pbg.Simulation(40, 40, 1)
+        assert not sim.placement_log_enabled()
+        sim.advance_tick()
+        assert len(sim.take_placement_log()["tick"]) == 0
+
+    def test_records_each_attempt(self):
+        sim = self._placer_sim()
+        sim.advance_tick()
+        log = sim.take_placement_log()
+        rows = sorted(zip(log["dx"].tolist(), log["dy"].tolist(), log["cell_type"].tolist(),
+                          log["outcome"].tolist(), log["adjacent"].tolist()))
+        assert rows == [(-1, 0, 4, 0, True), (0, 2, 2, 3, False), (1, 0, 2, 0, True)]
+        assert set(log["tick"].tolist()) == {0}
+        assert len(sim.take_placement_log()["tick"]) == 0  # taking clears it

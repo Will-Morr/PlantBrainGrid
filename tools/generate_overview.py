@@ -979,6 +979,287 @@ def save_terrain_maps(water, nutrients, img_dir) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Body plans over time: what each plant builds and tries to build
+# ---------------------------------------------------------------------------
+
+# PlacementRecord::Outcome (src/core/simulation.hpp)
+OUT_PLACED, OUT_CONFLICT, OUT_OWN, OUT_REJECTED, OUT_OOB = range(5)
+_PLACEABLE_IDS = set(range(2, 14))  # every CellType but Empty and Primary
+
+
+class PlantPlans:
+    """Per-plant body plans over a replay window, from placements.parquet and
+    bodies.parquet.
+
+    A plant's plan is every offset (relative to its primary) where it held a
+    cell or attempted a placement at a valid adjacent location (placed,
+    re-placed on its own cell, cancelled by a conflict, or blocked by a thorn
+    while adjacent). Attempts off the world or not touching the body are left
+    out. Each offset gets the cell type the plant most often put or tried
+    there."""
+
+    def __init__(self, log_dir: str, birth_ticks: dict, death_ticks: dict, final_tick: int):
+        votes: dict = {}      # pid -> {(dx, dy): Counter(type)}
+        self.held: dict = {}  # pid -> offsets the plant actually had a cell on
+        self.first: dict = {} # pid -> {(dx, dy): first tick seen}
+        self.samples: dict = {}  # pid -> {tick: [(name, dx, dy)]}
+
+        def note(pid, off, tname, weight, tick, held):
+            votes.setdefault(pid, {}).setdefault(off, Counter())[tname] += weight
+            f = self.first.setdefault(pid, {})
+            if off not in f or tick < f[off]:
+                f[off] = tick
+            if held:
+                self.held.setdefault(pid, set()).add(off)
+
+        t = pq.read_table(os.path.join(log_dir, "placements.parquet")).to_pydict()
+        for pid, dx, dy, ct, oc, adj, cnt, ft in zip(
+                t["plant_id"], t["dx"], t["dy"], t["cell_type"], t["outcome"], t["adjacent"],
+                t["count"], t["first_tick"]):
+            if ct not in _PLACEABLE_IDS or oc == OUT_OOB:
+                continue
+            if oc in (OUT_CONFLICT, OUT_REJECTED) and not adj:
+                continue
+            note(pid, (dx, dy), CELL_TYPE_NAMES.get(ct, str(ct)), cnt, ft,
+                 oc in (OUT_PLACED, OUT_OWN))
+
+        b = pq.read_table(os.path.join(log_dir, "bodies.parquet")).to_pydict()
+        for tick, pid, dx, dy, ct in zip(b["tick"], b["plant_id"], b["dx"], b["dy"], b["cell_type"]):
+            name = CELL_TYPE_NAMES.get(ct, str(ct))
+            s = self.samples.setdefault(pid, {}).setdefault(tick, [])
+            if name == "Primary":
+                continue
+            s.append((name, dx, dy))
+            note(pid, (dx, dy), name, 1, tick, True)
+
+        self.plans = {pid: {off: c.most_common(1)[0][0] for off, c in offs.items()}
+                      for pid, offs in votes.items()}
+        # Ticks each plant was watched for, and whether its plan still gained
+        # new offsets in the last quarter of that time
+        self.observed, self.growing = {}, {}
+        start = min(birth_ticks.values()) if birth_ticks else 0
+        for pid in set(self.samples) | set(self.plans):
+            t0 = birth_ticks.get(pid, start)
+            t1 = death_ticks.get(pid, final_tick)
+            self.observed[pid] = t1 - t0
+            late = t1 - (t1 - t0) / 4
+            self.growing[pid] = any(ft >= late for ft in self.first.get(pid, {}).values()) \
+                and t1 - t0 >= 200
+
+    def plan(self, pid) -> dict:
+        return self.plans.get(pid, {})
+
+    def tokens(self, pid) -> set:
+        return {(dx, dy, name) for (dx, dy), name in self.plan(pid).items()}
+
+
+def plan_families(pids: list, plans: PlantPlans, threshold: float):
+    """Cluster plans (sets of (dx, dy, type)) by average-linkage Jaccard
+    distance, so near-identical plans and open-ended growers that differ only
+    in how far they got fall into one family. Returns [(member pids, medoid
+    pid)] largest first."""
+    from scipy.spatial.distance import pdist, squareform
+    from scipy.cluster.hierarchy import linkage, fcluster
+
+    if not pids:
+        return []
+    if len(pids) == 1:
+        return [(list(pids), pids[0])]
+    vocab: dict = {}
+    rows = []
+    for pid in pids:
+        rows.append([vocab.setdefault(tok, len(vocab)) for tok in plans.tokens(pid)])
+    X = np.zeros((len(pids), max(len(vocab), 1)), dtype=bool)
+    for i, cols in enumerate(rows):
+        X[i, cols] = True
+    d = pdist(X, metric="jaccard")
+    d = np.nan_to_num(d, nan=0.0)  # two empty plans are identical
+    labels = fcluster(linkage(d, method="average"), t=threshold, criterion="distance")
+    D = squareform(d)
+    fams = []
+    for lab in set(labels.tolist()):
+        idx = np.flatnonzero(labels == lab)
+        medoid = idx[np.argmin(D[np.ix_(idx, idx)].mean(axis=1))]
+        fams.append(([pids[i] for i in idx], pids[medoid]))
+    fams.sort(key=lambda f: -len(f[0]))
+    return fams
+
+
+def family_consensus(members: list, plans: PlantPlans) -> dict:
+    """{(dx, dy): (type, share of members planning it, share of those that
+    ever held it)} for one family."""
+    have: dict = {}
+    for pid in members:
+        held = plans.held.get(pid, set())
+        for off, name in plans.plan(pid).items():
+            have.setdefault(off, []).append((name, off in held))
+    n = len(members)
+    out = {}
+    for off, lst in have.items():
+        name = Counter(nm for nm, _ in lst).most_common(1)[0][0]
+        out[off] = (name, len(lst) / n, sum(h for _, h in lst) / len(lst))
+    return out
+
+
+def _cell_rgb(name):
+    r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
+    return (r / 255, g / 255, b / 255)
+
+
+def _draw_consensus(ax, cons: dict, min_share=0.2):
+    """Cells with opacity = share of the family that plans them; hatched when
+    plants mostly only attempted the cell without ever holding it."""
+    from matplotlib.patches import Rectangle
+    shown = {off: v for off, v in cons.items() if v[1] >= min_share}
+    pts = [(0, 0)] + list(shown)
+    ax.add_patch(Rectangle((-0.45, -0.45), 0.9, 0.9, facecolor=_cell_rgb("Primary"),
+                           edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
+    for (dx, dy), (name, share, held) in shown.items():
+        ax.add_patch(Rectangle((dx - 0.45, dy - 0.45), 0.9, 0.9, facecolor=_cell_rgb(name),
+                               alpha=0.25 + 0.75 * share, linewidth=0.8,
+                               edgecolor="white" if held < 0.5 else (0.3, 0.3, 0.3),
+                               hatch="///" if held < 0.5 else None))
+    _frame_cells(ax, pts)
+    return {name for name, _, _ in shown.values()}
+
+
+def _frame_cells(ax, pts):
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 2) / 2 + 1
+    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+    ax.set_xlim(cx - span, cx + span)
+    ax.set_ylim(cy + span, cy - span)
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_facecolor("black")
+
+
+def _cell_legend(fig, used):
+    from matplotlib.patches import Patch
+    used = set(used) | {"Primary"}
+    handles = [Patch(facecolor=_cell_rgb(n), label=n)
+               for n in sorted(used, key=lambda n: CELL_NAME_TO_ID.get(n, 99))]
+    handles.append(Patch(facecolor="none", edgecolor="white", hatch="///",
+                         label="attempted, rarely held"))
+    fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 8), fontsize=8,
+               frameon=False, bbox_to_anchor=(0.5, -0.02))
+
+
+def species_plan_families(pop, labels, plans, sp, threshold, min_observed):
+    idx = np.flatnonzero(labels == sp)
+    pids = [int(pop.ids[i]) for i in idx if plans.observed.get(int(pop.ids[i]), 0) >= min_observed]
+    return pids, plan_families(pids, plans, threshold)
+
+
+def plot_plan_gallery(species_fams, plans, palette, img_dir, per_species=4) -> str:
+    """One row per species: its largest plan families as consensus bodies."""
+    rows = [(sp, pids, fams) for sp, pids, fams in species_fams if fams]
+    if not rows:
+        return ""
+    fig, axes = plt.subplots(len(rows), per_species + 1,
+                             figsize=(1.9 * (per_species + 1), 2.0 * len(rows)), squeeze=False,
+                             gridspec_kw={"width_ratios": [1.3] + [1] * per_species})
+    used = set()
+    for r, (sp, pids, fams) in enumerate(rows):
+        head = axes[r][0]
+        head.axis("off")
+        head.text(0.0, 0.62, species_name(sp), fontsize=13, fontweight="bold",
+                  color=palette[sp], transform=head.transAxes)
+        head.text(0.0, 0.40, f"{len(pids):,} plants tracked\n{len(fams)} plan families",
+                  fontsize=8, color="white", va="top", transform=head.transAxes)
+        for c in range(per_species):
+            ax = axes[r][c + 1]
+            if c >= len(fams):
+                ax.axis("off")
+                continue
+            members, _ = fams[c]
+            used |= _draw_consensus(ax, family_consensus(members, plans))
+            grow = np.mean([plans.growing.get(p, False) for p in members]) * 100
+            ax.set_title(f"{len(members) / len(pids) * 100:.0f}%"
+                         + (f" · {grow:.0f}% growing" if grow >= 5 else ""), fontsize=8, pad=2)
+            for s in ax.spines.values():
+                s.set_color(palette[sp] if c == 0 else "#444444")
+    _cell_legend(fig, used)
+    fig.suptitle("Body plan families per species (cells each plant held or tried to place; "
+                 "opacity = share of the family)", fontsize=10)
+    plt.tight_layout(rect=(0, 0.03, 1, 0.97))
+    fig.savefig(os.path.join(img_dir, "species_bodies.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/species_bodies.png"
+
+
+def plot_growth_timeline(pid, plans: PlantPlans, sp, fam_idx, color, img_dir, max_frames=7) -> str:
+    """A family's medoid plant: its actual body at sampled ticks, then its
+    plan with cells numbered in the order it first placed or tried them."""
+    from matplotlib.patches import Rectangle
+    samples = plans.samples.get(pid, {})
+    ticks = sorted(samples)
+    if len(ticks) > max_frames:
+        ticks = [ticks[int(round(k))] for k in np.linspace(0, len(ticks) - 1, max_frames)]
+    plan = plans.plan(pid)
+    held = plans.held.get(pid, set())
+    first = plans.first.get(pid, {})
+    pts = [(0, 0)] + list(plan)
+    for t in ticks:
+        pts += [(dx, dy) for _, dx, dy in samples[t]]
+    fig, axes = plt.subplots(1, len(ticks) + 1, figsize=(1.7 * (len(ticks) + 1), 2.3),
+                             squeeze=False)
+    used = set()
+    t0 = ticks[0] if ticks else 0
+    for k, t in enumerate(ticks):
+        ax = axes[0][k]
+        layout = samples[t]
+        cells = {(0, 0): "Primary"}
+        cells.update({(dx, dy): n for n, dx, dy in layout})
+        for (cx, cy), n in cells.items():
+            ax.add_patch(Rectangle((cx - 0.45, cy - 0.45), 0.9, 0.9, facecolor=_cell_rgb(n),
+                                   edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
+            used.add(n)
+        _frame_cells(ax, pts)
+        ax.set_title(f"+{t - t0} ticks", fontsize=8, pad=2)
+    ax = axes[0][-1]
+    # Cells the plant already had when the replay began have no placement
+    # time; number only the ones it placed or tried during the replay.
+    start_cells = {(dx, dy) for _, dx, dy in samples.get(min(samples), [])} if samples else set()
+    later = sorted((o for o in plan if o not in start_cells), key=lambda o: (first.get(o, 0), o))
+    order = {off: str(i + 1) for i, off in enumerate(later)}
+    ax.add_patch(Rectangle((-0.45, -0.45), 0.9, 0.9, facecolor=_cell_rgb("Primary"),
+                           edgecolor=(0.3, 0.3, 0.3), linewidth=0.5))
+    for (dx, dy), n in plan.items():
+        h = (dx, dy) in held
+        ax.add_patch(Rectangle((dx - 0.45, dy - 0.45), 0.9, 0.9, facecolor=_cell_rgb(n),
+                               edgecolor="white" if not h else (0.3, 0.3, 0.3), linewidth=0.8,
+                               hatch=None if h else "///"))
+        ax.text(dx, dy, order.get((dx, dy), "·"), ha="center", va="center", fontsize=6,
+                color="white", fontweight="bold")
+        used.add(n)
+    _frame_cells(ax, pts)
+    ax.set_title("plan (· = had at start,\nn = order first tried)", fontsize=7, pad=2)
+    for s in ax.spines.values():
+        s.set_color(color)
+    _cell_legend(fig, used)
+    fig.suptitle(f"{species_name(sp)} family {fam_idx + 1}: plant {pid} over the replay",
+                 fontsize=9)
+    plt.tight_layout(rect=(0, 0.08, 1, 0.95))
+    fname = f"species_{sp}_family_{fam_idx}_timeline.png"
+    fig.savefig(os.path.join(img_dir, fname), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return f"images/{fname}"
+
+
+def plot_family_plan(members, plans, sp, fam_idx, img_dir, n_tracked) -> str:
+    """The family's consensus (cells in at least half its plans) with the
+    standard legend and cost table."""
+    cons = family_consensus(members, plans)
+    layout = [(name, dx, dy) for (dx, dy), (name, share, _) in cons.items() if share >= 0.5]
+    plan = dict(Counter(n for n, _, _ in layout))
+    return plot_body_plan(layout, plan, body_plan_key(plan) + " (cells in >= 50% of the family)",
+                          sp, fam_idx, img_dir, count=len(members),
+                          pct=len(members) / max(n_tracked, 1) * 100)
+
+# ---------------------------------------------------------------------------
 # --run: pick a run's checkpoint and replay it with logging
 # ---------------------------------------------------------------------------
 
@@ -1000,7 +1281,9 @@ def prepare_run(run_dir: str, snapshot_tick, replay_ticks: int):
     snap = os.path.join(backup_dir, names[-1])
     work = os.path.join(run_dir, "analysis", names[-1])
     log_dir = os.path.join(work, "logs")
-    if not os.path.exists(os.path.join(log_dir, "tick_stats.parquet")):
+    # Re-replay caches from before placement tracking existed
+    if not all(os.path.exists(os.path.join(log_dir, f))
+               for f in ("tick_stats.parquet", "placements.parquet", "bodies.parquet")):
         sys.path.insert(0, _SCRIPT_DIR)
         from tree_of_life import _run_one_sim
         print(f"Replaying {snap} for {replay_ticks} ticks with logging...")
@@ -1043,7 +1326,12 @@ def main():
     parser.add_argument("--max-species-sections", type=int, default=8,
                         help="Detailed sections (and gallery rows) for this many species")
     parser.add_argument("--min-body-count", type=int, default=5,
-                        help="Min occurrences for a body plan to be displayed")
+                        help="Without placement logs: min occurrences for a body shape to be shown")
+    parser.add_argument("--plan-threshold", type=float, default=0.5,
+                        help="Body plans whose families differ by at most this Jaccard distance "
+                             "(average linkage) are one plan family")
+    parser.add_argument("--min-observed", type=int, default=300,
+                        help="Only plants watched for at least this many replay ticks get a plan")
     parser.add_argument("--max-plants", type=int, default=6000,
                         help="Subsample if more plants than this")
     parser.add_argument("--output", type=str, default=None,
@@ -1220,10 +1508,34 @@ def main():
     md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water)})")
     md()
     shown = min(n_species, args.max_species_sections)
-    bodies_img = plot_species_bodies(pop, labels, palette, img_dir, shown)
+    plans = None
+    if sim is not None and all(os.path.exists(os.path.join(log_dir, f))
+                               for f in ("placements.parquet", "bodies.parquet")):
+        print("Building body plans from placements...")
+        _, b_ticks, d_ticks = _event_lookups(events)
+        plans = PlantPlans(log_dir, b_ticks, d_ticks, final_tick)
+    species_fams = []
+    if plans is not None:
+        for sp in range(shown):
+            pids, fams = species_plan_families(pop, labels, plans, sp, args.plan_threshold,
+                                               args.min_observed)
+            species_fams.append((sp, pids, fams))
+        bodies_img = plot_plan_gallery(species_fams, plans, palette, img_dir)
+    else:
+        bodies_img = plot_species_bodies(pop, labels, palette, img_dir, shown)
     if bodies_img:
         md("### Body plans")
         md()
+        if plans is not None:
+            md(f"A plant's plan is every cell it held or tried to place at a valid adjacent "
+               f"spot during the {total_ticks:,}-tick replay (plants watched for at least "
+               f"{args.min_observed} ticks). Plans are grouped into families by Jaccard "
+               f"distance (cut at {args.plan_threshold:g}), so plants that are mid-regrowth or "
+               f"still extending a spine join the family they are building towards. Opacity "
+               f"is the share of the family whose plan has the cell; hatched cells were mostly "
+               f"attempted but never held. *Growing* = the plan still gained new cells in the "
+               f"last quarter of the time the plant was watched.")
+            md()
         md(f"![Species body plans]({bodies_img})")
         md()
 
@@ -1272,8 +1584,31 @@ def main():
 
         md("#### Body Plans")
         md()
+        if plans is not None:
+            _, pids, fams = species_fams[sp]
+            if not fams:
+                md(f"_No plant was watched for {args.min_observed}+ ticks._")
+                md()
+            else:
+                md("| Family | Plants | Plan cells (mean) | Ever held | Still growing |")
+                md("|---|---|---|---|---|")
+                for k, (members, _) in enumerate(fams[:8]):
+                    sizes = [len(plans.plan(p)) + 1 for p in members]
+                    heldf = np.mean([len(plans.held.get(p, set()) & set(plans.plan(p)))
+                                     / max(len(plans.plan(p)), 1) for p in members])
+                    grow = np.mean([plans.growing.get(p, False) for p in members])
+                    md(f"| {k + 1} | {len(members):,} ({len(members) / len(pids) * 100:.0f}%) | "
+                       f"{np.mean(sizes):.1f} | {heldf * 100:.0f}% | {grow * 100:.0f}% |")
+                md()
+                for k, (members, medoid) in enumerate(fams[:3]):
+                    if k > 0 and len(members) < args.min_body_count:
+                        break
+                    md(f"![{name} family {k + 1}]({plot_family_plan(members, plans, sp, k, img_dir, len(pids))})")
+                    md()
+                    md(f"![{name} family {k + 1} growth]({plot_growth_timeline(medoid, plans, sp, k, color, img_dir)})")
+                    md()
         plan_idx = 0
-        for layout, cnt, pool in typical_bodies(pop, idx, 3)[0]:
+        for layout, cnt, pool in ([] if plans is not None else typical_bodies(pop, idx, 3)[0]):
             if cnt < args.min_body_count and plan_idx > 0:
                 break
             plan = Counter(n for n, _, _ in layout)
@@ -1283,7 +1618,7 @@ def main():
                 md(f"![{body_plan_key(dict(plan))}]({bp_img})")
                 md()
             plan_idx += 1
-        if plan_idx == 0:
+        if plan_idx == 0 and plans is None:
             md(f"_No body plan appeared >= {args.min_body_count} times._")
             md()
 

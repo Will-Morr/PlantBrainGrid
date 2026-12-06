@@ -407,6 +407,48 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("set_thread_count", &Simulation::set_thread_count)
         .def("thread_count", &Simulation::thread_count)
         .def("state_hash", &Simulation::state_hash)
+        .def("enable_placement_log", &Simulation::enable_placement_log, py::arg("enable") = true,
+             "Record every cell placement brains attempt (see take_placement_log). "
+             "Observation only: results are identical with it on or off.")
+        .def("placement_log_enabled", &Simulation::placement_log_enabled)
+        .def("take_placement_log", [](Simulation& sim) {
+            const std::vector<PlacementRecord> log = sim.take_placement_log();
+            const py::ssize_t n = static_cast<py::ssize_t>(log.size());
+            const py::array::ShapeContainer shape{n};
+            py::array_t<uint64_t> tick(shape), plant_id(shape);
+            py::array_t<int8_t> dx(shape), dy(shape);
+            py::array_t<uint8_t> type(shape), outcome(shape);
+            py::array_t<bool> adjacent(shape);
+            auto t = tick.mutable_unchecked<1>();
+            auto id = plant_id.mutable_unchecked<1>();
+            auto x = dx.mutable_unchecked<1>();
+            auto y = dy.mutable_unchecked<1>();
+            auto ty = type.mutable_unchecked<1>();
+            auto oc = outcome.mutable_unchecked<1>();
+            auto adj = adjacent.mutable_unchecked<1>();
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const PlacementRecord& r = log[static_cast<size_t>(i)];
+                t(i) = r.tick;
+                id(i) = r.plant_id;
+                x(i) = r.dx;
+                y(i) = r.dy;
+                ty(i) = static_cast<uint8_t>(r.type);
+                oc(i) = static_cast<uint8_t>(r.outcome);
+                adj(i) = r.adjacent;
+            }
+            py::dict out;
+            out["tick"] = tick;
+            out["plant_id"] = plant_id;
+            out["dx"] = dx;
+            out["dy"] = dy;
+            out["cell_type"] = type;
+            out["outcome"] = outcome;
+            out["adjacent"] = adjacent;
+            return out;
+        }, "Placement attempts since the last call, as NumPy arrays: tick, plant_id, "
+           "dx, dy (relative to the primary cell), cell_type, outcome (0 placed, "
+           "1 conflict, 2 own cell, 3 rejected, 4 out of bounds), adjacent (the "
+           "target touched the plant's body).")
         .def("phase_timings", [](const Simulation& sim) {
             py::dict out;
             const PhaseTimings& t = sim.phase_timings();

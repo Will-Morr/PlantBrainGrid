@@ -10,6 +10,7 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#include <utility>
 
 namespace pbg {
 
@@ -25,6 +26,26 @@ struct TickStats {
     size_t seeds_discarded = 0;  // launches whose seed could not survive a tick
     size_t seeds_germinated = 0;
     size_t plants_died = 0;
+};
+
+// One PLACE_CELL a brain queued, and what became of it (see
+// Simulation::enable_placement_log). Only the first action a plant queues for
+// a tile in a tick counts, so at most one record per (plant, tile, tick).
+struct PlacementRecord {
+    enum Outcome : uint8_t {
+        Placed = 0,      // the cell was added
+        Conflict = 1,    // another plant targeted the same tile; both cancel
+        OwnCell = 2,     // the plant already has a cell there
+        Rejected = 3,    // failed the shape rules (not adjacent, blocked by a thorn, ...)
+        OutOfBounds = 4,
+    };
+    uint64_t tick;
+    uint64_t plant_id;
+    int8_t dx;           // target relative to the plant's primary cell
+    int8_t dy;
+    CellType type;
+    Outcome outcome;
+    bool adjacent;       // target touched the plant's body at the start of the phase
 };
 
 // Callback types for simulation events
@@ -95,6 +116,14 @@ public:
     void copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
                    uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const;
 
+    // Opt-in record of every cell placement brains attempt, for analysis. It
+    // only observes: the simulation evolves identically with it on or off,
+    // and the records (in tile order) are the same for any thread count.
+    // Records accumulate until taken.
+    void enable_placement_log(bool enable) { placement_log_enabled_ = enable; }
+    bool placement_log_enabled() const { return placement_log_enabled_; }
+    std::vector<PlacementRecord> take_placement_log() { return std::exchange(placement_log_, {}); }
+
     // Wall-clock time per tick phase, accumulated since the last reset
     const PhaseTimings& phase_timings() const { return timings_; }
     void reset_phase_timings() { timings_.reset(); }
@@ -129,6 +158,9 @@ private:
 
     PhaseTimings timings_;
     unsigned int thread_count_;
+
+    bool placement_log_enabled_ = false;
+    std::vector<PlacementRecord> placement_log_;
     std::unique_ptr<ThreadPool> pool_;
 
     // Per-tick scratch, reused across ticks

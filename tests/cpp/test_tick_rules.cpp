@@ -14,6 +14,8 @@
 #include <vector>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <tuple>
 #include <random>
 #include <set>
 #include <string>
@@ -537,4 +539,88 @@ TEST_CASE("No plant keeps cells detached from its primary", "[rules]") {
         REQUIRE(detached_cells(sim) == 0);
     }
     REQUIRE(burned > 20);
+}
+
+TEST_CASE("The placement log records each attempt and its outcome", "[rules][placement_log]") {
+    using R = PlacementRecord;
+    Simulation sim(40, 40, 1);
+    sim.enable_placement_log(true);
+    // Plant A: one valid leaf, one leaf two tiles out (not adjacent yet), one
+    // on its own primary, and one off the west edge of the world
+    rich_plant(sim, {1, 20}, placer({{kLeaf, 1, 0}, {kLeaf, 0, 2}, {kLeaf, 0, 0}, {kLeaf, -3, 0}}));
+    // Plants B and C both target (20,20)
+    rich_plant(sim, {19, 20}, placer({{kLeaf, 1, 0}}));
+    rich_plant(sim, {21, 20}, placer({{kLeaf, -1, 0}}));
+    sim.advance_tick();
+
+    auto log = sim.take_placement_log();
+    REQUIRE(sim.take_placement_log().empty());  // taking clears it
+    const uint64_t a = sim.plants()[0].id();
+    std::map<std::pair<int, int>, R> mine;
+    size_t conflicts = 0;
+    for (const R& r : log) {
+        REQUIRE(r.tick == 0);
+        REQUIRE(r.type == CellType::SmallLeaf);
+        if (r.plant_id == a) mine[{r.dx, r.dy}] = r;
+        else {
+            REQUIRE(r.outcome == R::Conflict);
+            REQUIRE(r.adjacent);
+            ++conflicts;
+        }
+    }
+    REQUIRE(conflicts == 2);
+    REQUIRE(mine.size() == 4);
+    REQUIRE(mine.at({1, 0}).outcome == R::Placed);
+    REQUIRE(mine.at({1, 0}).adjacent);
+    REQUIRE(mine.at({0, 2}).outcome == R::Rejected);
+    REQUIRE_FALSE(mine.at({0, 2}).adjacent);
+    REQUIRE(mine.at({0, 0}).outcome == R::OwnCell);
+    REQUIRE(mine.at({-3, 0}).outcome == R::OutOfBounds);
+    REQUIRE_FALSE(mine.at({-3, 0}).adjacent);
+
+    // Next tick the leaf at (+1,0) is its own cell
+    sim.advance_tick();
+    log = sim.take_placement_log();
+    bool saw_own = false;
+    for (const R& r : log) {
+        if (r.plant_id == a && r.dx == 1 && r.dy == 0) {
+            REQUIRE(r.tick == 1);
+            REQUIRE(r.outcome == R::OwnCell);
+            saw_own = true;
+        }
+    }
+    REQUIRE(saw_own);
+
+    sim.enable_placement_log(false);
+    sim.advance_tick();
+    REQUIRE(sim.take_placement_log().empty());
+}
+
+TEST_CASE("The placement log only observes and is thread-count invariant",
+          "[rules][placement_log][threads]") {
+    auto run = [](bool log_on, unsigned threads) {
+        Simulation sim(64, 64, 11);
+        sim.set_thread_count(threads);
+        sim.enable_auto_spawn(true, 40);
+        sim.enable_placement_log(log_on);
+        std::vector<uint64_t> hashes;
+        std::vector<std::tuple<uint64_t, uint64_t, int, int, int, int, bool>> records;
+        for (int t = 0; t < 40; ++t) {
+            sim.advance_tick();
+            hashes.push_back(sim.state_hash());
+            for (const auto& r : sim.take_placement_log()) {
+                records.emplace_back(r.tick, r.plant_id, r.dx, r.dy, static_cast<int>(r.type),
+                                     static_cast<int>(r.outcome), r.adjacent);
+            }
+        }
+        return std::make_pair(hashes, records);
+    };
+    auto off = run(false, 4);
+    auto on1 = run(true, 1);
+    auto on8 = run(true, 8);
+    REQUIRE(off.second.empty());
+    REQUIRE(on1.first == off.first);
+    REQUIRE(on8.first == off.first);
+    REQUIRE(on1.second.size() > 50);
+    REQUIRE(on1.second == on8.second);
 }
