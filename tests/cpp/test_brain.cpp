@@ -401,9 +401,9 @@ TEST_CASE("Brain stack operations", "[brain]") {
         REQUIRE(brain.pop_stack() == 100);
     }
 
-    SECTION("Pop empty stack returns 0") {
+    SECTION("Pop empty stack returns the start of the code, not the registers") {
         REQUIRE(brain.stack_empty());
-        REQUIRE(brain.pop_stack() == 0);
+        REQUIRE(brain.pop_stack() == NUM_REGISTERS);
     }
 }
 
@@ -879,5 +879,96 @@ TEST_CASE("A trace records out-of-bounds and RANDOMIZE writes", "[brain][trace]"
     for (int i = 0; i < 3; ++i) {
         REQUIRE(rnd.writes[i].addr == P + 200 + i);
         REQUIRE(rnd.writes[i].new_value == plant.brain().read(P + 200 + i));
+    }
+}
+
+// ─── The instruction pointer never wraps into the registers ─────────────────
+
+namespace {
+
+// One traced tick of a 1024-byte brain starting at `start_ip`.
+ExecutionTrace trace_tick(std::vector<uint8_t> genome, uint16_t start_ip) {
+    genome.resize(1024, OP_NOP);
+    World world(100, 100, 7);
+    Plant plant(1, {50, 50}, genome);
+    plant.resources() = Resources{1e6f, 1e6f, 1e6f};
+    plant.brain().set_ip(start_ip);
+    plant.brain().enable_tracing(true);
+    Rng rng(1);
+    plant.brain().execute_tick(plant, world, rng);
+    REQUIRE(plant.brain().last_trace().has_value());
+    return *plant.brain().last_trace();
+}
+
+void require_no_register_fetch(const ExecutionTrace& trace) {
+    for (const auto& step : trace.steps) {
+        INFO("step at ip " << step.ip);
+        REQUIRE(step.ip >= NUM_REGISTERS);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("RET with an empty stack resumes at the start of the code", "[brain]") {
+    // r0 holds HALT and r1-r3 a JUMP to r0; executing the registers would
+    // halt or spin there. The code is a lone RET.
+    std::vector<uint8_t> g(1024, OP_NOP);
+    g[0] = OP_HALT;
+    g[1] = OP_JUMP; g[2] = 1; g[3] = 0;
+    g[P] = OP_RET;
+    g[P + 1] = OP_HALT;
+
+    auto trace = trace_tick(g, P);
+    REQUIRE(trace.steps.size() >= 2);
+    REQUIRE(trace.steps[0].ip == P);
+    REQUIRE(trace.steps[0].next_ip == NUM_REGISTERS);
+    REQUIRE(trace.steps[1].ip == NUM_REGISTERS);
+    require_no_register_fetch(trace);
+
+    // Loop skipping agrees with full execution (RET -> 8 -> RET is a loop)
+    require_same(run_brain(g, false, 3, 1), run_brain(g, true, 3, 1));
+}
+
+TEST_CASE("Running off the end of memory resumes at the start of the code", "[brain]") {
+    std::vector<uint8_t> g(1024, OP_NOP);
+    g[0] = OP_HALT;  // a register byte that would halt if executed
+
+    SECTION("sequential execution") {
+        g[P] = OP_HALT;
+        auto trace = trace_tick(g, 1020);  // NOPs at 1020..1023
+        REQUIRE(trace.steps.back().ip == P);
+        REQUIRE(trace.steps.back().opcode == OP_HALT);
+        REQUIRE(trace.end_ip == P + 1);
+        require_no_register_fetch(trace);
+    }
+
+    SECTION("operands straddling the end continue at the start of the code") {
+        // JUMP at 1022: low byte at 1023, high byte at 8 (not at 0)
+        g[1022] = OP_JUMP;
+        g[1023] = 0x40;
+        g[P] = 0x00;
+        g[0] = 0x55;
+        g[0x40] = OP_HALT;
+        auto trace = trace_tick(g, 1022);
+        REQUIRE(trace.steps[0].args == std::vector<uint8_t>{0x40, 0x00});
+        REQUIRE(trace.steps[0].next_ip == 0x40);
+    }
+
+    SECTION("a relative jump past the end") {
+        // JUMP_REL +10 from 1020: 1022 + 10 = 1032, i.e. 8 bytes into the code
+        g[1020] = OP_JUMP_REL;
+        g[1021] = 10;
+        g[P + 8] = OP_HALT;
+        auto trace = trace_tick(g, 1020);
+        REQUIRE(trace.steps[0].next_ip == P + 8);
+        REQUIRE(trace.steps.back().ip == P + 8);
+        require_no_register_fetch(trace);
+    }
+
+    SECTION("an explicit jump into the registers still runs them") {
+        g[P] = OP_JUMP; g[P + 1] = 0; g[P + 2] = 0;
+        auto trace = trace_tick(g, P);
+        REQUIRE(trace.steps.back().ip == 0);
+        REQUIRE(trace.steps.back().opcode == OP_HALT);
     }
 }

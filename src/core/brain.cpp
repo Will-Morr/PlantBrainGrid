@@ -81,9 +81,17 @@ void Brain::push_stack(uint16_t addr) {
     call_stack_.push_back(addr);
 }
 
+uint16_t Brain::wrap_ip(uint32_t ip) const {
+    const uint32_t size = static_cast<uint32_t>(memory_.size());
+    if (ip < size) return static_cast<uint16_t>(ip);
+    const uint32_t code = size > NUM_REGISTERS ? size - NUM_REGISTERS : size;
+    const uint32_t base = size > NUM_REGISTERS ? NUM_REGISTERS : 0;
+    return static_cast<uint16_t>(base + (ip - size) % code);
+}
+
 uint16_t Brain::pop_stack() {
     if (call_stack_.empty()) {
-        return 0;
+        return NUM_REGISTERS;  // back to the start of the code, not the registers
     }
     ++effects_;
     uint16_t addr = call_stack_.back();
@@ -96,10 +104,7 @@ uint8_t Brain::read_arg() {
     if (!coverage_.empty() && ip_ < coverage_.size()) ++coverage_[ip_];
     uint8_t val = read(ip_);
     if constexpr (Trace) trace_step_->args.push_back(val);
-    ++ip_;
-    if (ip_ >= memory_.size()) {
-        ip_ = 0;  // Wrap around
-    }
+    ip_ = wrap_ip(static_cast<uint32_t>(ip_) + 1);
     return val;
 }
 
@@ -302,7 +307,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             int8_t offset = read_arg_signed<Trace>();
             int32_t new_ip = static_cast<int32_t>(ip_) + offset;
             while (new_ip < 0) new_ip += memory_.size();
-            ip_ = static_cast<uint16_t>(new_ip % memory_.size());
+            // Past the end continues at the start of the code, like running off it
+            ip_ = wrap_ip(static_cast<uint32_t>(new_ip));
             break;
         }
 

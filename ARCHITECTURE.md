@@ -71,7 +71,8 @@ Store cell. A plant whose energy or water reaches 0 dies.
 Brain
 ├── memory: vector<uint8_t>           // 1024 bytes; bytes 0-7 are registers
 ├── inactive_memory: vector<uint8_t>  // carried for reproduction, never executed
-├── ip: uint16_t                      // persists across ticks
+├── ip: uint16_t                      // persists across ticks; starts at 8, and wrapping
+│                                     // (end of memory, empty-stack RET) resumes at 8
 ├── last_register: uint8_t            // for "last register" addressing
 ├── call_stack, mate_search           // cleared every tick
 └── last_trace: optional<ExecutionTrace>  // while tracing: each step's args, reads, writes, next ip, action

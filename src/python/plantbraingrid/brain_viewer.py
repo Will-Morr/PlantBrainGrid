@@ -93,11 +93,26 @@ def _masked_offset(raw: int) -> int:
     return max(-MAX_OFFSET, min(MAX_OFFSET, val))
 
 
+NUM_REGISTERS = 8  # bytes 0-7; code starts at 8
+
+
+def code_addr(addr: int, size: int) -> int:
+    """Where the VM's instruction pointer lands for addr: addresses past the
+    end of memory continue at NUM_REGISTERS (the start of the code), never in
+    the registers. Matches Brain::wrap_ip."""
+    if addr < size:
+        return addr
+    code = size - NUM_REGISTERS if size > NUM_REGISTERS else size
+    base = NUM_REGISTERS if size > NUM_REGISTERS else 0
+    return base + (addr - size) % code
+
+
 def decode_instruction(mem: bytes, ip: int) -> Optional[Tuple[str, List[int], int]]:
     """Decode one instruction at ip.
 
     Returns (mnemonic, args, next_ip) or None if ip is out of bounds.
-    next_ip may be past the end of memory when operands wrapped around.
+    next_ip may be past the end of memory when operands wrapped around; pass
+    it through code_addr() for where execution continues.
     """
     size = len(mem)
     if ip >= size:
@@ -115,14 +130,11 @@ def decode_instruction(mem: bytes, ip: int) -> Optional[Tuple[str, List[int], in
     name, arg_bytes = info
     args = []
     for _ in range(arg_bytes):
-        # Operands past the end of memory wrap to address 0, as in the VM
-        args.append(mem[ip % size])
+        # Operands past the end of memory continue at the start of the code
+        args.append(mem[code_addr(ip, size)])
         ip += 1
 
     return (name, args, ip)
-
-
-NUM_REGISTERS = 8
 
 
 def _fmt_addr(addr: int) -> str:
@@ -274,12 +286,13 @@ def hex_dump(mem: bytes, highlight_ip: Optional[int] = None,
     return "\n".join(lines)
 
 
-def disassemble(mem: bytes, start: int = 0, max_instructions: int = 50) -> str:
+def disassemble(mem: bytes, start: int = NUM_REGISTERS, max_instructions: int = 50) -> str:
     """Disassemble instructions from memory.
 
     Args:
         mem: The memory bytes.
-        start: Starting offset.
+        start: Starting offset (default: where execution starts, after the
+            registers).
         max_instructions: Maximum number of instructions to disassemble.
 
     Returns:
@@ -295,7 +308,7 @@ def disassemble(mem: bytes, start: int = 0, max_instructions: int = 50) -> str:
             break
 
         name, args, next_ip = result
-        instr_bytes = bytes(mem[i % len(mem)] for i in range(ip, next_ip))
+        instr_bytes = bytes(mem[code_addr(i, len(mem))] for i in range(ip, next_ip))
         bytes_str = " ".join(f"{b:02X}" for b in instr_bytes)
         formatted = format_instruction(name, args)
 
@@ -335,7 +348,8 @@ class BrainViewer:
         mem = self._get_memory()
         if start is None and self._brain:
             start = self._brain.ip()
-        start = start or 0
+        if start is None:
+            start = NUM_REGISTERS
         return disassemble(mem, start=start, max_instructions=count)
 
     def show_state(self) -> str:
@@ -396,7 +410,7 @@ class BrainViewer:
         """Count opcode frequency in brain memory (static analysis)."""
         mem = self._get_memory()
         counts: Dict[str, int] = {}
-        ip = 0
+        ip = NUM_REGISTERS  # bytes 0-7 are registers, not code
         count = 0
 
         while ip < len(mem) and count < max_instructions:
@@ -435,7 +449,7 @@ def print_brain_info(brain, show_disasm: bool = True, show_trace: bool = False):
     if show_disasm:
         print("\nFull disassembly (first 30 instructions):")
         mem = bytes(brain.memory())
-        print(disassemble(mem, start=0, max_instructions=30))
+        print(disassemble(mem, start=NUM_REGISTERS, max_instructions=30))
 
     if show_trace:
         trace = brain.last_trace()

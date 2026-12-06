@@ -169,7 +169,7 @@ fi
 
 PIP="$VENV/bin/pip"
 "$PIP" install --quiet --upgrade pip
-pip_ensure pybind11 pytest
+pip_ensure pybind11 pytest numpy scipy  # scipy: species clustering (plantbraingrid.species)
 
 if [[ $INSTALL_RAYLIB -eq 1 ]]; then
     pip_ensure raylib
@@ -284,6 +284,9 @@ make -j"$(nproc)" _plantbraingrid
 
 SO_FILE=$(find . -name "_plantbraingrid*.so" -maxdepth 2 | head -1)
 [[ -n "$SO_FILE" ]] || die "Build succeeded but _plantbraingrid*.so not found"
+
+# Bindings used to be built in build/; drop a stale copy left there
+rm -f "$SCRIPT_DIR"/build/_plantbraingrid*.so
 
 cp -u "$SO_FILE" "$SCRIPT_DIR/src/python/plantbraingrid/"
 cp -u "$SO_FILE" "$SCRIPT_DIR/"

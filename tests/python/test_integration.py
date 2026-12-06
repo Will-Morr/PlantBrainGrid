@@ -383,3 +383,19 @@ def test_main_module_importable():
     """plantbraingrid.main should import without errors."""
     from plantbraingrid import main as m
     assert m is not None
+
+
+def test_decoder_wraps_into_code_not_registers():
+    """Operands past the end of memory come from address 8, as in the VM."""
+    from plantbraingrid.brain_viewer import code_addr, decode_instruction, disassemble
+    mem = bytearray(1024)
+    mem[0] = 0x55          # register byte; must not be read as an operand
+    mem[1022] = 0x02       # JUMP at 1022: low byte at 1023, high byte at 8
+    mem[1023] = 0x40
+    mem[8] = 0x00
+    name, args, next_ip = decode_instruction(bytes(mem), 1022)
+    assert name == "JUMP" and args == [0x40, 0x00]
+    assert code_addr(next_ip, 1024) == 9
+    assert code_addr(1024, 1024) == 8 and code_addr(1023, 1024) == 1023
+    # Static disassembly starts where execution does, after the registers
+    assert disassemble(bytes(mem), max_instructions=1).lstrip().startswith("0x0008")

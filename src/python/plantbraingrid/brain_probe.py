@@ -39,6 +39,7 @@ from collections import Counter, defaultdict
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from plantbraingrid.brain_viewer import (
+    code_addr,
     CELL_TYPE_NAMES, NUM_REGISTERS, OPCODES, RECOMB_NAMES,
     disassemble, format_instruction,
 )
@@ -401,8 +402,8 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
                              format_instruction(name, list(args))] += 1
                 n = _instr_len(op)
                 for k in range(n):
-                    code_bytes.add((ip + k) % size)
-                fall = (ip + n) % size
+                    code_bytes.add(code_addr(ip + k, size))
+                fall = code_addr(ip + n, size)
                 if name in CONDITIONAL_JUMPS:
                     branch[ip][0 if st["next_ip"] != fall else 1] += 1
                 if st["next_ip"] != fall:
@@ -521,7 +522,7 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
     # Mark instructions whose bytes were rewritten (self-modifying code)
     rewritten = {a for a in w_changed if a < size}
     for e in live:
-        e_bytes = {(e["ip"] + k) % size for k in range(_live_len(e))}
+        e_bytes = {code_addr(e["ip"] + k, size) for k in range(_live_len(e))}
         if e_bytes & rewritten:
             e["self_modified"] = sorted(_addr_name(a) for a in e_bytes & rewritten)
     report["live_code"] = live

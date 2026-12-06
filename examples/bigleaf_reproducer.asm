@@ -15,7 +15,7 @@
 ; ground. With founders spread over the map (single_reproducer.py --spread)
 ; the few that land on a patch take hold and spread from there.
 
-    JUMP main   ; bytes 0-2
+    JUMP main   ; bytes 0-2 (registers; execution starts at byte 8)
     .db 0x00    ; byte 3: scratch
     .db 0x00    ; byte 4: scratch
     .db 0x00    ; byte 5: unused

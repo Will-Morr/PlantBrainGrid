@@ -28,7 +28,8 @@
 ;   Asexual fallback fires only when no other Anther-bearing plant exists.
 ;
 ; Memory layout:
-;   byte 0-2:  JUMP main  (wraps ip safely back to program start)
+;   byte 0-2:  JUMP main  (only runs on an explicit jump to 0; wrapping and
+;              an empty-stack RET resume at byte 8)
 ;   byte 3-6:  scratch variables (unused by this program)
 ;   byte 7+:   main program
 

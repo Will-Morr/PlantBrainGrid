@@ -47,15 +47,17 @@ def test_probe_reports_execution_memory_and_actions():
     t0 = r["ticks"][0]
     assert t0["instructions"] == 4 and t0["halted"] and t0["changed_writes"] == 2
     # Later ticks run NOPs up to 0x70, whose value 7 (written as data) executes
-    # as RET to address 0 with an empty call stack, and then the program again
+    # as RET with an empty call stack. That resumes at the start of the code
+    # (address 8, skipping the registers), and the program runs again:
+    # 90 NOPs + RET + 4 instructions
     t1 = r["ticks"][1]
-    assert (t1["start_ip"], t1["end_ip"], t1["instructions"]) == (P + 14, P + 14, 103)
+    assert (t1["start_ip"], t1["end_ip"], t1["instructions"]) == (P + 14, P + 14, 95)
 
     live = {e["ip"]: e for e in r["live_code"]}
     assert live[P]["instruction"] == "LOAD_IMM [0x0070], 7"
     assert live[P]["writes"] == {"0x0070": "7*3"}
     assert live[0x70]["instruction"] == "RET"
-    assert {"from": 0x70, "to": 0, "count": 2, "kind": "return"} in r["control_flow"]
+    assert {"from": 0x70, "to": P, "count": 2, "kind": "return"} in r["control_flow"]
 
     mem = {m["addr"]: m for m in r["memory"]}
     assert mem[0x70]["writes"] == 3 and mem[0x70]["changed"] == 1

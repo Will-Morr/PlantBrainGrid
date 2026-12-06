@@ -92,7 +92,10 @@ struct MateSearchState {
 };
 
 // First NUM_REGISTERS bytes of memory act as registers.
-// Program execution starts at address NUM_REGISTERS.
+// Program execution starts at address NUM_REGISTERS, and whenever the
+// instruction pointer wraps (running off the end of memory, a relative jump
+// past the end, or RET with an empty stack) it resumes there, never in the
+// registers. Only an explicit jump or call to 0-7 executes register bytes.
 static constexpr uint8_t NUM_REGISTERS = 8;
 
 class Brain {
@@ -158,10 +161,15 @@ public:
 
     // Call stack (for CALL/RET)
     void push_stack(uint16_t addr);
+    // Pops a return address; with an empty stack, returns NUM_REGISTERS
     uint16_t pop_stack();
     bool stack_empty() const { return call_stack_.empty(); }
 
 private:
+    // An instruction pointer at or past the end of memory continues from
+    // NUM_REGISTERS, as if the code region (NUM_REGISTERS..size) were a ring.
+    uint16_t wrap_ip(uint32_t ip) const;
+
     std::vector<uint8_t> memory_;           // Active brain (executed)
     std::vector<uint8_t> inactive_memory_;  // Inactive brain (carried for reproduction)
     uint16_t ip_ = NUM_REGISTERS;

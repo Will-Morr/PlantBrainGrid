@@ -6,9 +6,10 @@ import os
 # Add project paths so both the package and the .so are findable
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 _PYTHON_PKG = os.path.join(_PROJECT_ROOT, "src", "python")
-_BUILD_DIR = os.path.join(_PROJECT_ROOT, "build")
-
-for path in [_PROJECT_ROOT, _PYTHON_PKG, _BUILD_DIR]:
+# The bindings are built in build-python/ and copied next to the package by
+# setup.sh. build/ is the C++ test tree; an old copy of the module left there
+# would shadow the fresh one, so it is deliberately not on the path.
+for path in [_PROJECT_ROOT, _PYTHON_PKG]:
     if path not in sys.path:
         sys.path.insert(0, path)
 
