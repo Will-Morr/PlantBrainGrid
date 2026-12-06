@@ -158,13 +158,13 @@ TEST_CASE("Haustorium cell", "[simulation][haustorium]") {
         // Plant A with haustorium
         std::vector<uint8_t> genome(100, 0);
         genome[0] = OP_HALT;
-        Plant* a = sim.add_plant({50, 50}, genome);
-        REQUIRE(a != nullptr);
+        // Plant B adjacent to where we'll place haustorium. Add both plants
+        // before taking pointers: add_plant may move existing plants.
+        REQUIRE(sim.add_plant({50, 50}, genome) != nullptr);
+        REQUIRE(sim.add_plant({52, 50}, genome) != nullptr);
+        Plant* a = sim.find_plant(1);
+        Plant* b = sim.find_plant(2);
         a->resources() = Resources{100.0f, 100.0f, 100.0f};
-
-        // Plant B adjacent to where we'll place haustorium
-        Plant* b = sim.add_plant({52, 50}, genome);
-        REQUIRE(b != nullptr);
         b->resources() = Resources{100.0f, 100.0f, 100.0f};
 
         // Place haustorium on plant A at position adjacent to B
@@ -211,10 +211,11 @@ TEST_CASE("Haustorium cell", "[simulation][haustorium]") {
         std::vector<uint8_t> genome(100, 0);
         genome[0] = OP_HALT;
 
-        Plant* thief = sim.add_plant({50, 50}, genome);
-        Plant* victim = sim.add_plant({52, 50}, genome);
-        REQUIRE(thief != nullptr);
-        REQUIRE(victim != nullptr);
+        // Add both plants before taking pointers: add_plant may move them
+        REQUIRE(sim.add_plant({50, 50}, genome) != nullptr);
+        REQUIRE(sim.add_plant({52, 50}, genome) != nullptr);
+        Plant* thief = sim.find_plant(1);
+        Plant* victim = sim.find_plant(2);
 
         thief->resources() = Resources{50.0f, 50.0f, 50.0f};
         victim->resources() = Resources{50.0f, 50.0f, 50.0f};
@@ -238,10 +239,11 @@ TEST_CASE("Haustorium cell", "[simulation][haustorium]") {
         std::vector<uint8_t> genome(100, 0);
         genome[0] = OP_HALT;
 
-        Plant* thief = sim.add_plant({50, 50}, genome);
-        Plant* victim = sim.add_plant({52, 50}, genome);
-        REQUIRE(thief != nullptr);
-        REQUIRE(victim != nullptr);
+        // Add both plants before taking pointers: add_plant may move them
+        REQUIRE(sim.add_plant({50, 50}, genome) != nullptr);
+        REQUIRE(sim.add_plant({52, 50}, genome) != nullptr);
+        Plant* thief = sim.find_plant(1);
+        Plant* victim = sim.find_plant(2);
 
         thief->resources() = Resources{50.0f, 50.0f, 50.0f};
         // Victim has very little resources

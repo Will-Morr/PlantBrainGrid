@@ -180,16 +180,19 @@ TEST_CASE("Action conflict resolution", "[simulation]") {
         std::vector<uint8_t> genome(100, 0);
 
         // Create two plants next to each other
-        Plant* plant1 = sim.add_plant({48, 50}, genome);
-        Plant* plant2 = sim.add_plant({52, 50}, genome);
+        // Add both before taking pointers: add_plant may move existing plants
+        const uint64_t id1 = sim.add_plant({48, 50}, genome)->id();
+        const uint64_t id2 = sim.add_plant({52, 50}, genome)->id();
+        Plant* plant1 = sim.find_plant(id1);
+        Plant* plant2 = sim.find_plant(id2);
+        REQUIRE(plant1 != nullptr);
+        REQUIRE(plant2 != nullptr);
 
         plant1->resources().energy = 1000.0f;
         plant2->resources().energy = 1000.0f;
 
         // Both try to place at {50, 50} (manual test would require brain setup)
         // For now, verify the infrastructure exists
-        REQUIRE(plant1 != nullptr);
-        REQUIRE(plant2 != nullptr);
     }
 }
 

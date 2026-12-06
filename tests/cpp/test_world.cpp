@@ -82,13 +82,16 @@ TEST_CASE("World terrain generation", "[world]") {
     }
 
     SECTION("Terrain has variation") {
-        World world(100, 100, 42);
+        // Terrain features are wide (perlin scales ~0.01), so sample enough
+        // of the world to span several of them.
+        constexpr int32_t kSize = 256;
+        World world(kSize, kSize, 42);
 
         float min_water = 1e9f, max_water = -1e9f;
         float min_nutrient = 1e9f, max_nutrient = -1e9f;
 
-        for (int32_t y = 0; y < 100; ++y) {
-            for (int32_t x = 0; x < 100; ++x) {
+        for (int32_t y = 0; y < kSize; ++y) {
+            for (int32_t x = 0; x < kSize; ++x) {
                 const WorldCell& cell = world.cell_at(x, y);
                 min_water = std::min(min_water, cell.water_level);
                 max_water = std::max(max_water, cell.water_level);
@@ -97,7 +100,7 @@ TEST_CASE("World terrain generation", "[world]") {
             }
         }
 
-        // water = base(1) + amplitude(2) * perlin[-1,1], range ≈ [0, 3]
+        // water = base + amplitude * perlin[-1,1], rescaled below water_min
         REQUIRE(max_water - min_water > 1.5f);
         REQUIRE(max_nutrient - min_nutrient > 1.0f);
     }
