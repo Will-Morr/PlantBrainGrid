@@ -624,3 +624,46 @@ TEST_CASE("The placement log only observes and is thread-count invariant",
     REQUIRE(on1.second.size() > 50);
     REQUIRE(on1.second == on8.second);
 }
+
+TEST_CASE("Brain coverage counts the bytes fetched as code", "[rules][coverage]") {
+    Simulation sim(40, 40, 1);
+    Plant* p = rich_plant(sim, {20, 20}, placer({{kLeaf, 1, 0}, {kRoot, -1, 0}}));
+    p->brain().enable_coverage(true);
+    sim.advance_tick();
+    const auto& cov = sim.plants()[0].brain().coverage();
+    REQUIRE(cov.size() == sim.plants()[0].brain().size());
+    // Two 4-byte PLACE_CELLs then HALT, starting after the registers
+    for (size_t a = 0; a < cov.size(); ++a) {
+        INFO("address " << a);
+        const bool code = a >= NUM_REGISTERS && a < NUM_REGISTERS + 9u;
+        REQUIRE(cov[a] == (code ? 1u : 0u));
+    }
+    Plant* q = sim.find_plant(sim.plants()[0].id());
+    q->brain().enable_coverage(false);
+    REQUIRE(q->brain().coverage().empty());
+}
+
+TEST_CASE("Brain coverage only observes", "[rules][coverage][threads]") {
+    auto run = [](bool coverage, unsigned threads) {
+        Simulation sim(64, 64, 5);
+        sim.set_thread_count(threads);
+        sim.enable_auto_spawn(true, 40);
+        std::vector<uint64_t> hashes;
+        for (int t = 0; t < 40; ++t) {
+            if (coverage) {
+                std::vector<uint64_t> ids;
+                for (const auto& p : sim.plants()) ids.push_back(p.id());
+                for (uint64_t id : ids) {
+                    Plant* p = sim.find_plant(id);
+                    if (!p->brain().coverage_enabled()) p->brain().enable_coverage(true);
+                }
+            }
+            sim.advance_tick();
+            hashes.push_back(sim.state_hash());
+        }
+        return hashes;
+    };
+    const auto off = run(false, 4);
+    REQUIRE(run(true, 1) == off);
+    REQUIRE(run(true, 8) == off);
+}

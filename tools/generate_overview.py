@@ -730,7 +730,8 @@ def plot_run_history(sim_log: str, img_dir: str, mark_tick=None) -> str:
     return "images/run_history.png"
 
 
-def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=500, seed=0) -> str:
+def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=500, seed=0,
+                     title="Genome relatedness", fname="relatedness.png") -> str:
     """Pairwise byte-difference heatmap, rows in dendrogram order, with a species
     colour strip along both axes."""
     from matplotlib.colors import ListedColormap
@@ -775,10 +776,10 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, max_plants=5
                              ha="right", va="center", fontsize=8, color="white")
             start = i
     fig.colorbar(im, cax=cax, label="bytes different")
-    strip_t.set_title(f"Genome relatedness — {len(order)} plants, dendrogram order", fontsize=10)
-    fig.savefig(os.path.join(img_dir, "relatedness.png"), dpi=150, bbox_inches="tight")
+    strip_t.set_title(f"{title} — {len(order)} plants, dendrogram order", fontsize=10)
+    fig.savefig(os.path.join(img_dir, fname), dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return "images/relatedness.png"
+    return f"images/{fname}"
 
 
 def plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water=None) -> str:
@@ -1262,6 +1263,83 @@ def plot_family_plan(members, plans, sp, fam_idx, img_dir, n_tracked) -> str:
                           pct=len(members) / max(n_tracked, 1) * 100)
 
 # ---------------------------------------------------------------------------
+# Brain usage: which genome addresses brains actually execute
+# ---------------------------------------------------------------------------
+
+def load_coverage(log_dir: str):
+    """{plant_id: (executed bool array per address, ticks watched)} from
+    coverage.parquet, or None if the log has none."""
+    path = os.path.join(log_dir, "coverage.parquet")
+    if not os.path.exists(path):
+        return None
+    t = pq.read_table(path).to_pydict()
+    out = {}
+    for pid, b, t0, t1 in zip(t["plant_id"], t["executed"], t["tick_from"], t["tick_to"]):
+        out[pid] = (np.unpackbits(np.frombuffer(b, dtype=np.uint8)).astype(bool), t1 - t0)
+    return out
+
+
+def brain_usage(pop, coverage, min_observed):
+    """Share of plants executing each address, over the analysed plants that
+    were watched for at least min_observed ticks (all covered ones if too few)."""
+    rows = [coverage[int(pid)] for pid in pop.ids if int(pid) in coverage]
+    watched = [e for e, span in rows if span >= min_observed]
+    if len(watched) < 10:
+        watched = [e for e, _ in rows]
+    if not watched:
+        return None, 0
+    E = np.array(watched)
+    return E.mean(axis=0), len(watched)
+
+
+def plot_brain_usage(exec_frac, mask, genomes, img_dir, threshold) -> str:
+    """Share of plants executing each address, against how conserved each
+    address is across the population, with the in-use region shaded."""
+    L = genomes.shape[1]
+    majority = np.array([np.bincount(genomes[:, j], minlength=256).max()
+                         for j in range(L)]) / max(len(genomes), 1)
+    x = np.arange(L)
+    fig, ax = plt.subplots(figsize=(10, 3.4))
+    start = None
+    for j in range(L + 1):  # shade runs of in-use addresses
+        inside = j < L and mask[j]
+        if inside and start is None:
+            start = j
+        if not inside and start is not None:
+            ax.axvspan(start - 0.5, j - 0.5, color="#4fc3f7", alpha=0.12, linewidth=0)
+            start = None
+    ax.plot(x, exec_frac, color="#4fc3f7", linewidth=0.9, label="share of plants executing")
+    ax.plot(x, majority, color="#ffb74d", linewidth=0.7, alpha=0.9,
+            label="share carrying the commonest byte")
+    ax.axhline(threshold, color="white", linestyle=":", linewidth=0.7)
+    ax.set_xlim(0, L)
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel("Brain address")
+    ax.set_ylabel("Share of plants")
+    ax.set_title(f"Brain usage — shaded: executed by ≥{threshold:.0%} of plants "
+                 f"({int(mask.sum())} of {L} bytes)", fontsize=10)
+    ax.legend(fontsize=8, loc="upper right")
+    ax.grid(True, alpha=0.2)
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "brain_usage.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return "images/brain_usage.png"
+
+
+def _runs(mask):
+    """'a–b, c–d' address ranges where mask is set."""
+    out, start = [], None
+    for j in range(len(mask) + 1):
+        inside = j < len(mask) and mask[j]
+        if inside and start is None:
+            start = j
+        if not inside and start is not None:
+            out.append(f"{start}–{j - 1}")
+            start = None
+    return ", ".join(out)
+
+
+# ---------------------------------------------------------------------------
 # --run: pick a run's checkpoint and replay it with logging
 # ---------------------------------------------------------------------------
 
@@ -1285,7 +1363,8 @@ def prepare_run(run_dir: str, snapshot_tick, replay_ticks: int):
     log_dir = os.path.join(work, "logs")
     # Re-replay caches from before placement tracking existed
     if not all(os.path.exists(os.path.join(log_dir, f))
-               for f in ("tick_stats.parquet", "placements.parquet", "bodies.parquet")):
+               for f in ("tick_stats.parquet", "placements.parquet", "bodies.parquet",
+                         "coverage.parquet")):
         sys.path.insert(0, _SCRIPT_DIR)
         from tree_of_life import _run_one_sim
         print(f"Replaying {snap} for {replay_ticks} ticks with logging...")
@@ -1332,6 +1411,12 @@ def main():
     parser.add_argument("--plan-threshold", type=float, default=0.5,
                         help="Body plans whose families differ by at most this Jaccard distance "
                              "(average linkage) are one plan family")
+    parser.add_argument("--exec-threshold", type=float, default=0.5,
+                        help="Brain addresses executed by at least this share of plants count "
+                             "as in use (for the executed-region relatedness)")
+    parser.add_argument("--exec-species-cut", type=float, default=0.65,
+                        help="Executed-region groups: average-linkage cut as a share of the "
+                             "in-use bytes")
     parser.add_argument("--min-observed", type=int, default=300,
                         help="Only plants watched for at least this many replay ticks get a plan")
     parser.add_argument("--max-plants", type=int, default=6000,
@@ -1505,6 +1590,47 @@ def main():
     md()
     md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, seed=args.seed)})")
     md()
+
+    # ── Brain usage and executed-region relatedness ──────────────────────────
+    coverage = load_coverage(log_dir)
+    exec_frac = None
+    if coverage:
+        exec_frac, n_cov = brain_usage(pop, coverage, args.min_observed)
+    if exec_frac is not None:
+        print("Analysing brain usage...")
+        mask = exec_frac >= args.exec_threshold
+        L = int(mask.sum())
+        per_plant = [int(coverage[int(p)][0].sum()) for p in pop.ids if int(p) in coverage]
+        md("### Brain usage")
+        md()
+        md(f"Which brain addresses plants execute as code (opcodes and their arguments) "
+           f"during the replay, over {n_cov:,} plants watched for {args.min_observed}+ ticks.")
+        md()
+        md(f"- In use (executed by ≥{args.exec_threshold:.0%} of plants): **{L} of "
+           f"{pop.genomes.shape[1]} bytes**, at addresses {_runs(mask) or 'none'}")
+        md(f"- Bytes a plant executes: {np.median(per_plant):.0f} median")
+        md()
+        md(f"![Brain usage]({plot_brain_usage(exec_frac, mask, pop.genomes, img_dir, args.exec_threshold)})")
+        md()
+        if L >= 8:
+            sub = pop.genomes[:, mask]
+            ex_thr = args.exec_species_cut * L
+            ex_labels, ex_order, ex_d, ex_groups = cluster_species(sub, ex_thr, args.min_species_size)
+            n_ex = int(ex_labels.max() + 1) if (ex_labels >= 0).any() else 0
+            md("### Relatedness in the executed region")
+            md()
+            md(f"The same comparison using only the {L} in-use bytes. Groups here are "
+               f"average-linkage clusters on those bytes, cut at {ex_thr:.0f} bytes "
+               f"({args.exec_species_cut:.0%} of the region): **{n_ex}** groups of "
+               f"{args.min_species_size}+ plants, {(ex_labels < 0).mean() * 100:.0f}% of plants "
+               f"in smaller ones. Median difference between plants: {np.median(ex_d):.0f} of "
+               f"{L} bytes (genome-wide: {np.median(cond_d):.0f} of {pop.genomes.shape[1]}).")
+            md()
+            img = plot_relatedness(sub, ex_labels, ex_order, make_palette(n_ex), img_dir,
+                                   seed=args.seed, title="Executed-region relatedness",
+                                   fname="relatedness_executed.png")
+            md(f"![Executed-region relatedness]({img})")
+            md()
     md("### Where each species lives")
     md()
     md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water)})")

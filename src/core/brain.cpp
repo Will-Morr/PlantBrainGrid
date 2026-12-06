@@ -88,6 +88,7 @@ uint16_t Brain::pop_stack() {
 }
 
 uint8_t Brain::read_arg() {
+    if (!coverage_.empty() && ip_ < coverage_.size()) ++coverage_[ip_];
     uint8_t val = read(ip_);
     ++ip_;
     if (ip_ >= memory_.size()) {

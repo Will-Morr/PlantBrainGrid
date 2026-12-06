@@ -311,6 +311,16 @@ PYBIND11_MODULE(_plantbraingrid, m) {
             d["steps"] = steps;
             return d;
         })
+        .def("enable_coverage", &Brain::enable_coverage, py::arg("enable") = true,
+             "Count code fetches per memory address (opcodes and their arguments) "
+             "from now on. Observation only.")
+        .def("coverage_enabled", &Brain::coverage_enabled)
+        .def("coverage", [](const Brain& b) {
+            const auto& c = b.coverage();
+            py::array_t<uint32_t> out(py::array::ShapeContainer{static_cast<py::ssize_t>(c.size())});
+            std::copy(c.begin(), c.end(), out.mutable_data());
+            return out;
+        }, "Code fetches per memory address since coverage was enabled (empty if off)")
         .def("memory", [](const Brain& b) {
             return py::bytes(reinterpret_cast<const char*>(b.memory().data()), b.memory().size());
         })

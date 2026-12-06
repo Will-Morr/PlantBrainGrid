@@ -433,3 +433,21 @@ class TestPlacementLog:
         assert rows == [(-1, 0, 4, 0, True), (0, 2, 2, 3, False), (1, 0, 2, 0, True)]
         assert set(log["tick"].tolist()) == {0}
         assert len(sim.take_placement_log()["tick"]) == 0  # taking clears it
+
+
+class TestBrainCoverage:
+    """Brain.enable_coverage / coverage."""
+
+    def test_counts_code_bytes(self):
+        sim = pbg.Simulation(40, 40, 1)
+        # PLACE_CELL leaf (+1,0) then HALT at address 12
+        genome = [0] * 8 + [0x60, 2, 1, 0, 0x01] + [0] * 1011
+        plant = sim.add_plant(pbg.GridCoord(20, 20), genome)
+        plant.resources().energy = 500.0
+        assert len(plant.brain().coverage()) == 0
+        plant.brain().enable_coverage(True)
+        sim.advance_tick()
+        cov = sim.plants()[0].brain().coverage()
+        assert len(cov) == 1024
+        assert cov[8:12].tolist() == [1, 1, 1, 1]
+        assert cov[:8].sum() == 0 and cov[13:].sum() == 0

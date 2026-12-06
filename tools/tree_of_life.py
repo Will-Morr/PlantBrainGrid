@@ -286,8 +286,10 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
     """Run a single simulation from a save file, logging to out_dir.
 
     Besides the event logs, writes placements.parquet (every cell placement
-    brains attempted, aggregated per plant, offset, type and outcome) and
-    bodies.parquet (every plant's cells every body_every ticks).
+    brains attempted, aggregated per plant, offset, type and outcome),
+    bodies.parquet (every plant's cells every body_every ticks) and
+    coverage.parquet (which brain addresses each plant executed as code during
+    the replay, recorded when it dies or at the end).
 
     This function runs in a subprocess via ProcessPoolExecutor, so it must
     import _plantbraingrid fresh (not shared across processes).
@@ -377,6 +379,13 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
         "plant_events": Sink(os.path.join(out_dir, "plant_events.parquet"), plant_events_schema),
         "genomes": Sink(os.path.join(out_dir, "genomes.parquet"), genomes_schema),
         "reproduction_events": Sink(os.path.join(out_dir, "reproduction_events.parquet"), reproduction_schema),
+        "coverage": Sink(os.path.join(out_dir, "coverage.parquet"), pa.schema([
+            ("plant_id",  pa.int64()),
+            ("tick_from", pa.int64()),   # coverage counted from this tick ...
+            ("tick_to",   pa.int64()),   # ... to this one (death or end of replay)
+            ("fetches",   pa.int64()),   # code bytes fetched in total
+            ("executed",  pa.binary()),  # np.packbits(coverage > 0), one bit per address
+        ])),
         "bodies": Sink(os.path.join(out_dir, "bodies.parquet"), pa.schema([
             ("tick",      pa.int64()),
             ("plant_id",  pa.int64()),
@@ -409,7 +418,22 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
 
     current_tick = [sim.tick()]
 
+    coverage_from = {}
+
+    def start_coverage(p):
+        p.brain().enable_coverage(True)
+        coverage_from[p.id()] = current_tick[0]
+
+    def record_coverage(p, tick):
+        cov = p.brain().coverage()
+        if len(cov) == 0:
+            return
+        sinks["coverage"].append(
+            plant_id=p.id(), tick_from=coverage_from.get(p.id(), tick), tick_to=tick,
+            fetches=int(cov.sum()), executed=np.packbits(cov > 0).tobytes())
+
     def on_birth(p):
+        start_coverage(p)
         pos = p.primary_position()
         res = p.resources()
         sinks["plant_events"].append(
@@ -424,6 +448,7 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
         )
 
     def on_death(p):
+        record_coverage(p, current_tick[0])
         pos = p.primary_position()
         res = p.resources()
         sinks["plant_events"].append(
@@ -492,6 +517,9 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
             chunk = _placement_chunk(sim.take_placement_log())
             if chunk is not None:
                 placement_chunks.append(chunk)
+
+    for p in sim.plants():
+        record_coverage(p, sim.tick())
 
     if placement_chunks:
         pq.write_table(_aggregate_placements(placement_chunks),

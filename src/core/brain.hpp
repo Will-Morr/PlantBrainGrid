@@ -121,6 +121,15 @@ public:
     void enable_tracing(bool enable) { trace_enabled_ = enable; }
     const std::optional<ExecutionTrace>& last_trace() const { return last_trace_; }
 
+    // Execution coverage, for analysis: while enabled, counts how many times
+    // each memory address was fetched as code (an opcode or one of its
+    // arguments). Observation only; enabling starts the counts from zero.
+    void enable_coverage(bool enable) {
+        coverage_.assign(enable ? memory_.size() : 0, 0);
+    }
+    bool coverage_enabled() const { return !coverage_.empty(); }
+    const std::vector<uint32_t>& coverage() const { return coverage_; }
+
     // Mate selection
     MateSearchState& mate_search() { return mate_search_; }
     const MateSearchState& mate_search() const { return mate_search_; }
@@ -137,6 +146,7 @@ private:
     bool halted_ = false;
     bool trace_enabled_ = false;
     std::optional<ExecutionTrace> last_trace_;
+    std::vector<uint32_t> coverage_;        // per-address code fetches (empty = off)
     std::vector<uint16_t> call_stack_;
     MateSearchState mate_search_;
 
