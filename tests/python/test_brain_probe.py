@@ -228,7 +228,9 @@ def test_body_rendering(tmp_path, capsys):
     assert sorted((n, dx, dy) for n, dx, dy, _ in layout) == [
         ("FiberRoot", 0, 1), ("SmallLeaf", -1, 0), ("SmallLeaf", 0, -1), ("SmallLeaf", 1, 0)]
     econ = economics(layout)
-    assert econ["build"][0] == 38.0 and econ["income"][0] == 3.0
+    import _plantbraingrid as pbg
+    assert econ["build"][0] == 38.0
+    assert econ["income"][0] == pytest.approx(3 * pbg.get_config().small_leaf_energy_rate)
     assert os.path.getsize(render_card(layout, str(tmp_path / "c.png"), sim=sim, plant=plant))
     assert os.path.getsize(render_gallery([("a", layout), ("b", [])], str(tmp_path / "g.png")))
 

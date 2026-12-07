@@ -47,7 +47,12 @@ struct Config {
     float instruction_limit_penalty = 5.0f;
 
     // Resources (income rates)
-    float small_leaf_energy_rate = 1.0f;
+    // SmallLeaf at 0.75 (was 1.0) keeps energy scarce enough that BigLeaf's
+    // 5x output pays: with 1.0 SmallLeaf plants out-competed BigLeaf everywhere,
+    // at 0.5 BigLeaf took most of the map. At 0.75 BigLeaf + FiberRoot holds
+    // the nutrient patches and SmallLeaf + TapRoot the bare soil (13 mixed
+    // founder bodies, 350x350 seed 64, both present through 500k ticks).
+    float small_leaf_energy_rate = 0.75f;
     float big_leaf_energy_rate = 5.0f;
     float big_leaf_water_cost = 2.0f;
     float big_leaf_nutrient_cost = 1.5f;
@@ -65,7 +70,7 @@ struct Config {
     //                              energy  water  nutrients  energy  water  nutrients
     CellCosts primary_costs         = { 10,  0,   0,   0.1,   0,    0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
-    CellCosts big_leaf_costs        = { 25,  0,   10,  0,     0.4,  0.3 };
+    CellCosts big_leaf_costs        = { 25,  0,   10,  0,     0.2,  0.3 };  // water 0.2 (was 0.4)
     CellCosts fiber_root_costs      = { 8,   0,   0,   0.2,   0,    0   };
     CellCosts tap_root_costs        = { 12,  0,   0,   0.1,   0,    0   };
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0,    0   };

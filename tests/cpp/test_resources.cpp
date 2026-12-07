@@ -202,7 +202,8 @@ TEST_CASE("Maintenance costs", "[resources]") {
         Resources m1 = ResourceSystem::calculate_maintenance(plant1);
         Resources m2 = ResourceSystem::calculate_maintenance(plant2);
 
-        REQUIRE(m2.water > m1.water);
+        // Same water upkeep per leaf tile; BigLeaf's extra upkeep is nutrients
+        REQUIRE(m2.water >= m1.water);
         REQUIRE(m2.nutrients > m1.nutrients);
     }
 

@@ -8,15 +8,15 @@
 ;       + FiberRoot (+0,+1)   [all cells directly adjacent to primary]
 ;   Build costs: Anther(10E) + 2×SmallLeaf(20E) + FiberRoot(8E) = 38 energy
 ;
-; Net income (fully grown, avg light=1.0):
-;   Energy:  2 SmallLeaf × 1.0 × light − primary(0.1) − anther(0.2) − fiberroot(0.2)
-;            = 2.0 − 0.5 = +1.5 E/tick on average
-;   Winter:  2 × 0.25 − 0.5 = 0 E/tick  (breakeven, no starvation)
-;   Water:   fiberroot(1.5) + primary(0.2) − 2×leaf(0.2) = +1.3 W/tick
+; Net income (fully grown; light averages 0.8 over the seasons, 0.3 in winter):
+;   Energy:  2 SmallLeaf × 0.75 × light − primary(0.1) − anther(0.2) − fiberroot(0.2)
+;            = 1.2 − 0.5 = +0.7 E/tick on average
+;   Winter:  2 × 0.75 × 0.3 − 0.5 = −0.05 E/tick  (−10E over a winter, covered by stores)
+;   Water:   fiberroot(1.2 × soil water) + primary(0.2 × soil water) − 2×leaf(0.2)
 ;
-; Seed child resources: energy≈47E, water≈31W, nutrients≈20N
-;   Child builds body (38E) → 9E remaining; earns 1.5E/tick on avg
-;   At LAUNCH_SEED (500 ticks later): ~758E → always launches viable seeds
+; Seed child resources: energy≈39E, water≈4W, nutrients≈20N
+;   Child builds body (38E) → ~1E remaining; earns ~0.7E/tick on avg
+;   At LAUNCH_SEED (500 ticks later): ~300E (the cap) → always launches viable seeds
 ;
 ; The 499-HALT accumulation window spans half a season, averaging out
 ; light variation so winter-born children still reach the energy threshold.

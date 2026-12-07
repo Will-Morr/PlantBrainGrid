@@ -18,8 +18,8 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | Cell | Description | Key stats |
 |------|-------------|-----------|
 | **Primary** | The plant's origin cell. Destroying it kills the plant. Draws a small amount of water passively. | water +0.2/tick |
-| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. | energy +1.0/tick, costs 10E to build |
-| **BigLeaf** | High energy output but consumes water and nutrients. | energy +5.0/tick, costs 25E+10N to build |
+| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. | energy +0.75/tick, costs 10E to build, 0.2W/tick upkeep |
+| **BigLeaf** | High energy output but consumes water and nutrients. | energy +5.0/tick, costs 25E+10N to build, 0.2W+0.3N/tick upkeep |
 | **FiberRoot** | Extracts water and nutrients from the soil. | water +1.2/tick, nutrients +1.0/tick |
 | **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients (enough for about one Thorn on richer soil). | water +3.5/tick, nutrients +0.12/tick |
 | **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build |
