@@ -32,7 +32,33 @@ _root = os.path.join(os.path.dirname(__file__), '..')
 sys.path.insert(0, os.path.join(_root, 'src', 'python'))
 sys.path.insert(0, _root)  # _plantbraingrid.so lives here
 
-from _plantbraingrid import Simulation, GridCoord
+from _plantbraingrid import Simulation, GridCoord, get_config
+
+OVERRIDES_FILE = "config_overrides.txt"
+
+
+def apply_config_overrides(sets):
+    """Apply --set key=value overrides (key may be nested, e.g.
+    big_leaf_costs.maintain_water=0.2) to the global config. They are saved to
+    ./config_overrides.txt (the run directory) and reapplied when a run resumes
+    without --set, so a resumed run keeps its rules."""
+    if not sets and os.path.exists(OVERRIDES_FILE):
+        sets = [l.strip() for l in open(OVERRIDES_FILE) if l.strip()]
+    elif sets:
+        with open(OVERRIDES_FILE, "w") as f:
+            f.write("\n".join(sets) + "\n")
+    cfg = get_config()
+    for kv in sets:
+        key, value = kv.split("=", 1)
+        *path, field = key.split(".")
+        obj = cfg
+        for p in path:
+            obj = getattr(obj, p)
+        old = getattr(obj, field)
+        setattr(obj, field, type(old)(float(value)))
+        if path:  # nested structs come back by value: write the parent back
+            setattr(cfg, path[0], obj)
+        print(f"Config: {key} = {getattr(obj, field)} (default {old})")
 
 
 def _find_latest_backup(backup_dir="sim_backup"):
@@ -62,9 +88,15 @@ def _founder_positions(width, height, seed, spread, n=20):
     return sorted(pos)
 
 
+def _genome_paths(genome_path):
+    """One path, or several separated by commas (mixed founders)."""
+    return [g for g in genome_path.split(',') if g]
+
+
 def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME, spread=False):
-    """Create the simulation and seed it with 20 plants of the given genome, in
-    a row at the centre or (spread) scattered over the map.
+    """Create the simulation and seed it with 20 plants of each given genome
+    (genome_path may list several, comma-separated; their founders alternate),
+    in a row at the centre or (spread) scattered over the map.
 
     If a backup exists in sim_backup/, the most recent one is loaded instead of
     starting fresh. Returns (sim, n_plants, resumed_from) where resumed_from is
@@ -82,10 +114,11 @@ def _build_sim(width, height, seed, is_random=False, genome_path=DEFAULT_GENOME,
 
     n_placed = 0
     if not is_random:
-        genome = list(open(genome_path, 'rb').read())
+        genomes = [list(open(g, 'rb').read()) for g in _genome_paths(genome_path)]
 
-        for x, y in _founder_positions(width, height, seed, spread):
-            plant = sim.add_plant(GridCoord(x, y), genome)
+        positions = _founder_positions(width, height, seed, spread, n=20 * len(genomes))
+        for i, (x, y) in enumerate(positions):
+            plant = sim.add_plant(GridCoord(x, y), genomes[i % len(genomes)])
             plant.resources().energy    = 20000.0
             plant.resources().water     = 1000.0
             plant.resources().nutrients = 1000.0
@@ -106,7 +139,7 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
         where = "spread over the map" if spread else "at centre"
-        print(f"Start:  {n_plants} plants {where} ({os.path.basename(genome_path)})")
+        print(f"Start:  {n_plants} plants {where} ({', '.join(os.path.basename(g) for g in _genome_paths(genome_path))})")
     print()
 
     report_every = max(1, ticks // 20) if ticks else 1000
@@ -152,7 +185,7 @@ def run_visual(width, height, seed, fullscreen=False, backup_every_nth=10000, ti
         print(f"Resumed from: {resumed_from}  tick={sim.tick()}")
     else:
         where = "spread over the map" if spread else "at centre"
-        print(f"Start:  {n_plants} plants {where} ({os.path.basename(genome_path)})")
+        print(f"Start:  {n_plants} plants {where} ({', '.join(os.path.basename(g) for g in _genome_paths(genome_path))})")
     print("Controls: WASD/arrows=pan  scroll=zoom  space=pause  N=step  ,/.=speed  1=water  2=nutrients  click=select")
     print()
 
@@ -200,11 +233,16 @@ def main():
                         dest='ticks_per_frame',
                         help='Print progress every N ticks (default: 50)')
     parser.add_argument('--genome', default=DEFAULT_GENOME,
-                        help='Assembled genome (.bin) for the starting plants (default: reproducer.bin)')
+                        help='Assembled genome (.bin) for the starting plants, or several comma-separated '
+                             '(20 founders of each, alternating) (default: reproducer.bin)')
     parser.add_argument('--spread', action='store_true',
                         help='Scatter the founders over the map instead of a row at the centre')
+    parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
+                        help='Override a config value, e.g. --set big_leaf_costs.maintain_water=0.2 '
+                             '(repeatable; saved in the run directory and reapplied on resume)')
     parser.add_argument('--random-plants',     type=bool, default=False, dest='random_plants')    
     args = parser.parse_args()
+    apply_config_overrides(args.set)
 
     if args.headless:
         run_headless(args.width, args.height, args.seed, args.ticks,

@@ -4,12 +4,15 @@
 # --restart starts a fresh one, --resume <run dir> resumes that run (size and seed come from its name).
 # --genome <name> starts plants from examples/<name>.asm instead of reproducer.asm; those runs are
 # kept apart as runs/<timestamp>_<size>_s<seed>_<name>/ (pass the same --genome to resume them).
+# --genome a,b starts 20 founders of each (mixed founders), in runs/..._s<seed>_a+b/.
+# --genome <dir> (examples/<dir>/*.asm) starts 20 founders of every genome in it, in runs/..._s<seed>_<dir>/.
 # Usage: ./big_sim.sh [size] [seed] [--restart | --resume <run dir>] [--genome <name>] [extra flags]
 #        (defaults: 1024, 64, reproducer)
 #   e.g. ./big_sim.sh 2048 64 --headless            (runs until stopped; output also goes to the run's sim.log)
 #        ./big_sim.sh 350 --headless                (seed defaults to 64)
 #        ./big_sim.sh --resume runs/20261206_003431_350_s64
 #        ./big_sim.sh 350 --genome bigleaf_reproducer --headless --spread   (founders scattered over the map)
+#        ./big_sim.sh 350 --genome reproducer,bigleaf_reproducer --headless --spread   (both founders)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
@@ -49,10 +52,11 @@ if [[ -n $RESUME ]]; then
     [[ -f $RESUME ]] && RESUME=$(dirname "$(dirname "$RESUME")")   # a checkpoint file: use its run
     [[ -d $RESUME/sim_backup ]] || { echo "No sim_backup/ checkpoints in $RESUME" >&2; exit 2; }
     RUN=$(cd "$RESUME" && pwd)
-    if [[ $(basename "$RUN") =~ _([0-9]+)_s([0-9]+)(_([A-Za-z0-9_]+))?$ ]]; then
+    if [[ $(basename "$RUN") =~ _([0-9]+)_s([0-9]+)(_([A-Za-z0-9_+]+))?$ ]]; then
         SIZE=${POSITIONAL[0]:-${BASH_REMATCH[1]}}
         SEED=${POSITIONAL[1]:-${BASH_REMATCH[2]}}
         GENOME=${BASH_REMATCH[4]:-$GENOME}
+        GENOME=${GENOME//+/,}
     else
         SIZE=${POSITIONAL[0]:-1024}
         SEED=${POSITIONAL[1]:-64}
@@ -64,9 +68,24 @@ fi
 for v in "$SIZE" "$SEED"; do
     [[ $v =~ ^[0-9]+$ ]] || { echo "size and seed must be numbers (got '$v')" >&2; exit 2; }
 done
-GENOME=${GENOME%.asm}
-GENOME=${GENOME##*/}
-[[ -f $ROOT/examples/$GENOME.asm ]] || { echo "No examples/$GENOME.asm" >&2; exit 2; }
+GENOMES=()
+GENOME=${GENOME%/}
+if [[ $GENOME != *,* && -d $ROOT/examples/${GENOME##*/} ]]; then
+    GENOME=${GENOME##*/}
+    for f in "$ROOT/examples/$GENOME"/*.asm; do
+        [[ -f $f ]] && GENOMES+=("$GENOME/$(basename "${f%.asm}")")
+    done
+    [[ ${#GENOMES[@]} -gt 0 ]] || { echo "No .asm files in examples/$GENOME/" >&2; exit 2; }
+else
+    IFS=, read -ra _G <<< "$GENOME"
+    for g in "${_G[@]}"; do
+        g=${g%.asm}
+        g=${g##*/}
+        [[ -f $ROOT/examples/$g.asm ]] || { echo "No examples/$g.asm" >&2; exit 2; }
+        GENOMES+=("$g")
+    done
+    GENOME=$(IFS=+; echo "${GENOMES[*]}")
+fi
 SUFFIX=""
 [[ $GENOME == reproducer ]] || SUFFIX="_$GENOME"
 
@@ -101,11 +120,15 @@ for so in "$ROOT"/build-sim/_plantbraingrid*.so; do
     cmp -s "$so" "$dest" || { cp "$so" "$dest.tmp$$" && mv -f "$dest.tmp$$" "$dest"; }
 done
 
-python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/$GENOME.asm"
+BINS=()
+for g in "${GENOMES[@]}"; do
+    python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/$g.asm"
+    BINS+=("$ROOT/examples/$g.bin")
+done
 echo "Output: $RUN"
 cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
 python3 -u "$ROOT/examples/single_reproducer.py" --seed "$SEED" --width "$SIZE" --height "$SIZE" \
-  --ticks-per-frame 500 --backup-every-nth 10000 --genome "$ROOT/examples/$GENOME.bin" \
+  --ticks-per-frame 500 --backup-every-nth 10000 --genome "$(IFS=,; echo "${BINS[*]}")" \
   ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -a sim.log
 status=${PIPESTATUS[0]}
 # A SIGKILL to the whole process group (e.g. an agent's session being torn down)
