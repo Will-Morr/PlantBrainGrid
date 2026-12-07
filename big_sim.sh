@@ -4,6 +4,7 @@
 # --restart starts a fresh one, --resume <run dir> resumes that run (size and seed come from its name).
 # --genome <name> starts plants from examples/<name>.asm instead of reproducer.asm; those runs are
 # kept apart as runs/<timestamp>_<size>_s<seed>_<name>/ (pass the same --genome to resume them).
+# --genome <dir>/<name> (or just <name> if unique) picks one founder from a subfolder of examples/.
 # --genome a,b starts 20 founders of each (mixed founders), in runs/..._s<seed>_a+b/.
 # --genome <dir> (examples/<dir>/*.asm) starts 20 founders of every genome in it, in runs/..._s<seed>_<dir>/.
 # Usage: ./big_sim.sh [size] [seed] [--restart | --resume <run dir>] [--genome <name>] [extra flags]
@@ -80,11 +81,17 @@ else
     IFS=, read -ra _G <<< "$GENOME"
     for g in "${_G[@]}"; do
         g=${g%.asm}
-        g=${g##*/}
-        [[ -f $ROOT/examples/$g.asm ]] || { echo "No examples/$g.asm" >&2; exit 2; }
+        g=${g#examples/}
+        if [[ ! -f $ROOT/examples/$g.asm ]]; then
+            # A bare name (as a resumed run's directory gives it) may live in a subfolder
+            _M=("$ROOT"/examples/*/"${g##*/}".asm)
+            [[ ${#_M[@]} -eq 1 && -f ${_M[0]} ]] || { echo "No examples/$g.asm" >&2; exit 2; }
+            g=${_M[0]#"$ROOT"/examples/}
+            g=${g%.asm}
+        fi
         GENOMES+=("$g")
     done
-    GENOME=$(IFS=+; echo "${GENOMES[*]}")
+    GENOME=$(IFS=+; echo "${GENOMES[*]##*/}")
 fi
 SUFFIX=""
 [[ $GENOME == reproducer ]] || SUFFIX="_$GENOME"
