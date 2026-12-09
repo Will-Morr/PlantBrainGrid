@@ -28,8 +28,7 @@ struct Seed {
 };
 
 // What mate scoring needs to know about a candidate. MateIndex stores these,
-// so a search reads the Plant itself only for criteria that need its cells or
-// genome.
+// so a search reads the Plant itself only when counting cells of a requested type.
 struct MateCandidate {
     uint64_t id = 0;
     GridCoord pos;
@@ -165,8 +164,7 @@ public:
 
 private:
     // Calculate score for a potential mate
-    // `plant` is the candidate's Plant; it is only read for criteria that
-    // need cells or the genome.
+    // Cell-type counts are read from the candidate plant.
     static float calculate_mate_score(
         const Plant& mother,
         const MateCandidate& candidate,

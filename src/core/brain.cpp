@@ -748,14 +748,6 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             break;
         }
 
-        case OP_MATE_BY_DIFFERENCE: {
-            uint8_t max_dist = read_arg<Trace>();
-            uint8_t magnitude = read_arg<Trace>();
-            mate_search_.max_distance = std::max(mate_search_.max_distance, static_cast<float>(max_dist));
-            mate_search_.criteria.push_back({MATE_CRIT_DIFFERENCE, magnitude});
-            break;
-        }
-
         case OP_MATE_BY_CELL_COUNT: {
             uint8_t max_dist  = read_arg<Trace>();
             uint8_t cell_type = read_arg<Trace>();

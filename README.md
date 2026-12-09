@@ -513,7 +513,6 @@ Each `MATE_BY_*` adds a weighted criterion to this tick's mate search (cleared e
 | 0x81 | MATE_BY_AGE | max_dist8, magnitude8 | Age / 100 |
 | 0x82-0x84 | MATE_BY_ENERGY, _WATER, _NUTRIENTS | max_dist8, magnitude8 | The candidate's stores (byte scale) |
 | 0x85 | MATE_BY_DISTANCE | max_dist8, magnitude8 | Search radius − distance (closer is better) |
-| 0x87 | MATE_BY_DIFFERENCE | max_dist8, magnitude8 | Share of genome bytes that differ × 255 |
 | 0x88 | MATE_BY_CELL_COUNT | max_dist8, type8, target8, magnitude8 | Peaks when the candidate has `target` cells of that type |
 | 0x89 | LAUNCH_SEED | recomb8, energy8, water8, nutrients8, power8, dx8, dy8, mode8 | Launch a seed (below) |
 

@@ -67,7 +67,6 @@ Assembly format:
     MATE_BY_WATER       max_dist, magnitude
     MATE_BY_NUTRIENTS   max_dist, magnitude
     MATE_BY_DISTANCE    max_dist, magnitude   ; prefer closer mates
-    MATE_BY_DIFFERENCE  max_dist, magnitude   ; prefer genetically different
     MATE_BY_CELL_COUNT  max_dist, cell_type, target_count, magnitude
                                               ; prefer mates with target_count cells of cell_type
     LAUNCH_SEED recomb, energy, water, nutrients, power, dx, dy, placement
@@ -141,7 +140,6 @@ OPCODES = {
     "MATE_BY_WATER":      (0x83, "imm8 imm8"),
     "MATE_BY_NUTRIENTS":  (0x84, "imm8 imm8"),
     "MATE_BY_DISTANCE":   (0x85, "imm8 imm8"),
-    "MATE_BY_DIFFERENCE": (0x87, "imm8 imm8"),
     "MATE_BY_CELL_COUNT": (0x88, "imm8 ctype imm8 imm8"),
     "LAUNCH_SEED":        (0x89, "recomb imm8 imm8 imm8 imm8 rel8 rel8 placement"),
 }

@@ -65,7 +65,6 @@ OPCODES: Dict[int, Tuple[str, int]] = {
     0x83: ("MATE_BY_WATER", 2),
     0x84: ("MATE_BY_NUTRIENTS", 2),
     0x85: ("MATE_BY_DISTANCE", 2),
-    0x87: ("MATE_BY_DIFFERENCE", 2),
     0x88: ("MATE_BY_CELL_COUNT", 4),  # max_dist, cell_type, target_count, magnitude
     0x89: ("LAUNCH_SEED", 8),         # recomb, energy, water, nutrients, power, dx, dy, placement
 }
@@ -228,7 +227,7 @@ def format_instruction(name: str, args: List[int]) -> str:
         dy = _masked_offset(args[1])
         return f"REMOVE_CELL ({dx:+d},{dy:+d})"
     if name in ("MATE_BY_SIZE", "MATE_BY_AGE", "MATE_BY_ENERGY", "MATE_BY_WATER",
-                "MATE_BY_NUTRIENTS", "MATE_BY_DISTANCE", "MATE_BY_DIFFERENCE"):
+                "MATE_BY_NUTRIENTS", "MATE_BY_DISTANCE"):
         return f"{name} max_dist={args[0]}, magnitude={args[1]}"
     if name == "MATE_BY_CELL_COUNT":
         ctype = CELL_TYPE_NAMES.get(args[1] % 14, f"Type{args[1]}")

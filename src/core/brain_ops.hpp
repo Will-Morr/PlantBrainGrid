@@ -70,7 +70,6 @@ constexpr uint8_t OP_MATE_BY_ENERGY     = 0x82;
 constexpr uint8_t OP_MATE_BY_WATER      = 0x83;
 constexpr uint8_t OP_MATE_BY_NUTRIENTS  = 0x84;
 constexpr uint8_t OP_MATE_BY_DISTANCE   = 0x85;
-constexpr uint8_t OP_MATE_BY_DIFFERENCE = 0x87;
 constexpr uint8_t OP_MATE_BY_CELL_COUNT = 0x88;
 constexpr uint8_t OP_LAUNCH_SEED        = 0x89;
 
@@ -81,7 +80,6 @@ constexpr uint8_t MATE_CRIT_ENERGY     = 2;
 constexpr uint8_t MATE_CRIT_WATER      = 3;
 constexpr uint8_t MATE_CRIT_NUTRIENTS  = 4;
 constexpr uint8_t MATE_CRIT_DISTANCE   = 5;
-constexpr uint8_t MATE_CRIT_DIFFERENCE = 7;
 constexpr uint8_t MATE_CRIT_CELL_COUNT = 8;
 
 }  // namespace pbg
