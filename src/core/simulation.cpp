@@ -3,6 +3,7 @@
 #include "core/config.hpp"
 #include "core/rng.hpp"
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -1199,9 +1200,14 @@ private:
 
 }  // namespace
 
-void Simulation::save_state(const std::string& filename) const {
-    std::ofstream file(filename, std::ios::binary);
-    if (!file) return;
+bool Simulation::save_state(const std::string& filename) const {
+    // Write to a hidden temp file and rename it into place, so a full disk or
+    // a crash never leaves a truncated save where the newest checkpoint goes.
+    const std::filesystem::path target(filename);
+    const std::filesystem::path tmp =
+        target.parent_path() / ("." + target.filename().string() + ".tmp");
+    std::ofstream file(tmp, std::ios::binary);
+    if (!file) return false;
     Writer w(file);
 
     w.put(kSaveMagic);
@@ -1269,6 +1275,16 @@ void Simulation::save_state(const std::string& filename) const {
         w.put(static_cast<uint8_t>(seed.in_flight));
         w.put(seed.flight_ticks_remaining);
     }
+
+    file.close();
+    std::error_code ec;
+    if (!file) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+    return !ec;
 }
 
 void Simulation::load_state(const std::string& filename) {

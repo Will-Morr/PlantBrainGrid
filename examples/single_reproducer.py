@@ -32,7 +32,7 @@ _root = os.path.join(os.path.dirname(__file__), '..')
 sys.path.insert(0, os.path.join(_root, 'src', 'python'))
 sys.path.insert(0, _root)  # _plantbraingrid.so lives here
 
-from _plantbraingrid import Simulation, GridCoord, get_config
+from _plantbraingrid import Simulation, GridCoord, get_config, prune_checkpoints
 
 OVERRIDES_FILE = "config_overrides.txt"
 
@@ -66,7 +66,8 @@ def _find_latest_backup(backup_dir="sim_backup"):
     if not os.path.isdir(backup_dir):
         return None
     entries = sorted(
-        (e for e in os.listdir(backup_dir) if not e.startswith('.')),
+        (e for e in os.listdir(backup_dir)
+         if not e.startswith('.') and os.path.getsize(os.path.join(backup_dir, e)) > 0),
         reverse=True,
     )
     return os.path.join(backup_dir, entries[0]) if entries else None
@@ -160,7 +161,8 @@ def run_headless(width, height, seed, ticks, backup_every_nth=10000, is_random=F
         abs_tick = tick_offset + tick + 1
         if backup_every_nth > 0 and abs_tick % backup_every_nth == 0:
             os.makedirs("sim_backup", exist_ok=True)
-            sim.save_state(f"sim_backup/{abs_tick:016d}")
+            if sim.save_state(f"sim_backup/{abs_tick:016d}"):
+                prune_checkpoints("sim_backup")
 
     final = sim.plant_count()
     print(f"Done — {final} plant{'s' if final != 1 else ''} alive after {ticks} ticks.")

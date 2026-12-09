@@ -55,6 +55,16 @@ struct Frame {
     std::string error;           // set if a tick threw; the runner then pauses
 };
 
+// Checkpoint retention for a directory of <tick, 16 digits> saves: keeps the
+// newest `keep_recent` and every checkpoint whose tick is a multiple of
+// `keep_every` (0 = none), deletes the rest. Also deletes empty files and
+// stale hidden .tmp files left by interrupted saves. Returns the number deleted.
+inline constexpr size_t kCheckpointKeepRecent = 20;
+inline constexpr uint64_t kCheckpointKeepEvery = 500000;
+size_t prune_checkpoints(const std::string& directory,
+                         size_t keep_recent = kCheckpointKeepRecent,
+                         uint64_t keep_every = kCheckpointKeepEvery);
+
 // Runs a Simulation on its own thread, decoupled from any viewer.
 //
 // The runner thread is the only thread that touches the simulation while the
@@ -91,7 +101,8 @@ public:
     void set_viewport(int32_t x, int32_t y, int32_t width, int32_t height, int32_t stride = 1);
     void set_selected(uint64_t plant_id);  // 0 = none
 
-    // Save every `every` ticks to directory/<tick, 16 digits> (0 = off)
+    // Save every `every` ticks to directory/<tick, 16 digits> (0 = off), then
+    // thin old saves with prune_checkpoints()
     void set_autosave(uint64_t every, const std::string& directory);
 
     // Latest frame (never null after start). Marks it as consumed, which lets

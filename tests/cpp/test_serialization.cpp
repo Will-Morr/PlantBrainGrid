@@ -2,6 +2,9 @@
 #include <catch2/catch_approx.hpp>
 #include "core/simulation.hpp"
 #include "core/config.hpp"
+#include "core/sim_runner.hpp"
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <cstdio>
 
@@ -257,4 +260,44 @@ TEST_CASE("Version 1 save files still load", "[serialization]") {
     REQUIRE(sim.world().cell_at(10, 20).plant_id == 4);
     sim.run(3);  // and it keeps running
     std::remove(path.c_str());
+}
+
+TEST_CASE("save_state is atomic and reports failure", "[serialization]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pbg_test_atomic_save";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Simulation sim(20, 20, 1);
+    REQUIRE(sim.save_state((dir / "0000000000000001").string()));
+    REQUIRE(fs::file_size(dir / "0000000000000001") > 0);
+    REQUIRE_FALSE(fs::exists(dir / ".0000000000000001.tmp"));
+    REQUIRE_FALSE(sim.save_state((dir / "missing" / "x").string()));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("prune_checkpoints keeps recent and milestone saves", "[serialization]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pbg_test_prune";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    auto touch = [&](const std::string& name, bool empty = false) {
+        std::ofstream(dir / name) << (empty ? "" : "x");
+    };
+    char name[32];
+    for (uint64_t t = 10; t <= 300; t += 10) {
+        std::snprintf(name, sizeof(name), "%016llu", static_cast<unsigned long long>(t));
+        touch(name);
+    }
+    touch("0000000000000310", /*empty=*/true);  // a disk-full casualty
+    touch("notes.txt");
+
+    // Keep the newest 5 and every multiple of 100
+    REQUIRE(prune_checkpoints(dir.string(), 5, 100) == 1 + 23);
+    std::vector<std::string> left;
+    for (const auto& e : fs::directory_iterator(dir)) left.push_back(e.path().filename().string());
+    std::sort(left.begin(), left.end());
+    REQUIRE(left == std::vector<std::string>{
+        "0000000000000100", "0000000000000200", "0000000000000260", "0000000000000270",
+        "0000000000000280", "0000000000000290", "0000000000000300", "notes.txt"});
+    fs::remove_all(dir);
 }

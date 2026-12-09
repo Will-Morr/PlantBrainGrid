@@ -1,8 +1,10 @@
 #include "core/sim_runner.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <vector>
 
 namespace pbg {
 
@@ -10,6 +12,37 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr size_t kTraceHistory = 200;
 }  // namespace
+
+size_t prune_checkpoints(const std::string& directory, size_t keep_recent, uint64_t keep_every) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::pair<uint64_t, fs::path>> saves;
+    size_t removed = 0;
+    for (const auto& entry : fs::directory_iterator(directory, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || name.front() == '.') {
+            // A temp file from an interrupted save; a live one is younger than a minute
+            const bool stale = name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0 &&
+                fs::file_time_type::clock::now() - entry.last_write_time(ec) > std::chrono::minutes(1);
+            if (stale && fs::remove(entry.path(), ec)) ++removed;
+            continue;
+        }
+        if (name.find_first_not_of("0123456789") != std::string::npos) continue;
+        if (entry.file_size(ec) == 0) {
+            if (fs::remove(entry.path(), ec)) ++removed;
+            continue;
+        }
+        saves.emplace_back(std::stoull(name), entry.path());
+    }
+    if (saves.size() <= keep_recent) return removed;
+    std::sort(saves.begin(), saves.end());
+    for (size_t i = 0; i + keep_recent < saves.size(); ++i) {
+        if (keep_every > 0 && saves[i].first % keep_every == 0) continue;
+        if (fs::remove(saves[i].second, ec)) ++removed;
+    }
+    return removed;
+}
 
 SimRunner::SimRunner(Simulation& sim) : sim_(sim), tick_(sim.tick()) {}
 
@@ -281,7 +314,9 @@ void SimRunner::loop() {
                 char name[32];
                 std::snprintf(name, sizeof(name), "%016llu",
                               static_cast<unsigned long long>(sim_.tick()));
-                sim_.save_state((std::filesystem::path(c.autosave_dir) / name).string());
+                if (sim_.save_state((std::filesystem::path(c.autosave_dir) / name).string())) {
+                    prune_checkpoints(c.autosave_dir);
+                }
             }
 
             ++ticks_in_window;

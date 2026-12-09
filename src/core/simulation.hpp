@@ -143,7 +143,8 @@ public:
     uint64_t state_hash() const;
 
     // Serialization
-    void save_state(const std::string& filename) const;
+    // Atomic (temp file + rename). Returns false if the save could not be written.
+    bool save_state(const std::string& filename) const;
     void load_state(const std::string& filename);
 
 private:

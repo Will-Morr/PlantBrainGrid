@@ -298,6 +298,11 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("max_plant_age", &Config::max_plant_age);
 
     m.def("get_config", &get_config, py::return_value_policy::reference);
+    m.def("prune_checkpoints", &prune_checkpoints, py::arg("directory"),
+          py::arg("keep_recent") = kCheckpointKeepRecent,
+          py::arg("keep_every") = kCheckpointKeepEvery,
+          "Thin a sim_backup/ directory: keep the newest keep_recent saves and every "
+          "save whose tick is a multiple of keep_every; delete the rest.");
 
     // Brains place cells at most this many tiles from the primary on each axis
     m.attr("MAX_CELL_OFFSET") = 31;
