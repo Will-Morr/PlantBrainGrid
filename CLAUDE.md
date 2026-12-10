@@ -120,6 +120,45 @@ ticks are cheap) covers a whole pass. In Python, `Brain.enable_tracing(True)`
 then `last_trace()` gives the same per-step data (args, reads, writes,
 next_ip, action) for one tick.
 
+## Brain analysis of a tick
+
+A brain analysis of a checkpoint must cover **5 brains of every species**
+(the overview's S1, S2, ...), not one representative per species: plants of a
+species differ in what their brains run. Do it in three steps:
+
+```bash
+source ~/PlantBrainGrid/venv/bin/activate
+export PYTHONPATH=~/PlantBrainGrid/build-sim   # the run's own sim build
+tools/brain_review.py ~/PlantBrainGrid/runs/<run> --snapshot-tick <tick>
+```
+
+1. `brain_review.py` picks 5 mature plants per species (age ≥ 300; the one
+   closest to the species' consensus genome, then the most different
+   members). It isolates each plant (radius 30) and traces it for 600 ticks
+   with `brain_probe.probe`. Output goes to
+   `runs/<run>/analysis/<tick>/brains/`:
+   - `S<k>/<plant>_probe.txt` and `.json`: the full probe report for each plant;
+   - `_body.png` and `_growth.png`: its body card and growth;
+   - `index.md`: per-species tables with a digest of each brain (pace,
+     sensors, mate criteria, branches, self-modifying code, seeds, actions);
+   - `analysis.md`: a template.
+2. Read every plant's probe report and body card. For each plant, write in
+   `analysis.md`:
+   - its body program: which instructions place which cells, and the clocks
+     or sensors that drive them;
+   - its sensing and the branches that actually go both ways;
+   - its reproduction: LAUNCH_SEED gating, and the mate criteria run in the
+     launch tick (criteria are cleared every tick);
+   - its state carried in memory, and any self-modifying code.
+
+   Then, per species, write its shared strategy and how its 5 plants differ.
+   Finish with a cross-species comparison. Skip the per-tick table at the top
+   of each report and read the live code, control flow, memory and actions
+   sections. One subagent per species works well; give it the species
+   folder, these requirements and the run's sim build.
+3. Show the user the result with body cards and the overview's species
+   figure, then commit nothing from `runs/` (run output stays out of git).
+
 ## Rendering plant bodies
 
 Whenever you describe plants, species or a brain's behaviour, render the
