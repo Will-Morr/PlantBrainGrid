@@ -539,19 +539,30 @@ def plot_run_history(sim_log: str, img_dir: str, mark_tick=None) -> str:
     return "images/run_history.png"
 
 
+def _shared_matrix(genomes, order, cond_d=None):
+    """Bytes shared between every pair of plants, rows and columns in `order`,
+    floored at the chance level (1 in 256). Coloured on a log scale from
+    there up: unrelated genomes differ in nearly every byte, so on a linear
+    difference scale a lineage sharing ~10% of its bytes looks like noise.
+    Returns (matrix, genome length, chance level)."""
+    from scipy.spatial.distance import pdist, squareform
+    if cond_d is None:
+        cond_d = pdist(genomes, metric="hamming") * genomes.shape[1]
+    D = squareform(np.asarray(cond_d, dtype=np.float32))[np.ix_(order, order)]
+    L = genomes.shape[1]
+    chance = L / 256
+    return np.maximum(L - D, chance), L, chance
+
+
 def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, cond_d=None,
                      title="Genome relatedness", fname="relatedness.png") -> str:
     """Pairwise byte-difference heatmap of every plant, rows in dendrogram
     order, with a species colour strip along both axes. `cond_d` is the
     condensed distance vector from cluster_species (computed if not given)."""
     from matplotlib.colors import ListedColormap, LogNorm
-    from scipy.spatial.distance import pdist, squareform
     order = np.asarray(leaf_order)
-    if cond_d is None:
-        cond_d = pdist(genomes, metric="hamming") * genomes.shape[1]
-    D = squareform(np.asarray(cond_d, dtype=np.float32))[np.ix_(order, order)]
-    g = genomes[order]
     lab = labels[order]
+    shared, L, chance = _shared_matrix(genomes, order, cond_d)
 
     fig = plt.figure(figsize=(9.5, 8.5))
     ax = fig.add_axes([0.08, 0.06, 0.74, 0.82])
@@ -559,13 +570,6 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, cond_d=None,
     strip_t = fig.add_axes([0.08, 0.885, 0.74, 0.02])
     cax = fig.add_axes([0.85, 0.06, 0.025, 0.82])
 
-    # Colour by bytes shared, on a log scale from the chance level (1 in 256)
-    # up: unrelated genomes differ in nearly every byte, so on a linear
-    # difference scale a lineage sharing ~10% of its bytes looks like noise.
-    L = g.shape[1]
-    chance = L / 256
-    shared = np.maximum(L - D, chance)
-    del D
     # Antialiased: thousands of rows are resampled to the image's pixels
     im = ax.imshow(shared, cmap="inferno", norm=LogNorm(vmin=chance, vmax=L),
                    interpolation="antialiased", aspect="auto")
@@ -709,7 +713,7 @@ def plot_species_bodies(pop, labels, palette, img_dir, n_species, per_species=4)
         r, g, b = CELL_COLORS_RGB.get(CELL_NAME_TO_ID.get(name, 0), (255, 0, 240))
         handles.append(Patch(facecolor=(r / 255, g / 255, b / 255), label=name))
     fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 7), fontsize=8,
-               frameon=False, bbox_to_anchor=(0.5, -0.02))
+               frameon=False, bbox_to_anchor=(0.5, y))
     src = "real bodies" if pop.layouts and pop.layouts[0] is not None else "decoded from genomes"
     who = "plants aged 200+ ticks" if pop.ages is not None else "all plants"
     fig.suptitle(f"Most common body plans per species ({src}, {who}; % sharing the exact shape)",
@@ -1244,7 +1248,7 @@ def _draw_consensus(ax, cons: dict, min_share=0.2):
 _frame_cells = frame
 
 
-def _cell_legend(fig, used):
+def _cell_legend(fig, used, y=-0.02):
     from matplotlib.patches import Patch
     used = set(used) | {"Primary"}
     handles = [Patch(facecolor=_cell_rgb(n), label=n)
@@ -1252,7 +1256,7 @@ def _cell_legend(fig, used):
     handles.append(Patch(facecolor="none", edgecolor="white", hatch="///",
                          label="attempted, rarely held"))
     fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 8), fontsize=8,
-               frameon=False, bbox_to_anchor=(0.5, -0.02))
+               frameon=False, bbox_to_anchor=(0.5, y))
 
 
 def species_plan_families(pop, labels, plans, sp, threshold, min_observed):
@@ -1261,32 +1265,83 @@ def species_plan_families(pop, labels, plans, sp, threshold, min_observed):
     return pids, plan_families(pids, plans, threshold)
 
 
+# A family is drawn only when at least this share of its species' tracked
+# plants belong to it and an adult (a plant at least ADULT_AGE ticks old) was
+# seen holding its body
+MIN_FAMILY_SHARE = 0.02
+ADULT_AGE = 100
+# An adult holds a family's body when a body sample has this share of the
+# family's core cells (those in at least half its plans), at the same offsets
+# and of the same types
+HELD_CORE_SHARE = 0.75
+
+
+def held_by_adult(members, cons: dict, plans, start_ages: dict, start_tick: int) -> bool:
+    """Whether a member of the family, while at least ADULT_AGE ticks old, held
+    the family's core body (see HELD_CORE_SHARE) in a body sample. A family
+    whose plans hold nothing beyond the primary never counts as held."""
+    core = {off: v[0] for off, v in cons.items() if v[1] >= 0.5} or \
+        {off: v[0] for off, v in cons.items() if v[1] >= 0.2}
+    if not core:
+        return False
+    need = max(1, int(np.ceil(HELD_CORE_SHARE * len(core))))
+    for pid in members:
+        a0 = start_ages.get(pid)
+        if a0 is None:
+            continue
+        for tick, cells in plans.samples.get(pid, {}).items():
+            if a0 + tick - start_tick < ADULT_AGE:
+                continue
+            have = {(dx, dy): n for n, dx, dy in cells}
+            if sum(have.get(off) == n for off, n in core.items()) >= need:
+                return True
+    return False
+
+
+def shown_families(pids, fams, plans, start_ages: dict, start_tick: int) -> list:
+    """The families worth drawing, as [(members, medoid, consensus)], largest
+    first: at least MIN_FAMILY_SHARE of the tracked plants and held by an
+    adult."""
+    out = []
+    for members, medoid in fams:
+        if len(members) < MIN_FAMILY_SHARE * len(pids):
+            continue
+        cons = family_consensus(members, plans)
+        if held_by_adult(members, cons, plans, start_ages, start_tick):
+            out.append((members, medoid, cons))
+    return out
+
+
+def _family_title(members, pids, plans) -> str:
+    grow = np.mean([plans.growing.get(p, False) for p in members]) * 100
+    return f"{len(members) / len(pids) * 100:.0f}%" + (f" · {grow:.0f}% growing" if grow >= 5 else "")
+
+
 def plot_plan_gallery(species_fams, plans, palette, img_dir, per_species=4) -> str:
-    """One row per species: its largest plan families as consensus bodies."""
-    rows = [(sp, pids, fams) for sp, pids, fams in species_fams if fams]
+    """One row per species: its largest plan families worth drawing (see
+    shown_families) as consensus bodies."""
+    rows = [(sp, pids, fams, shown) for sp, pids, fams, shown in species_fams if shown]
     if not rows:
         return ""
     fig, axes = plt.subplots(len(rows), per_species + 1,
                              figsize=(1.9 * (per_species + 1), 2.0 * len(rows)), squeeze=False,
                              gridspec_kw={"width_ratios": [1.3] + [1] * per_species})
     used = set()
-    for r, (sp, pids, fams) in enumerate(rows):
+    for r, (sp, pids, fams, shown) in enumerate(rows):
         head = axes[r][0]
         head.axis("off")
         head.text(0.0, 0.62, species_name(sp), fontsize=13, fontweight="bold",
                   color=palette[sp], transform=head.transAxes)
-        head.text(0.0, 0.40, f"{len(pids):,} plants tracked\n{len(fams)} plan families",
-                  fontsize=8, color="white", va="top", transform=head.transAxes)
+        head.text(0.0, 0.40, f"{len(pids):,} plants tracked\n{len(shown)} of {len(fams)} plan "
+                  f"families shown", fontsize=8, color="white", va="top", transform=head.transAxes)
         for c in range(per_species):
             ax = axes[r][c + 1]
-            if c >= len(fams):
+            if c >= len(shown):
                 ax.axis("off")
                 continue
-            members, _ = fams[c]
-            used |= _draw_consensus(ax, family_consensus(members, plans))
-            grow = np.mean([plans.growing.get(p, False) for p in members]) * 100
-            ax.set_title(f"{len(members) / len(pids) * 100:.0f}%"
-                         + (f" · {grow:.0f}% growing" if grow >= 5 else ""), fontsize=8, pad=2)
+            members, _, cons = shown[c]
+            used |= _draw_consensus(ax, cons)
+            ax.set_title(_family_title(members, pids, plans), fontsize=8, pad=2)
             for s in ax.spines.values():
                 s.set_color(palette[sp] if c == 0 else "#444444")
     _cell_legend(fig, used)
@@ -1296,6 +1351,113 @@ def plot_plan_gallery(species_fams, plans, palette, img_dir, per_species=4) -> s
     fig.savefig(os.path.join(img_dir, "species_bodies.png"), dpi=150, bbox_inches="tight")
     plt.close(fig)
     return "images/species_bodies.png"
+
+
+def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, plans, img_dir,
+                          cond_d=None, per_species=4) -> str:
+    """Relatedness heatmap (scale on the left, species strip on the right) with
+    each species' body plan families in a row beside it, joined to the
+    species' run of the strip by a line in its colour."""
+    from matplotlib.colors import ListedColormap, LogNorm
+    from matplotlib.patches import PathPatch
+    from matplotlib.path import Path
+
+    order = np.asarray(leaf_order)
+    lab = labels[order]
+    N = len(order)
+    rows = []
+    for sp, pids, fams, shown in species_fams:
+        pos = np.flatnonzero(lab == sp)
+        if shown and len(pos):
+            rows.append((pos.mean(), pos.min(), pos.max(), sp, pids, fams, shown))
+    if not rows:
+        return ""
+    rows.sort()
+    n = len(rows)
+    ncols = max(1, min(per_species, max(len(r[6]) for r in rows)))
+
+    # Layout in inches
+    top, bottom = 0.75, 0.75
+    H = max(9.0, 1.3 * n + top + bottom)
+    hm = min(H - top - bottom, 9.0)
+    cbar_x, cbar_w = 1.0, 0.22
+    hm_x = cbar_x + cbar_w + 0.15
+    strip_x, strip_w = hm_x + hm + 0.06, 0.22
+    body_x0 = strip_x + strip_w + 1.7
+    label_w, cell_w = 1.35, 1.3
+    W = body_x0 + label_w + ncols * cell_w + 0.2
+    hm_y = bottom + (H - top - bottom - hm) / 2
+
+    fig = plt.figure(figsize=(W, H))
+    ax_box = lambda x, y, w, h: fig.add_axes([x / W, y / H, w / W, h / H])
+    ax = ax_box(hm_x, hm_y, hm, hm)
+    cax = ax_box(cbar_x, hm_y, cbar_w, hm)
+    strip = ax_box(strip_x, hm_y, strip_w, hm)
+
+    shared, L, chance = _shared_matrix(genomes, order, cond_d)
+    im = ax.imshow(shared, cmap="inferno", norm=LogNorm(vmin=chance, vmax=L),
+                   interpolation="antialiased", aspect="auto")
+    del shared
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.colorbar(im, cax=cax)
+    cax.yaxis.set_ticks_position("left")
+    cax.yaxis.set_label_position("left")
+    cax.set_ylabel(f"bytes shared, of {L} (log scale; bottom = chance)")
+
+    uniq = sorted(set(lab.tolist()))
+    idx = np.array([uniq.index(v) for v in lab])
+    strip.imshow(idx[:, None], cmap=ListedColormap([species_color(u, palette) for u in uniq]),
+                 vmin=0, vmax=max(len(uniq) - 1, 1), aspect="auto", interpolation="nearest")
+    strip.set_xticks([])
+    strip.set_yticks([])
+
+    def y_of(p):  # strip row -> inches from the bottom of the figure
+        return hm_y + hm * (1 - (p + 0.5) / N)
+
+    rh = (H - top - bottom) / n
+    side = min(rh * 0.72, cell_w * 0.82)
+    used = set()
+    br_x = strip_x + strip_w + 0.08
+    for r, (mid, lo, hi, sp, pids, fams, shown) in enumerate(rows):
+        color = palette[sp]
+        yc = H - top - rh * (r + 0.5)
+        # Bracket along the species' run of the strip, then a curve to its row
+        y_lo, y_hi = y_of(hi), y_of(lo)
+        if y_hi - y_lo < 0.04:
+            y_lo, y_hi = y_of(mid) - 0.02, y_of(mid) + 0.02
+        tr = fig.dpi_scale_trans
+        fig.add_artist(plt.Line2D([br_x, br_x], [y_lo, y_hi], transform=tr, color=color,
+                                  linewidth=3, solid_capstyle="butt"))
+        y0, x1 = y_of(mid), body_x0 - 0.08
+        dx = (x1 - br_x) / 2
+        path = Path([(br_x, y0), (br_x + dx, y0), (x1 - dx, yc), (x1, yc)],
+                    [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4])
+        fig.add_artist(PathPatch(path, transform=tr, facecolor="none", edgecolor=color,
+                                 linewidth=2))
+
+        head = ax_box(body_x0, yc - rh / 2, label_w, rh)
+        head.axis("off")
+        size = int((labels == sp).sum())
+        head.text(0.02, 0.62, species_name(sp), fontsize=13, fontweight="bold", color=color,
+                  transform=head.transAxes, va="center")
+        head.text(0.02, 0.42, f"{size:,} plants ({size / len(labels) * 100:.0f}%)\n"
+                  f"{len(shown)} of {len(fams)} plan families", fontsize=7.5, color="white",
+                  va="top", transform=head.transAxes)
+        for c, (members, _, cons) in enumerate(shown[:ncols]):
+            bx = body_x0 + label_w + c * cell_w + (cell_w - side) / 2
+            b = ax_box(bx, yc - side / 2 - 0.08, side, side)
+            used |= _draw_consensus(b, cons)
+            b.set_title(_family_title(members, pids, plans), fontsize=7.5, pad=2)
+            for s in b.spines.values():
+                s.set_color(color if c == 0 else "#444444")
+    _cell_legend(fig, used, y=0.15 / H)
+    fig.text(0.5, 1 - 0.3 / H, f"Species — genome relatedness of {N:,} plants (dendrogram "
+             f"order) and each species' body plan families (share of its tracked plants)",
+             ha="center", va="center", fontsize=11, color="white")
+    fig.savefig(os.path.join(img_dir, "species_overview.png"), dpi=130)
+    plt.close(fig)
+    return "images/species_overview.png"
 
 
 def plot_growth_timeline(pid, plans: PlantPlans, sp, fam_idx, color, img_dir, max_frames=7) -> str:
@@ -2604,6 +2766,25 @@ def main():
             md(f"![Cause of death]({death_img})")
             md()
 
+    # ── Body plan families (used by the species overview and body plans) ────
+    shown = min(n_species, args.max_species_sections)
+    plans = None
+    if sim is not None and os.path.exists(os.path.join(log_dir, "bodies.parquet")) and \
+            load_cell_actions(log_dir) is not None:
+        print("Building body plans from placements...")
+        _, b_ticks, d_ticks = _event_lookups(events)
+        plans = PlantPlans(log_dir, b_ticks, d_ticks, final_tick)
+    species_fams = []
+    if plans is not None:
+        start_ages = {} if pop.ages is None else \
+            {int(pid): float(a) for pid, a in zip(pop.ids, pop.ages)}
+        start_tick = sim.tick()
+        for sp in range(shown):
+            pids, fams = species_plan_families(pop, labels, plans, sp, args.plan_threshold,
+                                               args.min_observed)
+            species_fams.append((sp, pids, fams,
+                                 shown_families(pids, fams, plans, start_ages, start_tick)))
+
     # ── Species overview ─────────────────────────────────────────────────────
     print("Plotting species overview...")
     water_supply = resources["water_supply"] if resources is not None else None
@@ -2627,6 +2808,20 @@ def main():
     md()
     md(f"![Species sizes]({plot_species_composition(labels, palette, img_dir, n_species)})")
     md()
+    if plans is not None:
+        overview_img = plot_species_overview(pop.genomes, labels, leaf_order, palette,
+                                             species_fams, plans, img_dir, cond_d)
+        if overview_img:
+            md("### Species at a glance")
+            md()
+            md(f"Genome relatedness (as below) beside each species' body plan families. The "
+               f"line in a species' colour runs from its plants in the strip to its row of "
+               f"bodies. Bodies are drawn as in Body plans below, and only for families "
+               f"holding at least {MIN_FAMILY_SHARE:.0%} of the species' tracked plants whose "
+               f"body a plant {ADULT_AGE}+ ticks old was seen holding.")
+            md()
+            md(f"![Species at a glance]({overview_img})")
+            md()
     md("### Relatedness")
     md()
     md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, cond_d)})")
@@ -2699,19 +2894,7 @@ def main():
     md()
     md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water_supply)})")
     md()
-    shown = min(n_species, args.max_species_sections)
-    plans = None
-    if sim is not None and os.path.exists(os.path.join(log_dir, "bodies.parquet")) and \
-            load_cell_actions(log_dir) is not None:
-        print("Building body plans from placements...")
-        _, b_ticks, d_ticks = _event_lookups(events)
-        plans = PlantPlans(log_dir, b_ticks, d_ticks, final_tick)
-    species_fams = []
     if plans is not None:
-        for sp in range(shown):
-            pids, fams = species_plan_families(pop, labels, plans, sp, args.plan_threshold,
-                                               args.min_observed)
-            species_fams.append((sp, pids, fams))
         bodies_img = plot_plan_gallery(species_fams, plans, palette, img_dir)
     else:
         bodies_img = plot_species_bodies(pop, labels, palette, img_dir, shown)
@@ -2727,7 +2910,11 @@ def main():
                f"keep their legend colour and shrink with the share of the family whose plan "
                f"has them (a full tile = every member); hatched cells were mostly "
                f"attempted but never held. *Growing* = the plan still gained new cells in the "
-               f"last quarter of the time the plant was watched.")
+               f"last quarter of the time the plant was watched. Only families holding at "
+               f"least {MIN_FAMILY_SHARE:.0%} of the species' tracked plants are drawn, and "
+               f"only if a plant {ADULT_AGE}+ ticks old was seen holding the family's body "
+               f"({HELD_CORE_SHARE:.0%} of the cells in at least half its plans); the "
+               f"per-species tables below list every family.")
             md()
         md(f"![Species body plans]({bodies_img})")
         md()
@@ -2769,7 +2956,7 @@ def main():
         md("#### Body Plans")
         md()
         if plans is not None:
-            _, pids, fams = species_fams[sp]
+            _, pids, fams, shown_fams = species_fams[sp]
             if not fams:
                 md(f"_No plant was watched for {args.min_observed}+ ticks._")
                 md()
@@ -2784,9 +2971,9 @@ def main():
                     md(f"| {k + 1} | {len(members):,} ({len(members) / len(pids) * 100:.0f}%) | "
                        f"{np.mean(sizes):.1f} | {heldf * 100:.0f}% | {grow * 100:.0f}% |")
                 md()
-                for k, (members, medoid) in enumerate(fams[:3]):
-                    if k > 0 and len(members) < args.min_body_count:
-                        break
+                fam_no = {id(m): k for k, (m, _) in enumerate(fams)}
+                for members, medoid, _ in shown_fams[:3]:
+                    k = fam_no[id(members)]
                     md(f"![{name} family {k + 1}]({plot_family_plan(members, plans, sp, k, img_dir, len(pids))})")
                     md()
                     md(f"![{name} family {k + 1} growth]({plot_growth_timeline(medoid, plans, sp, k, color, img_dir)})")
