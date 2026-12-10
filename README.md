@@ -50,7 +50,7 @@ Every tile has two numbers per resource:
 - **Supply** (fixed): how much flows into the tile per tick, before the
   season. It comes from the Perlin terrain (the old static "water level"
   and "nutrient level") times `water_supply_scale` / `nutrient_supply_scale`
-  (0.025 for water, 0.009375 for nutrients). A typical tile gets one or two hundredths of a
+  (0.01 for water, 0.0065625 for nutrients). A typical tile gets under a hundredth of a
   unit of water and under a hundredth of a unit of nutrients per tick.
 - **Stock** (changes): how much the tile holds now. A new world's stock
   follows the supply: `soil_initial_level` (100) × the tile's supply ÷ the
@@ -598,8 +598,8 @@ Fields of the soil, shading and exposure rules:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `water_supply_scale` | 0.025 | Water supply per tick = Perlin water terrain × this |
-| `nutrient_supply_scale` | 0.009375 | Nutrient supply per tick = Perlin nutrient terrain × this |
+| `water_supply_scale` | 0.01 | Water supply per tick = Perlin water terrain × this |
+| `nutrient_supply_scale` | 0.0065625 | Nutrient supply per tick = Perlin nutrient terrain × this |
 | `soil_capacity` | 100 | The refill alone never takes a tile above this; it stops there |
 | `soil_initial_level` | 100 | Starting stock of the tile with the highest supply; every other tile starts at this × its supply ÷ that highest supply (also used for loaded v1/v2 saves) |
 | `soil_refill_falloff_level` | 75 | Refill is at full speed up to this stock, then slows linearly to 0 at `soil_capacity` |

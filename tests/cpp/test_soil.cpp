@@ -94,8 +94,8 @@ Plant* add_rooted_plant(Simulation& sim, GridCoord at) {
 TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world]") {
     ConfigGuard guard;
     auto& cfg = get_config();
-    REQUIRE(cfg.water_supply_scale == 0.025f);
-    REQUIRE(cfg.nutrient_supply_scale == 0.009375f);
+    REQUIRE(cfg.water_supply_scale == 0.01f);
+    REQUIRE(cfg.nutrient_supply_scale == 0.0065625f);
     World scaled(80, 60, 77);
 
     cfg.water_supply_scale = 1.0f;
@@ -105,8 +105,8 @@ TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world
     float raw_min_water = 1e9f;
     for (int32_t y = 0; y < 60; ++y) {
         for (int32_t x = 0; x < 80; ++x) {
-            REQUIRE(scaled.water_supply_at(x, y) == raw.water_supply_at(x, y) * 0.025f);
-            REQUIRE(scaled.nutrient_supply_at(x, y) == raw.nutrient_supply_at(x, y) * 0.009375f);
+            REQUIRE(scaled.water_supply_at(x, y) == raw.water_supply_at(x, y) * 0.01f);
+            REQUIRE(scaled.nutrient_supply_at(x, y) == raw.nutrient_supply_at(x, y) * 0.0065625f);
             REQUIRE(raw.nutrient_supply_at(x, y) >= 0.0f);
             raw_min_water = std::min(raw_min_water, raw.water_supply_at(x, y));
         }
