@@ -124,7 +124,9 @@ next_ip, action) for one tick.
 
 A brain analysis of a checkpoint must cover **5 brains of every species**
 (the overview's S1, S2, ...), not one representative per species: plants of a
-species differ in what their brains run. Do it in three steps:
+species differ in what their brains run. Each brain is traced **from the
+plant's birth**: a plant picked up in mid-life hides how it built its body
+and which clocks it started. Do it in three steps:
 
 ```bash
 source ~/PlantBrainGrid/venv/bin/activate
@@ -132,20 +134,32 @@ export PYTHONPATH=~/PlantBrainGrid/build-sim   # the run's own sim build
 tools/brain_review.py ~/PlantBrainGrid/runs/<run> --snapshot-tick <tick>
 ```
 
-1. `brain_review.py` picks 5 mature plants per species (age ≥ 300; the one
-   closest to the species' consensus genome, then the most different
-   members). It isolates each plant (radius 30) and traces it for 600 ticks
-   with `brain_probe.probe`. Output goes to
-   `runs/<run>/analysis/<tick>/brains/`:
-   - `S<k>/<plant>_probe.txt` and `.json`: the full probe report for each plant;
-   - `_body.png` and `_growth.png`: its body card and growth;
-   - `index.md`: per-species tables with a digest of each brain (pace,
-     sensors, mate criteria, branches, self-modifying code, seeds, actions);
-   - `analysis.md`: a template.
+1. `brain_review.py` runs the checkpoint twice over the same `--ticks`
+   window (default 3000). The simulation is deterministic, so both runs see
+   the same births.
+   - **Survey run (untraced).** It records every birth and death. Newborns
+     that lived at least `--min-life` ticks (default 800) are candidates.
+   - **Picking.** Each candidate joins the checkpoint species whose genomes
+     it is closest to. Per species it takes the longest-lived first, then the
+     most genetically different.
+   - **Trace run.** The picked plants are traced all together in one run,
+     from the tick each is born until it dies or the window ends, with
+     `brain_probe.ProbeRecorder`. Tracing never changes results; the tool
+     warns if a picked plant isn't born when the survey said.
+   - At 17.69M this took about 2 minutes for 50 plants.
+   - Output goes to `runs/<run>/analysis/<tick>/brains/`:
+     - `S<k>/<plant>_probe.txt` and `.json`: the full probe report of the
+       plant's traced life;
+     - `_body.png`: its largest body;
+     - `_growth.png`: its body after each change, by age;
+     - `index.md`: per-species tables with a digest of each brain (lifespan,
+       pace, sensors, mate criteria, branches, self-modifying code, seeds and
+       the age of the first seed, actions);
+     - `analysis.md`: a template.
 2. Read every plant's probe report and body card. For each plant, write in
    `analysis.md`:
-   - its body program: which instructions place which cells, and the clocks
-     or sensors that drive them;
+   - its body program from birth: which instructions place which cells, in
+     what order and at what age, and the clocks or sensors that drive them;
    - its sensing and the branches that actually go both ways;
    - its reproduction: LAUNCH_SEED gating, and the mate criteria run in the
      launch tick (criteria are cleared every tick);

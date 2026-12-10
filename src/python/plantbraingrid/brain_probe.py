@@ -306,6 +306,273 @@ def isolate(sim, plant_id: int, radius: int) -> int:
     return removed
 
 
+class ProbeRecorder:
+    """Builds a probe report for one plant, a tick at a time, so one
+    simulation run can trace many plants at once (brain_review).
+
+    Call before_tick() before each sim.advance_tick() and after_tick() after
+    it, then report(). The plant's brain is traced from construction until
+    report(). Tracing does not change results (it only turns off loop
+    skipping, which never changes results)."""
+
+    def __init__(self, sim, plant_id: int, keep_steps: bool = False):
+        plant = sim.find_plant(plant_id)
+        if plant is None or not plant.is_alive():
+            raise ValueError(f"no living plant with id {plant_id}")
+        from plantbraingrid.body_render import layout_of
+        self._layout_of = layout_of
+        self.plant_id = plant_id
+        self.keep_steps = keep_steps
+        brain = plant.brain()
+        self.size = brain.size()
+        self.mem_start = bytes(brain.memory())
+        primary = (plant.primary_position().x, plant.primary_position().y)
+        self.report = {
+            "plant_id": plant_id,
+            "start_tick": sim.world().tick(),
+            "primary": list(primary),
+            "age": plant.age(),
+            "cells_start": plant.cell_count(),
+            "resources_start": _resources(plant),
+            "brain_size": self.size,
+            "genome_sha1": hashlib.sha1(self.mem_start).hexdigest()[:12],
+            "inactive_differs_bytes": sum(a != b for a, b in
+                                          zip(self.mem_start, bytes(brain.inactive_memory()))),
+            "ticks": [],
+            # (tick, layout) at the start and after every tick that changed the body
+            "body_history": [[sim.world().tick(), layout_of(plant)]],
+        }
+        self.done = False
+        # Aggregates keyed by instruction address
+        self.execs = Counter()
+        self.ticks_hit = defaultdict(set)
+        self.variants = defaultdict(Counter)          # ip -> Counter(text)
+        self.branch = defaultdict(lambda: [0, 0])     # ip -> [taken, fell through]
+        self.reads_at = defaultdict(lambda: defaultdict(list))   # ip -> addr -> values
+        self.writes_at = defaultdict(lambda: defaultdict(list))  # ip -> addr -> new values
+        self.edges = Counter()                        # (from ip, to ip) non-sequential
+        self.code_bytes = set()                       # bytes executed as opcode or operand
+        # Aggregates keyed by data address
+        self.w_count = Counter()
+        self.w_changed = Counter()
+        self.w_values = defaultdict(list)
+        self.w_by = defaultdict(set)
+        self.r_by = defaultdict(set)
+        self.r_values = defaultdict(list)
+        self.carried = Counter()                      # read before written within a tick
+        self.actions = {}                             # (text, source ip) -> outcome Counter
+        brain.enable_tracing(True)
+
+    def before_tick(self, sim) -> bool:
+        """Snapshot the plant before a tick; False once it is gone."""
+        if self.done:
+            return False
+        plant = sim.find_plant(self.plant_id)
+        if plant is None or not plant.is_alive():
+            self.report["died_before_tick"] = sim.world().tick()
+            self.done = True
+            return False
+        self._tick = sim.world().tick()
+        self._primary = (plant.primary_position().x, plant.primary_position().y)
+        self._cells_before = _cells(plant)
+        self._res_before = _resources(plant)
+        return True
+
+    def start_ip(self, sim) -> Optional[int]:
+        p = sim.find_plant(self.plant_id)
+        return None if p is None else p.brain().ip()
+
+    def after_tick(self, sim, seeds_launched: int) -> bool:
+        """Record the tick just run; False once the plant is gone."""
+        if self.done:
+            return False
+        tick, primary, size = self._tick, self._primary, self.size
+        plant = sim.find_plant(self.plant_id)
+        if plant is None:
+            self.report["ticks"].append({"tick": tick, "removed": True})
+            self.report["died_during_tick"] = tick
+            self.done = True
+            return False
+        trace = plant.brain().last_trace()
+        cells_after = _cells(plant)
+        first_access = {}
+        changed_writes = 0
+        last_effect = -1
+        steps = trace["steps"]
+        for i, st in enumerate(steps):
+            ip, op, args = st["ip"], st["opcode"], st["args"]
+            name = _name(op)
+            self.execs[ip] += 1
+            self.ticks_hit[ip].add(tick)
+            self.variants[ip][name if name.startswith("nop(") else
+                              format_instruction(name, list(args))] += 1
+            n = _instr_len(op)
+            for k in range(n):
+                self.code_bytes.add(code_addr(ip + k, size))
+            fall = code_addr(ip + n, size)
+            if name in CONDITIONAL_JUMPS:
+                self.branch[ip][0 if st["next_ip"] != fall else 1] += 1
+            if st["next_ip"] != fall:
+                self.edges[(ip, st["next_ip"])] += 1
+            for addr, val in st["reads"]:
+                self.reads_at[ip][addr].append(val)
+                self.r_by[addr].add(ip)
+                self.r_values[addr].append(val)
+                first_access.setdefault(addr, "r")
+            for addr, old, new in st["writes"]:
+                self.writes_at[ip][addr].append(new)
+                self.w_count[addr] += 1
+                self.w_by[addr].add(ip)
+                self.w_values[addr].append(new)
+                first_access.setdefault(addr, "w")
+                if old != new:
+                    self.w_changed[addr] += 1
+                    changed_writes += 1
+                    last_effect = i
+            if st["action"] is not None:
+                last_effect = i
+        for addr, kind in first_access.items():
+            if kind == "r":
+                self.carried[addr] += 1
+
+        launches = 0
+        for idx, a in enumerate(trace["actions"]):
+            src = next((st["ip"] for st in steps if st["action"] == idx), None)
+            key = (_action_text(a, primary), src)
+            outcome = _action_outcome(a, self._cells_before, cells_after)
+            if a["type"] == "LaunchSeed":
+                # Launches that made a seed, in queue order (approximate if some fail)
+                launches += 1
+                outcome = "seed launched" if launches <= seeds_launched else "no seed"
+            self.actions.setdefault(key, Counter())[outcome] += 1
+        kinds = Counter(a["type"] for a in trace["actions"])
+
+        entry = {
+            "tick": tick,
+            "start_ip": trace["start_ip"],
+            "end_ip": trace["end_ip"],
+            "instructions": len(steps),
+            "halted": trace["halted"],
+            "hit_instruction_limit": trace["hit_instruction_limit"],
+            "oob": trace["oob_count"],
+            "writes": sum(len(st["writes"]) for st in steps),
+            "changed_writes": changed_writes,
+            "idle_tail": len(steps) - 1 - last_effect,
+            "actions": dict(kinds),
+            "seeds_launched": seeds_launched,
+            "resources_before": self._res_before,
+            "resources_after": _resources(plant),
+            "cells_after": plant.cell_count(),
+            "alive_after": plant.is_alive(),
+        }
+        if self.keep_steps:
+            entry["steps"] = [dict(st, args=list(st["args"])) for st in steps]
+            entry["action_list"] = trace["actions"]
+        self.report["ticks"].append(entry)
+        body = self._layout_of(plant)
+        if sorted(body) != sorted(self.report["body_history"][-1][1]):
+            self.report["body_history"].append([sim.world().tick(), body])
+        if not plant.is_alive():
+            self.report["died_during_tick"] = tick
+            self.done = True
+            return False
+        return True
+
+    def report_now(self, sim) -> dict:
+        """Finish: stop tracing and build the aggregate report."""
+        report, size = self.report, self.size
+        p = sim.find_plant(self.plant_id)
+        if p is not None:
+            p.brain().enable_tracing(False)
+        mem_end = bytes(p.brain().memory()) if p is not None else self.mem_start
+        report["end_tick"] = sim.world().tick()
+
+        traced = [t for t in report["ticks"] if not t.get("removed")]
+        if traced:
+            n = len(traced)
+            instr = sum(t["instructions"] for t in traced)
+            pace = {
+                "ticks": n,
+                "mean_instructions_per_tick": round(instr / n, 1),
+                "ticks_ending_in_halt": sum(t["halted"] for t in traced),
+                "ticks_hitting_limit": sum(t["hit_instruction_limit"] for t in traced),
+                "distinct_start_ips": len({t["start_ip"] for t in traced}),
+            }
+            # Forward IP travel between tick starts (a crawling brain's speed)
+            travel = sum((b["start_ip"] - a["start_ip"]) % size
+                         for a, b in zip(traced, traced[1:] + [{"start_ip": traced[-1]["end_ip"]}]))
+            pace["ip_bytes_advanced"] = travel
+            # Only meaningful for a brain that crawls forward a little each tick
+            if (pace["ticks_ending_in_halt"] == n and 0 < travel <= n * size // 16
+                    and pace["distinct_start_ips"] > n // 2):
+                pace["est_ticks_per_memory_pass"] = round(size * n / travel)
+            report["pace"] = pace
+
+        # Live code listing
+        live = []
+        for ip in sorted(self.execs):
+            texts = self.variants[ip].most_common()
+            entry = {
+                "ip": ip,
+                "execs": self.execs[ip],
+                "ticks": len(self.ticks_hit[ip]),
+                "instruction": texts[0][0],
+            }
+            if len(texts) > 1:
+                entry["variants"] = {t: n for t, n in texts}
+            if ip in self.branch:
+                entry["taken"], entry["fell_through"] = self.branch[ip]
+            if self.reads_at[ip]:
+                entry["reads"] = {_addr_name(a): _values(v) for a, v in self.reads_at[ip].items()}
+            if self.writes_at[ip]:
+                entry["writes"] = {_addr_name(a): _values(v) for a, v in self.writes_at[ip].items()}
+            live.append(entry)
+        # Mark instructions whose bytes were rewritten (self-modifying code)
+        rewritten = {a for a in self.w_changed if a < size}
+        for e in live:
+            e_bytes = {code_addr(e["ip"] + k, size) for k in range(_live_len(e))}
+            if e_bytes & rewritten:
+                e["self_modified"] = sorted(_addr_name(a) for a in e_bytes & rewritten)
+        report["live_code"] = live
+        report["live_code_bytes"] = len(self.code_bytes)
+
+        report["control_flow"] = [
+            {"from": a, "to": b, "count": n, "kind": _edge_kind(a, b, self.variants)}
+            for (a, b), n in sorted(self.edges.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+
+        mem_rows = []
+        for addr in sorted(set(self.w_count) | set(self.r_by)):
+            kind = ("OOB" if addr >= size else "register" if addr < NUM_REGISTERS
+                    else "CODE" if addr in self.code_bytes else "data")
+            row = {"addr": addr, "name": _addr_name(addr), "kind": kind}
+            if addr in self.w_count:
+                row.update(writes=self.w_count[addr], changed=self.w_changed[addr],
+                           values=_values(self.w_values[addr]), written_by=sorted(self.w_by[addr]))
+            if addr in self.r_by:
+                row.update(reads=len(self.r_values[addr]), read_values=_values(self.r_values[addr]),
+                           read_by=sorted(self.r_by[addr]))
+            if self.carried[addr]:
+                row["carried_ticks"] = self.carried[addr]
+            mem_rows.append(row)
+        report["memory"] = mem_rows
+
+        report["memory_diff"] = [
+            {"addr": i, "name": _addr_name(i), "old": a, "new": b,
+             "kind": "CODE" if i in self.code_bytes else "register" if i < NUM_REGISTERS else "data"}
+            for i, (a, b) in enumerate(zip(self.mem_start, mem_end)) if a != b
+        ]
+        report["actions"] = [
+            {"action": text, "source_ip": src, "count": sum(c.values()), "outcomes": dict(c)}
+            for (text, src), c in sorted(self.actions.items(), key=lambda kv: -sum(kv[1].values()))
+        ]
+        if p is not None:
+            report["resources_end"] = _resources(p)
+            report["cells_end"] = p.cell_count()
+            report["alive_end"] = p.is_alive()
+        return report
+
+
 def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
           until_cycle: bool = False) -> dict:
     """Run up to `ticks` ticks of the whole simulation with this plant's brain
@@ -318,251 +585,25 @@ def probe(sim, plant_id: int, ticks: int = 20, keep_steps: bool = False,
     tick). With keep_steps every executed step is included under
     report["ticks"][i]["steps"].
     """
-    plant = sim.find_plant(plant_id)
-    if plant is None or not plant.is_alive():
-        raise ValueError(f"no living plant with id {plant_id}")
-    brain = plant.brain()
-    size = brain.size()
-    mem_start = bytes(brain.memory())
-    primary = (plant.primary_position().x, plant.primary_position().y)
-
-    from plantbraingrid.body_render import layout_of
-    report = {
-        "plant_id": plant_id,
-        "start_tick": sim.world().tick(),
-        "primary": list(primary),
-        "age": plant.age(),
-        "cells_start": plant.cell_count(),
-        "resources_start": _resources(plant),
-        "brain_size": size,
-        "genome_sha1": hashlib.sha1(mem_start).hexdigest()[:12],
-        "inactive_differs_bytes": sum(a != b for a, b in zip(mem_start, bytes(brain.inactive_memory()))),
-        "ticks": [],
-        # (tick, layout) at the start and after every tick that changed the body
-        "body_history": [[sim.world().tick(), layout_of(plant)]],
-    }
-
-    seeds_this_tick = []
-    sim.on_seed_launch(lambda s: seeds_this_tick.append(1) if s.mother_id == plant_id else None)
-
-    # Aggregates keyed by instruction address
-    execs = Counter()
-    ticks_hit = defaultdict(set)
-    variants = defaultdict(Counter)          # ip -> Counter(text)
-    branch = defaultdict(lambda: [0, 0])     # ip -> [taken, fell through]
-    reads_at = defaultdict(lambda: defaultdict(list))   # ip -> addr -> values
-    writes_at = defaultdict(lambda: defaultdict(list))  # ip -> addr -> new values
-    edges = Counter()                        # (from ip, to ip) non-sequential
-    code_bytes = set()                       # bytes executed as opcode or operand
-    # Aggregates keyed by data address
-    w_count = Counter()
-    w_changed = Counter()
-    w_values = defaultdict(list)
-    w_by = defaultdict(set)
-    r_by = defaultdict(set)
-    r_values = defaultdict(list)
-    carried = Counter()                      # read before written within a tick
-    actions = {}                             # (text, source ip) -> outcome Counter
-
+    rec = ProbeRecorder(sim, plant_id, keep_steps)
+    seeds = []
+    sim.on_seed_launch(lambda s: seeds.append(1) if s.mother_id == plant_id else None)
     try:
-        brain.enable_tracing(True)
         for _ in range(ticks):
-            plant = sim.find_plant(plant_id)
-            if plant is None or not plant.is_alive():
-                report["died_before_tick"] = sim.world().tick()
+            if not rec.before_tick(sim):
                 break
-            if (until_cycle and len(report["ticks"]) >= 2
-                    and plant.brain().ip() == report["ticks"][0]["start_ip"]):
-                report["cycle_ticks"] = len(report["ticks"])
+            ticks_so_far = rec.report["ticks"]
+            if (until_cycle and len(ticks_so_far) >= 2
+                    and rec.start_ip(sim) == ticks_so_far[0]["start_ip"]):
+                rec.report["cycle_ticks"] = len(ticks_so_far)
                 break
-            tick = sim.world().tick()
-            primary = (plant.primary_position().x, plant.primary_position().y)
-            cells_before = _cells(plant)
-            res_before = _resources(plant)
-            seeds_this_tick.clear()
+            seeds.clear()
             sim.advance_tick()
-            plant = sim.find_plant(plant_id)
-            if plant is None:
-                report["ticks"].append({"tick": tick, "removed": True})
-                report["died_during_tick"] = tick
-                break
-            trace = plant.brain().last_trace()
-            cells_after = _cells(plant)
-
-            first_access = {}
-            changed_writes = 0
-            last_effect = -1
-            steps = trace["steps"]
-            for i, st in enumerate(steps):
-                ip, op, args = st["ip"], st["opcode"], st["args"]
-                name = _name(op)
-                execs[ip] += 1
-                ticks_hit[ip].add(tick)
-                variants[ip][name if name.startswith("nop(") else
-                             format_instruction(name, list(args))] += 1
-                n = _instr_len(op)
-                for k in range(n):
-                    code_bytes.add(code_addr(ip + k, size))
-                fall = code_addr(ip + n, size)
-                if name in CONDITIONAL_JUMPS:
-                    branch[ip][0 if st["next_ip"] != fall else 1] += 1
-                if st["next_ip"] != fall:
-                    edges[(ip, st["next_ip"])] += 1
-                for addr, val in st["reads"]:
-                    reads_at[ip][addr].append(val)
-                    r_by[addr].add(ip)
-                    r_values[addr].append(val)
-                    first_access.setdefault(addr, "r")
-                for addr, old, new in st["writes"]:
-                    writes_at[ip][addr].append(new)
-                    w_count[addr] += 1
-                    w_by[addr].add(ip)
-                    w_values[addr].append(new)
-                    first_access.setdefault(addr, "w")
-                    if old != new:
-                        w_changed[addr] += 1
-                        changed_writes += 1
-                        last_effect = i
-                if st["action"] is not None:
-                    last_effect = i
-            for addr, kind in first_access.items():
-                if kind == "r":
-                    carried[addr] += 1
-
-            launches = 0
-            for idx, a in enumerate(trace["actions"]):
-                src = next((st["ip"] for st in steps if st["action"] == idx), None)
-                key = (_action_text(a, primary), src)
-                outcome = _action_outcome(a, cells_before, cells_after)
-                if a["type"] == "LaunchSeed":
-                    # Launches that made a seed, in queue order (approximate if some fail)
-                    launches += 1
-                    outcome = "seed launched" if launches <= len(seeds_this_tick) else "no seed"
-                actions.setdefault(key, Counter())[outcome] += 1
-            kinds = Counter(a["type"] for a in trace["actions"])
-
-            entry = {
-                "tick": tick,
-                "start_ip": trace["start_ip"],
-                "end_ip": trace["end_ip"],
-                "instructions": len(steps),
-                "halted": trace["halted"],
-                "hit_instruction_limit": trace["hit_instruction_limit"],
-                "oob": trace["oob_count"],
-                "writes": sum(len(st["writes"]) for st in steps),
-                "changed_writes": changed_writes,
-                "idle_tail": len(steps) - 1 - last_effect,
-                "actions": dict(kinds),
-                "seeds_launched": len(seeds_this_tick),
-                "resources_before": res_before,
-                "resources_after": _resources(plant),
-                "cells_after": plant.cell_count(),
-                "alive_after": plant.is_alive(),
-            }
-            if keep_steps:
-                entry["steps"] = [dict(st, args=list(st["args"])) for st in steps]
-                entry["action_list"] = trace["actions"]
-            report["ticks"].append(entry)
-            body = layout_of(plant)
-            if sorted(body) != sorted(report["body_history"][-1][1]):
-                report["body_history"].append([sim.world().tick(), body])
-            if not plant.is_alive():
-                report["died_during_tick"] = tick
+            if not rec.after_tick(sim, len(seeds)):
                 break
     finally:
         sim.on_seed_launch(lambda s: None)
-        p = sim.find_plant(plant_id)
-        if p is not None:
-            p.brain().enable_tracing(False)
-
-    p = sim.find_plant(plant_id)
-    mem_end = bytes(p.brain().memory()) if p is not None else mem_start
-    report["end_tick"] = sim.world().tick()
-
-    traced = [t for t in report["ticks"] if not t.get("removed")]
-    if traced:
-        n = len(traced)
-        instr = sum(t["instructions"] for t in traced)
-        pace = {
-            "ticks": n,
-            "mean_instructions_per_tick": round(instr / n, 1),
-            "ticks_ending_in_halt": sum(t["halted"] for t in traced),
-            "ticks_hitting_limit": sum(t["hit_instruction_limit"] for t in traced),
-            "distinct_start_ips": len({t["start_ip"] for t in traced}),
-        }
-        # Forward IP travel between tick starts (a crawling brain's speed)
-        travel = sum((b["start_ip"] - a["start_ip"]) % size
-                     for a, b in zip(traced, traced[1:] + [{"start_ip": traced[-1]["end_ip"]}]))
-        pace["ip_bytes_advanced"] = travel
-        # Only meaningful for a brain that crawls forward a little each tick
-        if (pace["ticks_ending_in_halt"] == n and 0 < travel <= n * size // 16
-                and pace["distinct_start_ips"] > n // 2):
-            pace["est_ticks_per_memory_pass"] = round(size * n / travel)
-        report["pace"] = pace
-
-    # Live code listing
-    live = []
-    for ip in sorted(execs):
-        texts = variants[ip].most_common()
-        entry = {
-            "ip": ip,
-            "execs": execs[ip],
-            "ticks": len(ticks_hit[ip]),
-            "instruction": texts[0][0],
-        }
-        if len(texts) > 1:
-            entry["variants"] = {t: n for t, n in texts}
-        if ip in branch:
-            entry["taken"], entry["fell_through"] = branch[ip]
-        if reads_at[ip]:
-            entry["reads"] = {_addr_name(a): _values(v) for a, v in reads_at[ip].items()}
-        if writes_at[ip]:
-            entry["writes"] = {_addr_name(a): _values(v) for a, v in writes_at[ip].items()}
-        live.append(entry)
-    # Mark instructions whose bytes were rewritten (self-modifying code)
-    rewritten = {a for a in w_changed if a < size}
-    for e in live:
-        e_bytes = {code_addr(e["ip"] + k, size) for k in range(_live_len(e))}
-        if e_bytes & rewritten:
-            e["self_modified"] = sorted(_addr_name(a) for a in e_bytes & rewritten)
-    report["live_code"] = live
-    report["live_code_bytes"] = len(code_bytes)
-
-    report["control_flow"] = [
-        {"from": a, "to": b, "count": n, "kind": _edge_kind(a, b, variants)}
-        for (a, b), n in sorted(edges.items(), key=lambda kv: (-kv[1], kv[0]))
-    ]
-
-    mem_rows = []
-    for addr in sorted(set(w_count) | set(r_by)):
-        kind = ("OOB" if addr >= size else "register" if addr < NUM_REGISTERS
-                else "CODE" if addr in code_bytes else "data")
-        row = {"addr": addr, "name": _addr_name(addr), "kind": kind}
-        if addr in w_count:
-            row.update(writes=w_count[addr], changed=w_changed[addr],
-                       values=_values(w_values[addr]), written_by=sorted(w_by[addr]))
-        if addr in r_by:
-            row.update(reads=len(r_values[addr]), read_values=_values(r_values[addr]),
-                       read_by=sorted(r_by[addr]))
-        if carried[addr]:
-            row["carried_ticks"] = carried[addr]
-        mem_rows.append(row)
-    report["memory"] = mem_rows
-
-    report["memory_diff"] = [
-        {"addr": i, "name": _addr_name(i), "old": a, "new": b,
-         "kind": "CODE" if i in code_bytes else "register" if i < NUM_REGISTERS else "data"}
-        for i, (a, b) in enumerate(zip(mem_start, mem_end)) if a != b
-    ]
-    report["actions"] = [
-        {"action": text, "source_ip": src, "count": sum(c.values()), "outcomes": dict(c)}
-        for (text, src), c in sorted(actions.items(), key=lambda kv: -sum(kv[1].values()))
-    ]
-    if p is not None:
-        report["resources_end"] = _resources(p)
-        report["cells_end"] = p.cell_count()
-        report["alive_end"] = p.is_alive()
-    return report
+    return rec.report_now(sim)
 
 
 def _live_len(entry: dict) -> int:

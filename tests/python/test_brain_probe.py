@@ -165,6 +165,7 @@ def test_cli_species_probe_and_disasm(tmp_path, capsys):
     for i in range(4):
         p = sim.add_plant(pbg.GridCoord(10 + 5 * i, 20), list(SIMPLE))
         p.resources().energy = 500.0
+        p.resources().water = 500.0  # else the primary's water upkeep kills it in tick 0
     run = tmp_path / "run" / "sim_backup"
     run.mkdir(parents=True)
     sim.save_state(str(run / "0000000000000000"))
