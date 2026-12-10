@@ -32,6 +32,13 @@ struct ConfigGuard {
     ~ConfigGuard() { get_config() = saved; }
 };
 
+// Pins leaf_shade_radius to 10 (the default before 6) for tests whose plant
+// layouts and expected points were written for it.
+struct Radius10 {
+    ConfigGuard guard;
+    Radius10() { get_config().leaf_shade_radius = 10; }
+};
+
 // HALT wherever execution starts, so brains cost nothing and do nothing
 std::vector<uint8_t> halt_genome() {
     return std::vector<uint8_t>(256, OP_HALT);
@@ -103,37 +110,37 @@ uint32_t brute_foreign_shade(const World& world, GridCoord pos, uint64_t plant_i
 
 TEST_CASE("A leaf casts R - d points at Manhattan distance d", "[shade]") {
     const auto& cfg = get_config();
-    REQUIRE(cfg.leaf_shade_radius == 10);
+    REQUIRE(cfg.leaf_shade_radius == 6);
     World world(80, 80, 3);
-    REQUIRE(world.shade_radius() == 10);
+    REQUIRE(world.shade_radius() == 6);
     Plant a = make_plant(world, 1, {40, 41});
     REQUIRE(a.place_cell_free(CellType::SmallLeaf, {40, 40}, world));
     // Along a row and a column
-    REQUIRE(world.shade_at(40, 40) == 10);  // its own tile
-    REQUIRE(world.shade_at(41, 40) == 9);
-    REQUIRE(world.shade_at(45, 40) == 5);
-    REQUIRE(world.shade_at(49, 40) == 1);
-    REQUIRE(world.shade_at(50, 40) == 0);
-    REQUIRE(world.shade_at(40, 31) == 1);
-    REQUIRE(world.shade_at(40, 30) == 0);
-    // Manhattan, not Chebyshev: (3, 3) away is d = 6; (5, 5) is d = 10
-    REQUIRE(world.shade_at(43, 43) == 4);
-    REQUIRE(world.shade_at(37, 44) == 3);
-    REQUIRE(world.shade_at(45, 45) == 0);
-    REQUIRE(world.shade_at(45, 44) == 1);
-    // Exactly the 181 tiles with d < 10 are touched, summing to 670
+    REQUIRE(world.shade_at(40, 40) == 6);  // its own tile
+    REQUIRE(world.shade_at(41, 40) == 5);
+    REQUIRE(world.shade_at(43, 40) == 3);
+    REQUIRE(world.shade_at(45, 40) == 1);
+    REQUIRE(world.shade_at(46, 40) == 0);
+    REQUIRE(world.shade_at(40, 35) == 1);
+    REQUIRE(world.shade_at(40, 34) == 0);
+    // Manhattan, not Chebyshev: (2, 2) away is d = 4; (3, 3) is d = 6
+    REQUIRE(world.shade_at(42, 42) == 2);
+    REQUIRE(world.shade_at(38, 43) == 1);
+    REQUIRE(world.shade_at(43, 43) == 0);
+    REQUIRE(world.shade_at(43, 42) == 1);
+    // Exactly the 61 tiles with d < 6 are touched, summing to 146
     uint32_t touched = 0, total = 0;
     for (int32_t y = 0; y < 80; ++y) {
         for (int32_t x = 0; x < 80; ++x) {
             const uint16_t v = world.shade_at(x, y);
             const int d = manhattan({x, y}, {40, 40});
-            REQUIRE(v == (d < 10 ? 10 - d : 0));
+            REQUIRE(v == (d < 6 ? 6 - d : 0));
             touched += v > 0;
             total += v;
         }
     }
-    REQUIRE(touched == 181);
-    REQUIRE(total == 670);
+    REQUIRE(touched == 61);
+    REQUIRE(total == 146);
     // Small and big leaves cast the same; other cell types nothing
     World world2(80, 80, 3);
     Plant b = make_plant(world2, 1, {40, 41});
@@ -151,6 +158,7 @@ TEST_CASE("A leaf casts R - d points at Manhattan distance d", "[shade]") {
 }
 
 TEST_CASE("Points from several leaves add up", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     World world(60, 60, 3);
     // Three plants' leaves around (30, 30); (30, 30) itself stays empty
     world.set_occupant({31, 30}, 7, CellType::SmallLeaf);  // d 1 -> 9
@@ -173,6 +181,7 @@ TEST_CASE("Points from several leaves add up", "[shade]") {
 }
 
 TEST_CASE("Efficiency thresholds of small and big leaves", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     const auto& cfg = get_config();
     REQUIRE(cfg.small_leaf_shade_full == 0.0f);
     REQUIRE(cfg.small_leaf_shade_zero == 20.0f);
@@ -262,6 +271,7 @@ TEST_CASE("A plant never shades itself", "[shade]") {
 }
 
 TEST_CASE("Disabled foreign leaves still shade", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     World world(40, 40, 3);
     Plant a = make_plant(world, 1, {10, 10});
     REQUIRE(a.place_cell_free(CellType::SmallLeaf, {11, 10}, world));
@@ -306,6 +316,7 @@ TEST_CASE("Shading can be disabled and the radius changed", "[shade]") {
 }
 
 TEST_CASE("Changing the radius mid-run rebuilds the map", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     ConfigGuard guard;
     Simulation sim(60, 60, 5);
     const uint64_t a_id = add(sim, {10, 10});
@@ -327,6 +338,7 @@ TEST_CASE("Changing the radius mid-run rebuilds the map", "[shade]") {
 }
 
 TEST_CASE("Shade at the map edges", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     // Footprints are clipped at the edges; nothing wraps around
     World world(30, 20, 3);
     world.set_occupant({0, 0}, 5, CellType::SmallLeaf);
@@ -363,6 +375,7 @@ TEST_CASE("The largest radius fits 16 bits", "[shade]") {
 }
 
 TEST_CASE("Shade view: raw points and a new SmallLeaf's light", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     Simulation sim(60, 50, 5);
     const uint64_t a_id = add(sim, {10, 10});
     const uint64_t b_id = add(sim, {15, 10});
@@ -533,6 +546,7 @@ TEST_CASE("Every change to a plant's cell list marks it dirty", "[shade][exposur
 }
 
 TEST_CASE("A new leaf earns from the current map at its first resource tick", "[shade][exposure]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     const auto& cfg = get_config();
     REQUIRE(cfg.env_refresh_interval == 16);
     Simulation sim(40, 40, 5);
@@ -579,6 +593,7 @@ TEST_CASE("A new leaf earns from the current map at its first resource tick", "[
 }
 
 TEST_CASE("A neighbour's new leaf shades from the next upkeep on", "[shade]") {
+    Radius10 radius10;  // the layout below is built for radius 10
     // The map is always current, so shading has no staleness: B's leaf,
     // placed between ticks, already shades A in the next tick, whatever A's
     // exposure schedule

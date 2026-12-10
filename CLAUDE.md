@@ -167,7 +167,7 @@ See `ARCHITECTURE.md` for full details. Key components:
 - **Plant Cells** (`src/core/plant_cell.*`): SmallLeaf, BigLeaf, FiberRoot, TapRoot, Anther, Bark, Thorn, FireStarter, Store{Energy,Water,Nutrients}, Haustorium
 - **Brain VM** (`src/core/brain.*`): Bytecode interpreter, 1024-byte memory, 54 instructions (reference: README "Brain VM Instructions")
 - **Resources** (`src/core/resources.*`): One pool per plant: leaf income × season light × shade efficiency, root draw from the tile's stock, maintenance (water × exposed-side factor), storage caps; per-cell exposure cache and per-plant own-shade share (rules: README "Resources")
-- **Shade map** (`World::shade_points`): uint16 shade points per tile, every leaf adds `10 − d` within Manhattan distance 10; kept exact by `World::set_occupant` / `clear_occupant`, which every write of a tile's `plant_id` / `cell_type` must go through (`World::shade_mismatches` checks it)
+- **Shade map** (`World::shade_points`): uint16 shade points per tile, every leaf adds `6 − d` within Manhattan distance 6 (`leaf_shade_radius`); kept exact by `World::set_occupant` / `clear_occupant`, which every write of a tile's `plant_id` / `cell_type` must go through (`World::shade_mismatches` checks it)
 - **Reproduction** (`src/core/reproduction.*`): Seeds, mate selection, recombination, mutation
 
 ## Brain VM Instruction Categories

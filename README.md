@@ -113,10 +113,10 @@ reads the stock too.
 ### Leaves are shaded by other plants' leaves
 
 Every leaf (SmallLeaf or BigLeaf, switched on or off, of any plant) casts
-**shade points** on the tiles around it: `10 − d` on each tile at Manhattan
-distance `d` (steps along rows and columns, not diagonals): 10 on its own
-tile, 9 one step away, ... 1 nine steps away, nothing from 10 steps on
-(`leaf_shade_radius` = 10). Points from all leaves add up per tile. Small
+**shade points** on the tiles around it: `6 − d` on each tile at Manhattan
+distance `d` (steps along rows and columns, not diagonals): 6 on its own
+tile, 5 one step away, ... 1 five steps away, nothing from 6 steps on
+(`leaf_shade_radius` = 6). Points from all leaves add up per tile. Small
 and big leaves cast the same.
 
 A leaf's **shade** is the points on its tile minus the points cast there by
@@ -133,8 +133,8 @@ and stays between 0 and 1:
 i.e. `1 − (shade − full) / (zero − full)` clamped to 0..1, with `full` /
 `zero` = `small_leaf_shade_full` / `small_leaf_shade_zero` (0 / 20) and
 `big_leaf_shade_full` / `big_leaf_shade_zero` (5 / 25). For example, one
-foreign leaf 3 steps away gives 7 points: a SmallLeaf keeps 65%, a BigLeaf
-90%. Two foreign leaves next to a SmallLeaf (9 + 9 = 18 points) leave it 10%.
+foreign leaf 1 step away gives 5 points: a SmallLeaf keeps 75%, a BigLeaf
+100%. Three foreign leaves next to a SmallLeaf (5 + 5 + 5 = 15 points) leave it 25%.
 `leaf_shade_radius = 0` turns shading off.
 
 The points are always current: a leaf that appears or disappears anywhere
@@ -607,7 +607,7 @@ Fields of the soil, shading and exposure rules:
 | `soil_blur_radius` | 5 | Blur window: the (2r+1) × (2r+1) square around a tile; 0 = no blur |
 | `soil_blur_strength` | 1.0 | Fraction of the way a tile moves to its window's mean each soil step (0..1) |
 | `soil_draw_falloff_level` | 50 | A root draws its full rate from a tile with at least this stock, proportionally less below |
-| `leaf_shade_radius` | 10 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
+| `leaf_shade_radius` | 6 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
 | `small_leaf_shade_full` | 0 | A SmallLeaf has full output up to this many shade points (from other plants)... |
 | `small_leaf_shade_zero` | 20 | ...falling linearly to nothing at this many |
 | `big_leaf_shade_full` | 5 | The same for a BigLeaf |

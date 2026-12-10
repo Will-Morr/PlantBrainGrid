@@ -75,7 +75,7 @@ hashes from before it do not compare. Where its cost goes:
   writes 8 bytes per tile. Its cost grows with map area, not population.
 - **Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
   leaves"): one `uint16` of shade points per tile, kept exact by adding or
-  subtracting a leaf's footprint (181 tiles at radius 10, relaxed atomic adds)
+  subtracting a leaf's footprint (61 tiles at radius 6, 181 at 10; relaxed atomic adds)
   whenever a leaf appears on or leaves the grid (`World::set_occupant`). The
   cost is per leaf placed or lost, inside `apply_actions`, `old_age`,
   `thorns`, `fire_damage` and the dead-plant clearing in `seeds` /

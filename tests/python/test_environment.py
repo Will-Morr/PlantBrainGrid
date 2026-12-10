@@ -24,7 +24,7 @@ def halting_plant(sim, x, y):
 
 def test_config_fields():
     cfg = pbg.get_config()
-    assert cfg.leaf_shade_radius == 10
+    assert cfg.leaf_shade_radius == 6
     assert cfg.small_leaf_shade_full == 0.0
     assert cfg.small_leaf_shade_zero == 20.0
     assert cfg.big_leaf_shade_full == 5.0

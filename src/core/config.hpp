@@ -107,15 +107,16 @@ struct Config {
 
     // Leaf shading. Every leaf (SmallLeaf or BigLeaf, enabled or not, any
     // plant) adds leaf_shade_radius - d "shade points" to every tile at
-    // Manhattan distance d < leaf_shade_radius (10 on its own tile, 9 one
-    // tile away, ... 1 at 9 tiles); points from all leaves add up. A leaf's
+    // Manhattan distance d < leaf_shade_radius (6 on its own tile, 5 one
+    // tile away, ... 1 at 5 tiles; 10 before, owner's decision); points from
+    // all leaves add up. A leaf's
     // shade is the points on its tile minus those cast there by its own
     // plant's leaves (itself included): a plant never shades itself. Its
     // energy is rate * season light * efficiency, where efficiency falls
     // linearly from 1 at <leaf>_shade_full points to 0 at <leaf>_shade_zero
     // points (clamped to 0..1). 0 disables shading; values above 40 act as 40
     // (the per-tile sum must fit 16 bits).
-    uint32_t leaf_shade_radius = 10;
+    uint32_t leaf_shade_radius = 6;
     float small_leaf_shade_full = 0.0f;
     float small_leaf_shade_zero = 20.0f;
     float big_leaf_shade_full = 5.0f;
