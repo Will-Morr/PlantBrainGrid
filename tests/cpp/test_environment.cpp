@@ -507,9 +507,9 @@ TEST_CASE("Every cell type has a water upkeep", "[exposure]") {
     // Unchanged ones
     REQUIRE(cfg.small_leaf_costs.maintain_water == 0.2f);
     REQUIRE(cfg.big_leaf_costs.maintain_water == 0.2f);
-    REQUIRE(cfg.bark_costs.maintain_water == 0.01f);
+    REQUIRE(cfg.bark_costs.maintain_water == 0.0f);
     REQUIRE(cfg.thorn_costs.maintain_water == 0.01f);
-    REQUIRE(cfg.store_water_costs.maintain_water == 0.02f);
+    REQUIRE(cfg.store_water_costs.maintain_water == 0.01f);
 }
 
 TEST_CASE("Every change to a plant's cell list marks it dirty", "[shade][exposure]") {

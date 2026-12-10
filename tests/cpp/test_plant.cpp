@@ -219,56 +219,56 @@ TEST_CASE("Placement resource requirements", "[plant]") {
         REQUIRE_FALSE(plant.can_place_cell(CellType::SmallLeaf, {51, 50}, world));
     }
 
-    SECTION("BigLeaf: exact energy and nutrients allows placement") {
+    SECTION("BigLeaf: exact energy allows placement, with no water or nutrients") {
         World world(100, 100, 42);
         const CellCosts& cost = get_cell_costs(CellType::BigLeaf);
-        auto plant = setup(world, cost.build_energy, 1000.0f, cost.build_nutrients);
+        REQUIRE(cost.build_water == 0.0f);
+        REQUIRE(cost.build_nutrients == 0.0f);
+        auto plant = setup(world, cost.build_energy, 0.0f, 0.0f);
         REQUIRE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
     }
 
     SECTION("BigLeaf: insufficient energy blocks placement") {
         World world(100, 100, 42);
         const CellCosts& cost = get_cell_costs(CellType::BigLeaf);
-        auto plant = setup(world, cost.build_energy - 0.01f, 1000.0f, cost.build_nutrients);
+        auto plant = setup(world, cost.build_energy - 0.01f, 1000.0f, 1000.0f);
         REQUIRE_FALSE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
     }
 
-    SECTION("BigLeaf: insufficient nutrients blocks placement") {
+    SECTION("BigLeaf: only energy is deducted on placement") {
         World world(100, 100, 42);
         const CellCosts& cost = get_cell_costs(CellType::BigLeaf);
-        auto plant = setup(world, cost.build_energy, 1000.0f, cost.build_nutrients - 0.01f);
-        REQUIRE_FALSE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
-    }
-
-    SECTION("BigLeaf: energy and nutrients are deducted on placement") {
-        World world(100, 100, 42);
-        const CellCosts& cost = get_cell_costs(CellType::BigLeaf);
-        auto plant = setup(world, cost.build_energy + 10.0f, 1000.0f, cost.build_nutrients + 10.0f);
+        auto plant = setup(world, cost.build_energy + 10.0f, 1000.0f, 10.0f);
         REQUIRE(plant.place_cell(CellType::BigLeaf, {51, 50}, world));
         REQUIRE(plant.resources().energy    == 10.0f);
+        REQUIRE(plant.resources().water     == 1000.0f);
         REQUIRE(plant.resources().nutrients == 10.0f);
         REQUIRE(plant.cell_count() == 2);
     }
 
-    SECTION("BigLeaf: water is not required to build (build_water == 0)") {
+    SECTION("A nutrient build cost blocks placement without the nutrients") {
+        const Config saved = get_config();
+        struct Restore { const Config& c; ~Restore() { get_config() = c; } } restore{saved};
+        get_config().big_leaf_costs.build_nutrients = 10.0f;
         World world(100, 100, 42);
-        const CellCosts& cost = get_cell_costs(CellType::BigLeaf);
-        REQUIRE(cost.build_water == 0.0f);
-        auto plant = setup(world, cost.build_energy, 0.0f, cost.build_nutrients);
-        REQUIRE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
+        auto plant = setup(world, 1000.0f, 1000.0f, 9.99f);
+        REQUIRE_FALSE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
+        auto plant2 = setup(world, 1000.0f, 1000.0f, 10.0f);
+        REQUIRE(plant2.can_place_cell(CellType::BigLeaf, {51, 50}, world));
     }
 
-    SECTION("Bark: requires water but no nutrients to build or keep") {
+    SECTION("Bark: costs only energy to build and nothing to keep") {
         World world(100, 100, 42);
         const CellCosts& cost = get_cell_costs(CellType::Bark);
-        REQUIRE(cost.build_water > 0.0f);
+        REQUIRE(cost.build_energy > 0.0f);
+        REQUIRE(cost.build_water == 0.0f);
         REQUIRE(cost.build_nutrients == 0.0f);
+        REQUIRE(cost.maintain_energy == 0.0f);
+        REQUIRE(cost.maintain_water == 0.0f);
         REQUIRE(cost.maintain_nutrients == 0.0f);
-        // Sufficient resources, with no nutrients at all
-        auto plant = setup(world, 100.0f, cost.build_water, 0.0f);
+        auto plant = setup(world, cost.build_energy, 0.0f, 0.0f);
         REQUIRE(plant.can_place_cell(CellType::Bark, {51, 50}, world));
-        // Insufficient water
-        auto plant2 = setup(world, 100.0f, cost.build_water - 0.01f, cost.build_nutrients);
+        auto plant2 = setup(world, cost.build_energy - 0.01f, 1000.0f, 1000.0f);
         REQUIRE_FALSE(plant2.can_place_cell(CellType::Bark, {51, 50}, world));
     }
 }

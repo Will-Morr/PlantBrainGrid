@@ -504,8 +504,12 @@ TEST_CASE("Starvation death", "[simulation]") {
     }
 
     SECTION("Negative nutrients from placement cost kills the plant") {
-        // Brain places a BigLeaf (its build costs nutrients); plant has 0 nutrients.
+        // Brain places a BigLeaf, here given a nutrient build cost (the
+        // default placements cost only energy); plant has 0 nutrients.
         // OP_PLACE_CELL=0x60, BigLeaf=3, dx=+1, dy=0, HALT=0x01
+        const Config saved = get_config();
+        struct Restore { const Config& c; ~Restore() { get_config() = c; } } restore{saved};
+        get_config().big_leaf_costs.build_nutrients = 10.0f;
         REQUIRE(get_cell_costs(CellType::BigLeaf).build_nutrients > 0.0f);
         std::vector<uint8_t> bark_placer(1024, 0);
         bark_placer[P] = 0x60; bark_placer[P+1] = 0x03;  // OP_PLACE_CELL, BigLeaf

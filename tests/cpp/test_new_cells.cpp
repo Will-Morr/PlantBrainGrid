@@ -90,7 +90,7 @@ TEST_CASE("StoreEnergy cell", "[resources][storage]") {
 
     SECTION("StoreEnergy costs and maintenance") {
         REQUIRE(cfg.store_energy_costs.build_energy == 10.0f);
-        REQUIRE(cfg.store_energy_costs.maintain_water == 0.02f);
+        REQUIRE(cfg.store_energy_costs.maintain_water == 0.01f);
     }
 }
 
@@ -119,7 +119,7 @@ TEST_CASE("StoreWater cell", "[resources][storage]") {
 
     SECTION("StoreWater costs and maintenance") {
         REQUIRE(cfg.store_water_costs.build_energy == 10.0f);
-        REQUIRE(cfg.store_water_costs.maintain_water == 0.02f);
+        REQUIRE(cfg.store_water_costs.maintain_water == 0.01f);
     }
 }
 
@@ -143,7 +143,7 @@ TEST_CASE("StoreNutrients cell", "[resources][storage]") {
 
     SECTION("StoreNutrients costs and maintenance") {
         REQUIRE(cfg.store_nutrients_costs.build_energy == 10.0f);
-        REQUIRE(cfg.store_nutrients_costs.maintain_water == 0.02f);
+        REQUIRE(cfg.store_nutrients_costs.maintain_water == 0.01f);
     }
 }
 

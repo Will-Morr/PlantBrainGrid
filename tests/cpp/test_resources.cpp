@@ -319,7 +319,7 @@ TEST_CASE("Bark maintenance cost", "[resources]") {
     World world(100, 100, 42);
     auto& cfg = get_config();
 
-    SECTION("Bark cell has water and nutrient maintenance cost") {
+    SECTION("Bark cell has no upkeep") {
         auto plant = make_test_plant();
         world.cell_at(plant.primary_position()).plant_id = plant.id();
         world.cell_at(plant.primary_position()).cell_type = CellType::Primary;

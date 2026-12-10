@@ -19,16 +19,16 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 |------|-------------|-----------|
 | **Primary** | The plant's origin cell. Destroying it kills the plant. Draws a little water from its own tile. | water draw up to 0.2/tick, 0.1E + 0.05W/tick upkeep |
 | **SmallLeaf** | Generates energy from light. Cheap to build and maintain. Loses output to other plants' leaves nearby (nothing left at 20 shade points). | energy +1.5/tick × light × shade, costs 10E to build, 0.2W/tick upkeep |
-| **BigLeaf** | High energy output but consumes water and nutrients. Loses output to other plants' leaves nearby, but tolerates more (full up to 5 shade points, nothing at 25). | energy +5.0/tick × light × shade, costs 25E+10N to build, 0.2W+0.3N/tick upkeep |
+| **BigLeaf** | High energy output but consumes water and nutrients. Loses output to other plants' leaves nearby, but tolerates more (full up to 5 shade points, nothing at 25). | energy +5.0/tick × light × shade, costs 25E to build, 0.2W+0.3N/tick upkeep |
 | **FiberRoot** | Draws water and nutrients from the soil of its own tile. | water draw up to 1.2/tick, nutrients up to 2.5/tick, 0.2E + 0.05W/tick upkeep |
 | **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.12/tick, 0.1E + 0.05W/tick upkeep |
 | **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
-| **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 1W to build, 0.01W/tick upkeep |
-| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.01W + 0.05N/tick upkeep |
+| **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 5E to build, no upkeep |
+| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.01W + 0.01N/tick upkeep |
 | **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build, 0.05W/tick upkeep |
-| **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
-| **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
-| **StoreNutrients** | Increases the plant's nutrients storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
+| **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build, 0.01E + 0.01W/tick upkeep |
+| **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build, 0.01E + 0.01W/tick upkeep |
+| **StoreNutrients** | Increases the plant's nutrients storage cap by 300. | costs 10E to build, 0.01E + 0.01W/tick upkeep |
 | **Haustorium** | Parasitic cell that steals resources from adjacent enemy plants. | steals 0.5/tick per neighbor, 0.1E + 0.05W/tick upkeep |
 
 Base resource cap is 300 for each resource. Store cells stack additively.
