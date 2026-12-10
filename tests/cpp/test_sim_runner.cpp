@@ -195,7 +195,7 @@ TEST_CASE("Frames carry soil and light only when asked", "[runner]") {
         Plant* p = sim.add_plant(pos, std::vector<uint8_t>(256, OP_HALT));
         REQUIRE(p);
         p->resources() = Resources{200.0f, 200.0f, 200.0f};
-        p->place_cell_free(CellType::SmallLeaf, {pos.x + 1, pos.y}, sim.world());
+        p->place_cell_free(CellType::BigLeaf, {pos.x + 1, pos.y}, sim.world());  // only BigLeaves cast
     }
     sim.run(2);
     SimRunner runner(sim);

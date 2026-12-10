@@ -50,7 +50,7 @@ Every tile has two numbers per resource:
 - **Supply** (fixed): how much flows into the tile per tick, before the
   season. It comes from the Perlin terrain (the old static "water level"
   and "nutrient level") times `water_supply_scale` / `nutrient_supply_scale`
-  (0.01 for water, 0.0065625 for nutrients). A typical tile gets under a hundredth of a
+  (0.014 for water, 0.0065625 for nutrients). A typical tile gets about a hundredth of a
   unit of water and under a hundredth of a unit of nutrients per tick.
 - **Stock** (changes): how much the tile holds now. A new world's stock
   follows the supply: `soil_initial_level` (100) × the tile's supply ÷ the
@@ -67,9 +67,10 @@ refilled and then blurred:
    `soil_capacity` (100), and never carries the stock past 100 by itself.
    There is no hard cap: deposits from dead plants and the blur can push a
    tile above 100, and then it simply gets no refill until it drops again.
-2. **Blur**: each tile becomes the mean of the 11 × 11 square of tiles
-   around it (`soil_blur_radius` 5; `soil_blur_strength` 1, lower values
-   move a tile only that fraction of the way to the mean). It is computed
+2. **Blur**: each tile moves a quarter of the way to the mean of the
+   11 × 11 square of tiles around it (`soil_blur_radius` 5;
+   `soil_blur_strength` 0.25; 1 would make it the mean outright), which keeps
+   the supply's gradients sharp. It is computed
    from a snapshot so the order of tiles does not matter. The map edge acts
    as a mirror, so nothing leaks over it and the total is unchanged.
    Occupied tiles blur like any other, so a root draws down the land around
@@ -110,18 +111,18 @@ tile; shares that would land off the map are lost.
 and anything above 100 also reads 255). Fire's `fire_water_threshold` check
 reads the stock too.
 
-### Leaves are shaded by other plants' leaves
+### Leaves are shaded by other plants' BigLeaves
 
-Every leaf (SmallLeaf or BigLeaf, switched on or off, of any plant) casts
-**shade points** on the tiles around it: `6 − d` on each tile at Manhattan
-distance `d` (steps along rows and columns, not diagonals): 6 on its own
-tile, 5 one step away, ... 1 five steps away, nothing from 6 steps on
-(`leaf_shade_radius` = 6). Points from all leaves add up per tile. Small
-and big leaves cast the same.
+Every BigLeaf (switched on or off, of any plant) casts **shade points** on
+the tiles around it: `6 − d` on each tile at Manhattan distance `d` (steps
+along rows and columns, not diagonals): 6 on its own tile, 5 one step away,
+... 1 five steps away, nothing from 6 steps on (`leaf_shade_radius` = 6).
+Points from all BigLeaves add up per tile. SmallLeaves cast no shade, but
+both kinds of leaf are shaded.
 
 A leaf's **shade** is the points on its tile minus the points cast there by
-its own plant's leaves (itself included): a plant never shades itself, only
-other plants' leaves count. Its energy is `rate × season light ×
+its own plant's BigLeaves (itself included if it is one): a plant never
+shades itself, only other plants' BigLeaves count. Its energy is `rate × season light ×
 efficiency`, where the efficiency falls in a straight line with the shade
 and stays between 0 and 1:
 
@@ -133,12 +134,13 @@ and stays between 0 and 1:
 i.e. `1 − (shade − full) / (zero − full)` clamped to 0..1, with `full` /
 `zero` = `small_leaf_shade_full` / `small_leaf_shade_zero` (0 / 20) and
 `big_leaf_shade_full` / `big_leaf_shade_zero` (5 / 25). For example, one
-foreign leaf 1 step away gives 5 points: a SmallLeaf keeps 75%, a BigLeaf
-100%. Three foreign leaves next to a SmallLeaf (5 + 5 + 5 = 15 points) leave it 25%.
+foreign BigLeaf 1 step away gives 5 points: a SmallLeaf keeps 75%, a BigLeaf
+100%. Three foreign BigLeaves next to a SmallLeaf (5 + 5 + 5 = 15 points)
+leave it 25%; foreign SmallLeaves next to it take nothing.
 `leaf_shade_radius = 0` turns shading off.
 
-The points are always current: a leaf that appears or disappears anywhere
-changes the shade of every leaf near it from the next upkeep on.
+The points are always current: a BigLeaf that appears or disappears
+anywhere changes the shade of every leaf near it from the next upkeep on.
 
 ### Water upkeep depends on exposed sides
 
@@ -598,14 +600,14 @@ Fields of the soil, shading and exposure rules:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `water_supply_scale` | 0.01 | Water supply per tick = Perlin water terrain × this |
+| `water_supply_scale` | 0.014 | Water supply per tick = Perlin water terrain × this |
 | `nutrient_supply_scale` | 0.0065625 | Nutrient supply per tick = Perlin nutrient terrain × this |
 | `soil_capacity` | 100 | The refill alone never takes a tile above this; it stops there |
 | `soil_initial_level` | 100 | Starting stock of the tile with the highest supply; every other tile starts at this × its supply ÷ that highest supply (also used for loaded v1/v2 saves) |
 | `soil_refill_falloff_level` | 75 | Refill is at full speed up to this stock, then slows linearly to 0 at `soil_capacity` |
 | `soil_update_interval` | 8 | Ticks between soil steps (refill × interval, then one blur); 0 = off |
 | `soil_blur_radius` | 5 | Blur window: the (2r+1) × (2r+1) square around a tile; 0 = no blur |
-| `soil_blur_strength` | 1.0 | Fraction of the way a tile moves to its window's mean each soil step (0..1) |
+| `soil_blur_strength` | 0.25 | Fraction of the way a tile moves to its window's mean each soil step (0..1) |
 | `soil_draw_falloff_level` | 50 | A root draws its full rate from a tile with at least this stock, proportionally less below |
 | `leaf_shade_radius` | 6 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
 | `small_leaf_shade_full` | 0 | A SmallLeaf has full output up to this many shade points (from other plants)... |

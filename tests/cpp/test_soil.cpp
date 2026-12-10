@@ -94,7 +94,7 @@ Plant* add_rooted_plant(Simulation& sim, GridCoord at) {
 TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world]") {
     ConfigGuard guard;
     auto& cfg = get_config();
-    REQUIRE(cfg.water_supply_scale == 0.01f);
+    REQUIRE(cfg.water_supply_scale == 0.014f);
     REQUIRE(cfg.nutrient_supply_scale == 0.0065625f);
     World scaled(80, 60, 77);
 
@@ -105,7 +105,7 @@ TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world
     float raw_min_water = 1e9f;
     for (int32_t y = 0; y < 60; ++y) {
         for (int32_t x = 0; x < 80; ++x) {
-            REQUIRE(scaled.water_supply_at(x, y) == raw.water_supply_at(x, y) * 0.01f);
+            REQUIRE(scaled.water_supply_at(x, y) == raw.water_supply_at(x, y) * 0.014f);
             REQUIRE(scaled.nutrient_supply_at(x, y) == raw.nutrient_supply_at(x, y) * 0.0065625f);
             REQUIRE(raw.nutrient_supply_at(x, y) >= 0.0f);
             raw_min_water = std::min(raw_min_water, raw.water_supply_at(x, y));
@@ -338,22 +338,26 @@ TEST_CASE("The soil blur conserves mass and stops at the edge", "[soil][world]")
     cfg.nutrient_supply_scale = 0.0f;
     World world(32, 24, 3);
 
-    SECTION("Defaults: every tile becomes the mean of the 11 x 11 square around it") {
+    SECTION("Defaults: every tile moves a quarter of the way to the mean of the 11 x 11 square around it") {
         REQUIRE(cfg.soil_blur_radius == 5);
-        REQUIRE(cfg.soil_blur_strength == 1.0f);
+        REQUIRE(cfg.soil_blur_strength == 0.25f);
         set_all_levels(world, 0.0f, 0.0f);
         world.nutrient_level(15, 12) = 121.0f;
         world.step_soil();
         for (int32_t y = 0; y < 24; ++y) {
             for (int32_t x = 0; x < 32; ++x) {
                 const bool inside = std::abs(x - 15) <= 5 && std::abs(y - 12) <= 5;
-                REQUIRE_THAT(world.nutrient_level(x, y), WithinAbs(inside ? 1.0f : 0.0f, 1e-5f));
+                const bool spike = x == 15 && y == 12;
+                // mean 1 in the square: the spike 121 -> 121 + 0.25 (1 - 121)
+                const float want = spike ? 91.0f : inside ? 0.25f : 0.0f;
+                REQUIRE_THAT(world.nutrient_level(x, y), WithinAbs(want, 1e-4f));
             }
         }
     }
 
     SECTION("A spike in a corner spreads only onto the map (the edge mirrors)") {
         cfg.soil_blur_radius = 1;
+        cfg.soil_blur_strength = 1.0f;
         set_all_levels(world, 0.0f, 0.0f);
         world.water_level(0, 0) = 90.0f;
         world.step_soil();

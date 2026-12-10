@@ -41,9 +41,10 @@ struct WorldCell {
 
     bool is_on_fire() const { return fire_ticks > 0; }
     bool is_occupied() const { return plant_id != 0; }
-    // True if the tile holds a leaf (SmallLeaf or BigLeaf), which casts shade
+    // True if the tile holds a BigLeaf, the only cell that casts shade
+    // (SmallLeaves are shaded but cast none)
     bool casts_shade() const {
-        return plant_id != 0 && (cell_type == CellType::SmallLeaf || cell_type == CellType::BigLeaf);
+        return plant_id != 0 && cell_type == CellType::BigLeaf;
     }
     bool is_fireproof() const { return cell_type == CellType::Bark; }
     bool blocks_placement() const { return cell_type == CellType::Thorn; }

@@ -42,8 +42,8 @@ light is global; each leaf's share of it depends on shading (below).
 ticks `World::step_soil` refills each tile by supply × season multiplier ×
 interval (full speed up to `soil_refill_falloff_level`, linearly slower to
 nothing at `soil_capacity`, never carried past the capacity by the refill
-itself) and then blurs it: each tile becomes the mean of the (2r+1) × (2r+1)
-square around it (`soil_blur_radius` 5, blended by `soil_blur_strength`),
+itself) and then blurs it: each tile moves `soil_blur_strength` (0.25) of the
+way to the mean of the (2r+1) × (2r+1) square around it (`soil_blur_radius` 5),
 with the map edge mirrored (mass is conserved). Per resource it is two
 passes over row chunks on the thread pool: refill plus horizontal sums into
 a scratch array (4 bytes per tile, kept on the World), then vertical sums of
@@ -96,13 +96,13 @@ matching Store cell), and maintenance paid. A plant whose energy or water
 reaches 0 dies.
 
 **Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
-leaves"): `World` keeps one `uint16` of shade points per tile, the sum over
-every leaf on the grid (SmallLeaf or BigLeaf, enabled or not, any plant) of
+BigLeaves"): `World` keeps one `uint16` of shade points per tile, the sum over
+every BigLeaf on the grid (enabled or not, any plant; SmallLeaves cast none) of
 `R − d` at Manhattan distance `d < R` (`R` = `leaf_shade_radius`, at most
 40 so a tile's sum fits 16 bits). It is exact at all times: every change of a
 tile's `plant_id` / `cell_type` goes through `World::set_occupant` /
-`clear_occupant`, which add a leaf's footprint when a leaf appears on a tile
-and subtract it when one disappears (a leaf replaced by a leaf changes
+`clear_occupant`, which add a BigLeaf's footprint when one appears on a tile
+and subtract it when one disappears (a BigLeaf replaced by a BigLeaf changes
 nothing). The call sites are: placing a cell (`Plant::place_cell*`), removing
 one (`Plant::remove_cell`, which pruning, culling by age, fire and thorns go
 through), the grid commit of `apply_actions` (placements, displacements,

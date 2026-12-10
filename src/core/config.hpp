@@ -47,11 +47,11 @@ struct Config {
     // soil_capacity (0 above), and is then blurred with the tiles around it
     // (soil_blur_radius, soil_blur_strength). Inflow alone never fills a tile past
     // soil_capacity; deposits from dead plants and the blur may. 0 disables
-    // the soil step (no inflow, no blur). Water supply scale 0.01 (cut by 60%
-    // from 0.025, before that 0.05 and 0.1), nutrient 0.0065625 (cut by 30%
-    // from 0.009375, before that 0.0125 and 0.05); owner's decisions, aiming
-    // for deaths from energy, water and nutrients at about 2:1:1.
-    float water_supply_scale = 0.01f;
+    // the soil step (no inflow, no blur). Water supply scale 0.014 (raised 40%
+    // from 0.01, before that 0.025, 0.05 and 0.1), nutrient 0.0065625 (cut by
+    // 30% from 0.009375, before that 0.0125 and 0.05); owner's decisions,
+    // aiming for deaths from energy, water and nutrients at about 2:1:1.
+    float water_supply_scale = 0.014f;
     float nutrient_supply_scale = 0.0065625f;
     float soil_capacity = 100.0f;
     float soil_refill_falloff_level = 75.0f;
@@ -64,10 +64,11 @@ struct Config {
     // way to the mean of the (2r+1) x (2r+1) square around it, r =
     // soil_blur_radius; the map edge mirrors, so the total is unchanged.
     // Radius 5 (owner's decision) so that a plant's roots draw down the land
-    // around it instead of digging a hole in single tiles. Radius or
-    // strength 0: no blur.
+    // around it instead of digging a hole in single tiles; strength 0.25
+    // (cut by 75% from 1, owner's decision) to keep sharper gradients.
+    // Radius or strength 0: no blur.
     uint32_t soil_blur_radius = 5;
-    float soil_blur_strength = 1.0f;
+    float soil_blur_strength = 0.25f;
     // A root draws its full rate from a tile holding at least this much and
     // proportionally less below it.
     float soil_draw_falloff_level = 50.0f;
@@ -105,13 +106,14 @@ struct Config {
     // about 35-40% of a default map; two tap roots need ~0.15 (~42%).
     float tap_root_nutrient_rate = 0.12f;
 
-    // Leaf shading. Every leaf (SmallLeaf or BigLeaf, enabled or not, any
-    // plant) adds leaf_shade_radius - d "shade points" to every tile at
-    // Manhattan distance d < leaf_shade_radius (6 on its own tile, 5 one
-    // tile away, ... 1 at 5 tiles; 10 before, owner's decision); points from
-    // all leaves add up. A leaf's
-    // shade is the points on its tile minus those cast there by its own
-    // plant's leaves (itself included): a plant never shades itself. Its
+    // Leaf shading. Every BigLeaf (enabled or not, any plant) adds
+    // leaf_shade_radius - d "shade points" to every tile at Manhattan
+    // distance d < leaf_shade_radius (6 on its own tile, 5 one tile away,
+    // ... 1 at 5 tiles; 10 before, owner's decision); points from all
+    // BigLeaves add up. SmallLeaves cast no shade (owner's decision) but are
+    // shaded like BigLeaves. A leaf's shade is the points on its tile minus
+    // those cast there by its own plant's BigLeaves (itself included if it is
+    // one): a plant never shades itself. Its
     // energy is rate * season light * efficiency, where efficiency falls
     // linearly from 1 at <leaf>_shade_full points to 0 at <leaf>_shade_zero
     // points (clamped to 0..1). 0 disables shading; values above 40 act as 40

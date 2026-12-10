@@ -34,6 +34,11 @@ struct PlantCell {
         return type == CellType::SmallLeaf || type == CellType::BigLeaf;
     }
 
+    // Only BigLeaves cast shade; every leaf (small or big) is shaded
+    bool casts_shade() const {
+        return type == CellType::BigLeaf;
+    }
+
     bool is_fireproof() const {
         return type == CellType::Bark;
     }

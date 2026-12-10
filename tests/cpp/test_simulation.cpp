@@ -619,7 +619,13 @@ TEST_CASE("BigLeaf reproducer is reproducer with one byte changed and colonises 
     CHECK(big[at] % kNumCellTypes == static_cast<uint8_t>(CellType::BigLeaf));
 
     // Start on the tile with the most nutrient supply: the BigLeaf's upkeep
-    // has to come from the soil
+    // has to come from the soil. With the default soil blur (0.25) a lone
+    // founder empties its own tile faster than the blur refills it and the
+    // line dies out; at full blur (1, the default before) it colonises in
+    // about 1,500 ticks, so this checks the genome under that soil.
+    const Config saved = get_config();
+    struct Restore { const Config& c; ~Restore() { get_config() = c; } } restore{saved};
+    get_config().soil_blur_strength = 1.0f;
     Simulation sim(128, 128, 42);
     GridCoord best{0, 0};
     float best_supply = -1.0f;

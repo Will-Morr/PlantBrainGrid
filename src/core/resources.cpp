@@ -29,48 +29,54 @@ float ResourceSystem::soil_draw(float level, float max_rate) {
 
 namespace {
 
-// Plants with at most this many leaves sum their own shade pairwise; larger
-// ones stamp their leaves' footprints onto a scratch map of their bounding box
+// Plants with at most this many leaf x caster pairs (squared) sum their own
+// shade pairwise; larger ones stamp their casters' footprints onto a scratch
+// map of their leaves' bounding box
 constexpr size_t kPairwiseLeaves = 32;
 // Largest bounding box (tiles) stamped; beyond it, pairwise
 constexpr size_t kMaxOwnShadeBox = size_t{1} << 22;
 
 thread_local std::vector<uint32_t> t_leaves;
+thread_local std::vector<uint32_t> t_casters;
 thread_local std::vector<uint16_t> t_own_box;
 
 }  // namespace
 
 void ResourceSystem::compute_own_shade(const std::vector<PlantCell>& cells, const World& world,
                                        std::vector<uint16_t>& own) {
-    // own[k] = sum over the plant's leaves j on the map (k's own leaf
-    // included) of R - d(k, j) where d < R: what its own leaves add to the
-    // shade map on cell k's tile. Only leaf entries are used.
+    // own[k] = sum over the plant's shade-casting leaves j on the map
+    // (BigLeaves; k itself if it is one) of R - d(k, j) where d < R: what its
+    // own leaves add to the shade map on leaf k's tile. Only leaf entries are
+    // used.
     own.assign(cells.size(), 0);
     const int32_t r = static_cast<int32_t>(world.shade_radius());
     if (r == 0) return;
     std::vector<uint32_t>& leaves = t_leaves;
+    std::vector<uint32_t>& casters = t_casters;
     leaves.clear();
+    casters.clear();
     for (uint32_t k = 0; k < cells.size(); ++k) {
-        if (cells[k].is_leaf() && world.in_bounds(cells[k].position)) leaves.push_back(k);
+        if (cells[k].is_leaf() && world.in_bounds(cells[k].position)) {
+            leaves.push_back(k);
+            if (cells[k].casts_shade()) casters.push_back(k);
+        }
     }
     const size_t n = leaves.size();
-    if (n == 0) return;
+    if (n == 0 || casters.empty()) return;
 
     auto pairwise = [&] {
-        for (size_t a = 0; a < n; ++a) {
-            const GridCoord pa = cells[leaves[a]].position;
-            own[leaves[a]] = static_cast<uint16_t>(own[leaves[a]] + r);
-            for (size_t b = a + 1; b < n; ++b) {
-                const GridCoord pb = cells[leaves[b]].position;
-                const int32_t d = std::abs(pa.x - pb.x) + std::abs(pa.y - pb.y);
-                if (d < r) {
-                    own[leaves[a]] = static_cast<uint16_t>(own[leaves[a]] + (r - d));
-                    own[leaves[b]] = static_cast<uint16_t>(own[leaves[b]] + (r - d));
-                }
+        for (uint32_t k : leaves) {
+            const GridCoord pk = cells[k].position;
+            uint32_t sum = 0;
+            for (uint32_t j : casters) {
+                const GridCoord pj = cells[j].position;
+                const int32_t d = std::abs(pk.x - pj.x) + std::abs(pk.y - pj.y);
+                if (d < r) sum += static_cast<uint32_t>(r - d);
             }
+            own[k] = static_cast<uint16_t>(sum);
         }
     };
-    if (n <= kPairwiseLeaves) {
+    if (n * casters.size() <= kPairwiseLeaves * kPairwiseLeaves) {
         pairwise();
         return;
     }
@@ -87,11 +93,11 @@ void ResourceSystem::compute_own_shade(const std::vector<PlantCell>& cells, cons
         pairwise();
         return;
     }
-    // Stamp every leaf's footprint, clipped to the bounding box (only leaf
-    // tiles are read back, and they all lie inside it)
+    // Stamp every caster's footprint, clipped to the bounding box of all
+    // leaves (only leaf tiles are read back, and they all lie inside it)
     std::vector<uint16_t>& box = t_own_box;
     box.assign(bw * bh, 0);
-    for (uint32_t k : leaves) {
+    for (uint32_t k : casters) {
         const int32_t x = cells[k].position.x - bx0;
         const int32_t y = cells[k].position.y - by0;
         const int32_t y0 = std::max(0, y - (r - 1));

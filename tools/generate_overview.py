@@ -755,10 +755,11 @@ def plot_species_composition(labels, palette, img_dir, n_species) -> str:
 # Every soil_update_interval ticks the stock gains supply x season x interval
 # (slowing to nothing as it fills from soil_refill_falloff_level to
 # soil_capacity) and diffuses; roots draw rate x min(1, stock / falloff) from
-# their own tile every tick. Shade: every leaf adds radius - d points to the
-# tiles within Manhattan distance d < radius; a leaf's efficiency falls
-# linearly with the points cast by other plants' leaves (small and big
-# leaves have different thresholds), times the season's light.
+# their own tile every tick. Shade: every BigLeaf adds radius - d points to
+# the tiles within Manhattan distance d < radius (SmallLeaves cast none); a
+# leaf's efficiency falls linearly with the points cast by other plants'
+# BigLeaves (small and big leaves have different thresholds), times the
+# season's light.
 
 # Sequential colormaps, dark to light, one hue per resource
 RESOURCE_CMAPS = {
@@ -1064,9 +1065,9 @@ def resource_section(res: dict, img_dir: str, save_version=None) -> list:
     lt = summ["light"]
     th = res["thresholds"]
     lines.append(
-        f"Light: every leaf adds radius - d shade points to the tiles within Manhattan "
-        f"distance d of it; a leaf's shade is the points on its tile from other plants' "
-        f"leaves. Its energy is rate x season light ({lt['mult']:g} now) x efficiency, "
+        f"Light: every BigLeaf adds radius - d shade points to the tiles within Manhattan "
+        f"distance d of it (SmallLeaves cast none); a leaf's shade is the points on its tile "
+        f"from other plants' BigLeaves. Its energy is rate x season light ({lt['mult']:g} now) x efficiency, "
         f"which falls linearly from 1 at {th['SmallLeaf'][0]:g} to 0 at {th['SmallLeaf'][1]:g} "
         f"points for a SmallLeaf, {th['BigLeaf'][0]:g} to {th['BigLeaf'][1]:g} for a BigLeaf. "
         f"The maps show the summed points and what a new plant's leaf would get there. "
