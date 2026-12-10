@@ -66,6 +66,32 @@ Python list of every plant. Use `sim.plant_count()`,
 the fixed per-tick supply before the season, `light` the 0..1 leaf
 efficiency before the season's light) instead.
 
+## Analysing a big_sim.sh run
+
+Replays (`generate_overview.py --run`, `tree_of_life.py`) and `brain_probe.py`
+rerun saves in the C++ sim with its compiled-in default `Config` (saves hold no
+config), so they must use the bindings of the commit the run is on, or births,
+deaths and bodies come out wrong. The tools import `_plantbraingrid` from
+`PYTHONPATH`, else from the repo root, where `big_sim.sh` copies its
+`build-sim/` module. From a worktree (no module in its root), or when the
+checkout is at another commit than the run, point them at the run's build;
+a resumed run's commit is in the `=== resumed ... (<sha>) ===` lines of
+its `sim.log`, and its build dir in `build.log`:
+
+```bash
+source ~/PlantBrainGrid/venv/bin/activate
+export PYTHONPATH=~/PlantBrainGrid/build-sim   # the run's own sim build
+python tools/generate_overview.py --run ~/PlantBrainGrid/runs/<run>
+tools/brain_probe.py species ~/PlantBrainGrid/runs/<run>
+```
+
+Report text describing the rules (e.g. the soil step) comes from the tools'
+commit, not the run's. Representatives from `brain_probe species` are the
+plants closest to the consensus genome, often seedlings or plants about to die;
+to study a strategy, probe a few mature members (`--plant ID`, ages 400-1200)
+and trace the genome from birth with `probe --genome` (sandbox) to see how
+the body is built.
+
 ## Reverse engineering brains
 
 Use `tools/brain_probe.py` (also `python -m plantbraingrid.brain_probe`)
