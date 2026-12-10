@@ -42,11 +42,14 @@ light is global; each leaf's share of it depends on shading (below).
 ticks `World::step_soil` refills each tile by supply × season multiplier ×
 interval (full speed up to `soil_refill_falloff_level`, linearly slower to
 nothing at `soil_capacity`, never carried past the capacity by the refill
-itself) and then applies one 5-point blur, `new = c + soil_diffusion × Σ(n −
-c)`, from a snapshot, skipping neighbours off the map (mass is conserved).
-It runs over row chunks on the thread pool; each chunk computes its edge
-rows' post-refill values first, so no chunk reads another's tiles while they
-change and the result does not depend on the thread count. Roots draw in
+itself) and then blurs it: each tile becomes the mean of the (2r+1) × (2r+1)
+square around it (`soil_blur_radius` 5, blended by `soil_blur_strength`),
+with the map edge mirrored (mass is conserved). Per resource it is two
+passes over row chunks on the thread pool: refill plus horizontal sums into
+a scratch array (4 bytes per tile, kept on the World), then vertical sums of
+the scratch rows written back to the stock. No pass reads tiles another
+chunk writes, and each tile's value is a fixed sequence of additions, so
+the result does not depend on the thread count. Roots draw in
 upkeep (each plant only touches its own tiles: a tile holds one cell), and
 dead plants' water and nutrients are added to their tiles' stock in id order
 during bookkeeping.
@@ -282,7 +285,7 @@ Config and auto-spawn settings are not saved.
 | Phase | Parallel over | Notes |
 |---|---|---|
 | World update | — | Seasons rewrite light only when it changes; fire visits only burning cells |
-| Soil | row chunks | Every `soil_update_interval` ticks: refill and one diffusion pass (`World::step_soil`) |
+| Soil | row chunks | Every `soil_update_interval` ticks: refill and the blur (`World::step_soil`) |
 | Fire damage | — | Cells whose fire burned out this tick |
 | Upkeep | plants | Primary check, exposure refresh when due (every plant in the same tick), own-shade refresh when the plant changed, leaf income from the shade map, root draw (writes only the plant's own tiles' soil), maintenance, starvation |
 | Brains | plants | Queue actions; `RANDOMIZE` uses the plant's own stream |

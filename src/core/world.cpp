@@ -334,13 +334,8 @@ bool World::soil_step_due() const {
 
 namespace {
 
-// Per-thread rolling rows of the soil step, reused across steps
-thread_local std::vector<float> t_soil_rows;
-
-// Floats per block when writing a diffused row back: blocks whose bits did
-// not change are not written, so their cache lines stay clean (most tiles of
-// a settled map do not change).
-constexpr size_t kSoilBlock = 16;
+// Per-thread scratch row of the soil step, reused across steps
+thread_local std::vector<float> t_soil_row;
 
 // level + inflow for one row. The inflow supply * in is scaled by
 // clamp((cap - level) / span, 0, 1) (1 up to the falloff level, 0 at the
@@ -357,132 +352,83 @@ void soil_inflow_row(const float* level, const float* supply, float in, float ca
     }
 }
 
-// One diffusion row: new = c + d * sum(n - c) over the neighbours on the map,
-// summed above, right, below, left. Rows off the map are passed as `cur`
-// (their terms are then exactly 0).
-void soil_diffuse_row(const float* above, const float* cur, const float* below, float d,
-                      size_t w, float* out) {
-    if (w == 1) {
-        const float c = cur[0];
-        out[0] = c + d * ((above[0] - c) + (below[0] - c));
-        return;
-    }
-    {
-        const float c = cur[0];
-        out[0] = c + d * (((above[0] - c) + (cur[1] - c)) + (below[0] - c));
-    }
-    for (size_t x = 1; x + 1 < w; ++x) {
-        const float c = cur[x];
-        out[x] = c + d * ((((above[x] - c) + (cur[x + 1] - c)) + (below[x] - c)) + (cur[x - 1] - c));
-    }
-    {
-        const size_t x = w - 1;
-        const float c = cur[x];
-        out[x] = c + d * (((above[x] - c) + (below[x] - c)) + (cur[x - 1] - c));
-    }
-}
-
-// Copies src over dst, skipping blocks that are already bit-identical
-void store_changed(const float* src, float* dst, size_t w) {
-    for (size_t x = 0; x < w; x += kSoilBlock) {
-        const size_t bytes = std::min(kSoilBlock, w - x) * sizeof(float);
-        if (std::memcmp(src + x, dst + x, bytes) != 0) std::memcpy(dst + x, src + x, bytes);
-    }
+// Index i mirrored back into [0, n): -1 -> 0, -2 -> 1, n -> n - 1, ... (the
+// map edge acts as a mirror, so the blur neither loses nor gains anything
+// there)
+inline size_t mirror_index(int64_t i, int64_t n) {
+    while (i < 0 || i >= n) i = i < 0 ? -i - 1 : 2 * n - i - 1;
+    return static_cast<size_t>(i);
 }
 
 }  // namespace
 
 void World::step_soil(ThreadPool* pool) {
-    // One pass over the stock arrays. Inflow (the diffusion snapshot) is
-    // computed a row at a time into a rolling 3-row window, so each tile is
-    // read and written once. A chunk never reads rows another chunk writes:
-    // the inflow of each chunk's first and last row is computed beforehand
-    // (stage 1) into soil_edge_ and read from there by the chunks next to it.
+    // Per resource, two parallel passes over rows:
+    //   1. inflow, written back to the stock row, and the horizontal sum of
+    //      the 2r+1 tiles around each tile, written to soil_scratch_;
+    //   2. the vertical sum of 2r+1 scratch rows = the sum over the
+    //      (2r+1) x (2r+1) square, blended into the stock row.
+    // Pass 1 reads and writes only its own stock row; pass 2 reads scratch
+    // rows (which nothing writes then) and its own stock row. Every tile's
+    // value is a fixed sequence of float operations, so the result does not
+    // depend on the chunking or the thread count.
     const auto& cfg = get_config();
     const size_t w = width_;
     const size_t h = height_;
     if (w == 0 || h == 0) return;
     const float interval = static_cast<float>(std::max<uint32_t>(1, cfg.soil_update_interval));
-    const float water_in = current_water_multiplier() * interval;
-    const float nutrient_in = current_nutrient_multiplier() * interval;
     const float cap = cfg.soil_capacity;
     const float span = cfg.soil_capacity - cfg.soil_refill_falloff_level;
     const bool ramp = span > 0.0f;
-    const float d = cfg.soil_diffusion;
-    const size_t chunks = (h + kTerrainRows - 1) / kTerrainRows;
+    const float strength = std::min(1.0f, std::max(0.0f, cfg.soil_blur_strength));
+    const size_t r = strength > 0.0f ? cfg.soil_blur_radius : 0;
+    const size_t taps = 2 * r + 1;
+    // Divided, not multiplied by a reciprocal: a flat map then stays exactly flat
+    const float count = static_cast<float>(taps * taps);
+    if (r > 0 && soil_scratch_.size() != w * h) soil_scratch_ = TileArray<float>(w * h);
 
-    // Inflow of row y into water[0..w) and nutrients[0..w)
-    auto inflow = [&](size_t y, float* water, float* nutrients) {
-        const size_t row = y * w;
-        if (ramp) {
-            soil_inflow_row<true>(&water_[row], &water_supply_[row], water_in, cap, span, w, water);
-            soil_inflow_row<true>(&nutrients_[row], &nutrient_supply_[row], nutrient_in, cap, span, w, nutrients);
-        } else {
-            soil_inflow_row<false>(&water_[row], &water_supply_[row], water_in, cap, span, w, water);
-            soil_inflow_row<false>(&nutrients_[row], &nutrient_supply_[row], nutrient_in, cap, span, w, nutrients);
-        }
-    };
-    // Edge rows: per chunk, [first row water, first nutrients, last water, last nutrients]
-    soil_edge_.resize(chunks * 4 * w);
-    auto edge = [&](size_t chunk, size_t k) { return &soil_edge_[(chunk * 4 + k) * w]; };
-
-    auto for_chunks = [&](const auto& fn) {
-        run_chunked(pool, chunks, 1, [&](size_t b, size_t e) { for (size_t c = b; c < e; ++c) fn(c); });
-    };
-
-    // Stage 1: inflow of each chunk's first and last row (reads only)
-    for_chunks([&](size_t c) {
-        const size_t first = c * kTerrainRows;
-        const size_t last = std::min(h, first + kTerrainRows) - 1;
-        inflow(first, edge(c, 0), edge(c, 1));
-        if (last != first) {
-            inflow(last, edge(c, 2), edge(c, 3));
-        } else {
-            std::copy_n(edge(c, 0), 2 * w, edge(c, 2));
-        }
-    });
-
-    // Stage 2: diffuse each row from the snapshot window and write it back
-    for_chunks([&](size_t c) {
-        const size_t first = c * kTerrainRows;
-        const size_t last = std::min(h, first + kTerrainRows) - 1;
-        std::vector<float>& buf = t_soil_rows;
-        if (buf.size() < 8 * w) buf.resize(8 * w);
-        // Three row slots of (water, nutrients), rotated, and the output row
-        float* slot[3] = {&buf[0], &buf[2 * w], &buf[4 * w]};
-        float* out_w = &buf[6 * w];
-        float* out_n = &buf[7 * w];
-        const float* cur_w = edge(c, 0);
-        const float* cur_n = edge(c, 1);
-        const float* above_w = first > 0 ? edge(c - 1, 2) : cur_w;
-        const float* above_n = first > 0 ? edge(c - 1, 3) : cur_n;
-        int next_slot = 0;
-        for (size_t y = first; y <= last; ++y) {
-            const float* below_w;
-            const float* below_n;
-            if (y == last) {
-                const bool more = y + 1 < h;
-                below_w = more ? edge(c + 1, 0) : cur_w;
-                below_n = more ? edge(c + 1, 1) : cur_n;
-            } else if (y + 1 == last) {
-                below_w = edge(c, 2);
-                below_n = edge(c, 3);
-            } else {
-                float* sw = slot[next_slot];
-                next_slot = (next_slot + 1) % 3;
-                inflow(y + 1, sw, sw + w);
-                below_w = sw;
-                below_n = sw + w;
+    auto one = [&](float* level, const float* supply, float in) {
+        run_chunked(pool, h, kTerrainRows, [&](size_t yb, size_t ye) {
+            std::vector<float>& buf = t_soil_row;
+            if (buf.size() < w + 2 * r) buf.resize(w + 2 * r);
+            float* row = buf.data() + r;   // row[-r .. w + r)
+            for (size_t y = yb; y < ye; ++y) {
+                float* lv = level + y * w;
+                if (ramp) soil_inflow_row<true>(lv, supply + y * w, in, cap, span, w, row);
+                else soil_inflow_row<false>(lv, supply + y * w, in, cap, span, w, row);
+                std::copy_n(row, w, lv);
+                if (r == 0) continue;
+                for (size_t k = 1; k <= r; ++k) {
+                    row[-static_cast<ptrdiff_t>(k)] = row[mirror_index(-static_cast<int64_t>(k), w)];
+                    row[w + k - 1] = row[mirror_index(static_cast<int64_t>(w + k - 1), w)];
+                }
+                float* out = &soil_scratch_[y * w];
+                std::copy_n(row - r, w, out);
+                for (size_t k = 1; k < taps; ++k) {
+                    const float* src = row - r + k;
+                    for (size_t x = 0; x < w; ++x) out[x] += src[x];
+                }
             }
-
-            soil_diffuse_row(above_w, cur_w, below_w, d, w, out_w);
-            soil_diffuse_row(above_n, cur_n, below_n, d, w, out_n);
-            store_changed(out_w, &water_[y * w], w);
-            store_changed(out_n, &nutrients_[y * w], w);
-            above_w = cur_w; above_n = cur_n;
-            cur_w = below_w; cur_n = below_n;
-        }
-    });
+        });
+        if (r == 0) return;
+        run_chunked(pool, h, kTerrainRows, [&](size_t yb, size_t ye) {
+            std::vector<float>& buf = t_soil_row;
+            if (buf.size() < w) buf.resize(w);
+            float* sum = buf.data();
+            for (size_t y = yb; y < ye; ++y) {
+                const int64_t y0 = static_cast<int64_t>(y) - static_cast<int64_t>(r);
+                std::copy_n(&soil_scratch_[mirror_index(y0, h) * w], w, sum);
+                for (size_t k = 1; k < taps; ++k) {
+                    const float* src = &soil_scratch_[mirror_index(y0 + static_cast<int64_t>(k), h) * w];
+                    for (size_t x = 0; x < w; ++x) sum[x] += src[x];
+                }
+                float* lv = level + y * w;
+                for (size_t x = 0; x < w; ++x) lv[x] += strength * (sum[x] / count - lv[x]);
+            }
+        });
+    };
+    one(water_.data(), water_supply_.data(), current_water_multiplier() * interval);
+    one(nutrients_.data(), nutrient_supply_.data(), current_nutrient_multiplier() * interval);
 }
 
 namespace {

@@ -70,7 +70,7 @@ hashes from before it do not compare. Where its cost goes:
 
 - **Soil phase** (`soil` in the bench's phase list, `TickPhase::Soil`): runs
   only every `soil_update_interval` (8) ticks and touches every tile once:
-  refill plus one 5-point blur, over row chunks on the pool. The stock is
+  refill plus the blur (an 11 × 11 box since the blur was widened; the timings below are for the earlier 5-point blur), over row chunks on the pool. The stock is
   stored apart from `WorldCell` (two float arrays), so the step reads and
   writes 8 bytes per tile. Its cost grows with map area, not population.
 - **Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
@@ -125,6 +125,35 @@ seeds and bookkeeping phases pay for subtracting dead plants' leaf
 footprints (about +0.2 ms each at 64k plants). The soil step dominates on
 big sparse maps (random-4k-1k: 3 ms mean, 20 ms on a soil tick for 16.8M
 tiles).
+
+Against the commit before the rework (`f409124`, static soil, no shade, flat
+water upkeep), same machine and load, `bench/run_suite.sh --threads 6`, each
+build run twice in turn, ms per tick (mean of the two):
+
+| scenario | `f409124` | rework | where the difference is |
+|---|---|---|---|
+| random-1k-8k | 19.9 | 21.3 | soil +0.2; brains 12.9 -> 13.9 (the rules changed what the plants do) |
+| random-4k-1k | 2.9 | 6.0 | soil +2.8 (20 ms on each soil tick, nothing on the other 7) |
+| reproducer-512-4k | 0.93 (5.1k plants) | 1.09 (4.4k plants) | soil +0.07, seeds +0.05, new founder genome |
+| reproducer-2k-64k (10 ticks) | 12.8 | 12.8 | upkeep 4.2 -> 2.7 (16-byte grid cells), soil +0.6, seeds and bookkeeping +0.3 |
+
+So the cost is the soil step, which scales with tiles and not with plants:
+about 1.2 ns per tile per soil step on 6 threads, 0.15 ns per tile per tick
+averaged. It is the largest phase only on big, nearly empty maps. The
+10-tick reproducer-2k-64k window holds one soil step and no exposure
+refresh tick; the table above (32 ticks) covers both.
+
+The starting stock now follows the supply (`World::reset_soil`); that
+changes results but not cost, and the tables above were measured before it.
+
+The blur was later widened from the 4 neighbours to the 11 x 11 square
+around each tile (`soil_blur_radius` 5): two passes per resource, 11
+additions per tile each, plus 4 bytes per tile of scratch. Soil step, same
+machine and load, 6 threads: random-4k-1k 20 -> 55 ms per step (2.9 -> 8.2 ms
+per tick averaged; total 6.0 -> 11.2), reproducer-2k-64k 6 -> 14 ms per step
+(0.7 -> 1.6 ms per tick averaged; total 12.8 -> 14.1). A sliding-window sum
+would bring it back near the old cost, at the price of results that depend
+on fixed chunk boundaries and a clamp at 0; not done.
 
 ### Behaviour change after `b9e26d0`: local asexual fallback
 

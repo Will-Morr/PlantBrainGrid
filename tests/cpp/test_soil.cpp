@@ -95,7 +95,7 @@ TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world
     ConfigGuard guard;
     auto& cfg = get_config();
     REQUIRE(cfg.water_supply_scale == 0.05f);
-    REQUIRE(cfg.nutrient_supply_scale == 0.05f);
+    REQUIRE(cfg.nutrient_supply_scale == 0.0125f);
     World scaled(80, 60, 77);
 
     cfg.water_supply_scale = 1.0f;
@@ -106,7 +106,7 @@ TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world
     for (int32_t y = 0; y < 60; ++y) {
         for (int32_t x = 0; x < 80; ++x) {
             REQUIRE(scaled.water_supply_at(x, y) == raw.water_supply_at(x, y) * 0.05f);
-            REQUIRE(scaled.nutrient_supply_at(x, y) == raw.nutrient_supply_at(x, y) * 0.05f);
+            REQUIRE(scaled.nutrient_supply_at(x, y) == raw.nutrient_supply_at(x, y) * 0.0125f);
             REQUIRE(raw.nutrient_supply_at(x, y) >= 0.0f);
             raw_min_water = std::min(raw_min_water, raw.water_supply_at(x, y));
         }
@@ -175,7 +175,7 @@ TEST_CASE("Soil step timing", "[soil][world]") {
 TEST_CASE("Soil inflow is supply x season x interval", "[soil][world]") {
     ConfigGuard guard;
     auto& cfg = get_config();
-    cfg.soil_diffusion = 0.0f;  // inflow only
+    cfg.soil_blur_strength = 0.0f;  // inflow only
     World world(64, 64, 9);
     set_all_levels(world, 0.0f, 0.0f);
     const float interval = static_cast<float>(cfg.soil_update_interval);
@@ -250,7 +250,7 @@ TEST_CASE("Soil refill slows down as a tile fills; nothing clamps the stock", "[
     auto& cfg = get_config();
     REQUIRE(cfg.soil_refill_falloff_level == 75.0f);
     REQUIRE(cfg.soil_capacity == 100.0f);
-    cfg.soil_diffusion = 0.0f;  // inflow only
+    cfg.soil_blur_strength = 0.0f;  // inflow only
     const float levels[] = {0.0f, 30.0f, 74.0f, 75.0f, 80.0f, 87.5f, 95.0f,
                             99.0f, 99.99f, 100.0f, 100.5f, 140.0f, 1000.0f};
     const size_t nlev = std::size(levels);
@@ -315,46 +315,67 @@ TEST_CASE("Soil refill slows down as a tile fills; nothing clamps the stock", "[
         }
     }
 
-    SECTION("Diffusion may carry soil past the capacity") {
-        cfg.soil_diffusion = 0.2f;
+    SECTION("The blur may carry soil past the capacity") {
+        cfg.soil_blur_radius = 1;
+        cfg.soil_blur_strength = 0.5f;
         cfg.water_supply_scale = 0.0f;
         World world(16, 16, 9);
         set_all_levels(world, 100.0f, 100.0f);
-        world.water_level(8, 8) = 500.0f;
+        world.water_level(8, 8) = 1000.0f;
         world.step_soil();
-        REQUIRE_THAT(world.water_level(8, 9), WithinAbs(100.0f + 0.2f * 400.0f, 1e-4f));
-        REQUIRE_THAT(world.water_level(8, 8), WithinAbs(500.0f - 4 * 0.2f * 400.0f, 1e-4f));
+        // 3x3 mean around the spike is 200; every tile moves half way to its mean
+        REQUIRE_THAT(world.water_level(8, 9), WithinAbs(150.0f, 1e-3f));
+        REQUIRE_THAT(world.water_level(9, 9), WithinAbs(150.0f, 1e-3f));
+        REQUIRE_THAT(world.water_level(8, 8), WithinAbs(600.0f, 1e-3f));
+        REQUIRE_THAT(world.water_level(8, 10), WithinAbs(100.0f, 1e-3f));
     }
 }
 
-TEST_CASE("Soil diffusion conserves mass and stops at the edge", "[soil][world]") {
+TEST_CASE("The soil blur conserves mass and stops at the edge", "[soil][world]") {
     ConfigGuard guard;
     auto& cfg = get_config();
-    cfg.water_supply_scale = 0.0f;  // no inflow: only diffusion moves soil
+    cfg.water_supply_scale = 0.0f;  // no inflow: only the blur moves soil
     cfg.nutrient_supply_scale = 0.0f;
     World world(32, 24, 3);
 
-    SECTION("A spike in a corner spreads only onto the map") {
+    SECTION("Defaults: every tile becomes the mean of the 11 x 11 square around it") {
+        REQUIRE(cfg.soil_blur_radius == 5);
+        REQUIRE(cfg.soil_blur_strength == 1.0f);
         set_all_levels(world, 0.0f, 0.0f);
-        world.water_level(0, 0) = 100.0f;
+        world.nutrient_level(15, 12) = 121.0f;
         world.step_soil();
-        REQUIRE_THAT(world.water_level(0, 0), WithinAbs(100.0f * (1 - 2 * cfg.soil_diffusion), 1e-4f));
-        REQUIRE_THAT(world.water_level(1, 0), WithinAbs(100.0f * cfg.soil_diffusion, 1e-4f));
-        REQUIRE_THAT(world.water_level(0, 1), WithinAbs(100.0f * cfg.soil_diffusion, 1e-4f));
-        REQUIRE(world.water_level(1, 1) == 0.0f);
-        REQUIRE_THAT(total_water(world), WithinAbs(100.0, 1e-3));
+        for (int32_t y = 0; y < 24; ++y) {
+            for (int32_t x = 0; x < 32; ++x) {
+                const bool inside = std::abs(x - 15) <= 5 && std::abs(y - 12) <= 5;
+                REQUIRE_THAT(world.nutrient_level(x, y), WithinAbs(inside ? 1.0f : 0.0f, 1e-5f));
+            }
+        }
     }
 
-    SECTION("A spike in the middle spreads to its 4 neighbours") {
+    SECTION("A spike in a corner spreads only onto the map (the edge mirrors)") {
+        cfg.soil_blur_radius = 1;
         set_all_levels(world, 0.0f, 0.0f);
-        world.nutrient_level(10, 10) = 50.0f;
+        world.water_level(0, 0) = 90.0f;
         world.step_soil();
-        const float share = 50.0f * cfg.soil_diffusion;
-        REQUIRE_THAT(world.nutrient_level(10, 10), WithinAbs(50.0f - 4 * share, 1e-4f));
-        REQUIRE_THAT(world.nutrient_level(9, 10), WithinAbs(share, 1e-4f));
-        REQUIRE_THAT(world.nutrient_level(11, 10), WithinAbs(share, 1e-4f));
-        REQUIRE_THAT(world.nutrient_level(10, 9), WithinAbs(share, 1e-4f));
-        REQUIRE_THAT(world.nutrient_level(10, 11), WithinAbs(share, 1e-4f));
+        // Of the 3 x 3 squares holding (0, 0), mirrored copies included: 4 are
+        // centred on (0, 0), 2 on each edge neighbour, 1 on (1, 1)
+        REQUIRE_THAT(world.water_level(0, 0), WithinAbs(40.0f, 1e-4f));
+        REQUIRE_THAT(world.water_level(1, 0), WithinAbs(20.0f, 1e-4f));
+        REQUIRE_THAT(world.water_level(0, 1), WithinAbs(20.0f, 1e-4f));
+        REQUIRE_THAT(world.water_level(1, 1), WithinAbs(10.0f, 1e-4f));
+        REQUIRE(world.water_level(2, 0) == 0.0f);
+        REQUIRE_THAT(total_water(world), WithinAbs(90.0, 1e-3));
+    }
+
+    SECTION("Strength blends the tile with its neighbourhood mean") {
+        cfg.soil_blur_radius = 2;
+        cfg.soil_blur_strength = 0.25f;
+        set_all_levels(world, 0.0f, 0.0f);
+        world.nutrient_level(10, 10) = 100.0f;
+        world.step_soil();
+        REQUIRE_THAT(world.nutrient_level(10, 10), WithinAbs(75.0f + 1.0f, 1e-4f));
+        REQUIRE_THAT(world.nutrient_level(12, 8), WithinAbs(1.0f, 1e-4f));
+        REQUIRE(world.nutrient_level(13, 10) == 0.0f);
     }
 
     SECTION("Random levels: total is conserved, all corners and edges included") {
@@ -427,19 +448,30 @@ TEST_CASE("Soil step matches a direct implementation of the rule", "[soil][world
         }
         world.set_tick(8);
         const SeasonDef& season = world.current_season();
-        // Inflow snapshot, then one 5-point pass skipping neighbours off the map
+        // Inflow snapshot, then the mean of the mirrored (2r+1) x (2r+1) square:
+        // horizontal sums left to right, then vertical sums top to bottom
+        const int64_t r = cfg.soil_blur_radius;
+        auto mirror = [](int64_t i, int64_t n) {
+            while (i < 0 || i >= n) i = i < 0 ? -i - 1 : 2 * n - i - 1;
+            return i;
+        };
         auto expect = [&](const float* lv, const float* supply, float mult) {
-            std::vector<float> snap(w * h), out(w * h);
+            std::vector<float> snap(w * h), hs(w * h), out(w * h);
             for (uint32_t i = 0; i < w * h; ++i) snap[i] = expected_after_inflow(lv[i], supply[i], mult);
-            for (uint32_t y = 0; y < h; ++y) {
-                for (uint32_t x = 0; x < w; ++x) {
+            for (int64_t y = 0; y < h; ++y) {
+                for (int64_t x = 0; x < w; ++x) {
+                    float sum = snap[y * w + mirror(x - r, w)];
+                    for (int64_t k = 1; k <= 2 * r; ++k) sum += snap[y * w + mirror(x - r + k, w)];
+                    hs[y * w + x] = sum;
+                }
+            }
+            const float taps = static_cast<float>(2 * r + 1);
+            for (int64_t y = 0; y < h; ++y) {
+                for (int64_t x = 0; x < w; ++x) {
+                    float sum = hs[mirror(y - r, h) * w + x];
+                    for (int64_t k = 1; k <= 2 * r; ++k) sum += hs[mirror(y - r + k, h) * w + x];
                     const float c = snap[y * w + x];
-                    float sum = 0.0f;
-                    if (y > 0) sum += snap[(y - 1) * w + x] - c;
-                    if (x + 1 < w) sum += snap[y * w + x + 1] - c;
-                    if (y + 1 < h) sum += snap[(y + 1) * w + x] - c;
-                    if (x > 0) sum += snap[y * w + x - 1] - c;
-                    out[y * w + x] = c + cfg.soil_diffusion * sum;
+                    out[y * w + x] = c + cfg.soil_blur_strength * (sum / (taps * taps) - c);
                 }
             }
             return out;

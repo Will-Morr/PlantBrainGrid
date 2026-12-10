@@ -208,7 +208,7 @@ private:
     TileArray<float> water_supply_;      // row-major, per tick
     TileArray<float> nutrient_supply_;
     // Soil step scratch: inflow of the first and last row of each row chunk
-    std::vector<float> soil_edge_;
+    TileArray<float> soil_scratch_;   // horizontal sums of the soil blur (one resource at a time)
     TileArray<uint16_t> shade_;          // shade points, row-major
     uint32_t shade_radius_ = 0;          // radius the map was built with
 

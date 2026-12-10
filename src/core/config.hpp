@@ -44,13 +44,13 @@ struct Config {
     //   min(supply * season multiplier * interval * factor,
     //       max(0, soil_capacity - level)),
     // factor = 1 up to soil_refill_falloff_level, falling linearly to 0 at
-    // soil_capacity (0 above), and then diffuses once with its 4 neighbours
-    // (soil_diffusion per neighbour). Inflow alone never fills a tile past
-    // soil_capacity; deposits from dead plants and diffusion may. 0 disables
-    // the soil step (no inflow, no diffusion). Supply scales 0.05 (owner's
+    // soil_capacity (0 above), and is then blurred with the tiles around it
+    // (soil_blur_radius, soil_blur_strength). Inflow alone never fills a tile past
+    // soil_capacity; deposits from dead plants and the blur may. 0 disables
+    // the soil step (no inflow, no blur). Water supply scale 0.05, nutrient 0.0125 (cut by 75% from 0.05; owner's
     // decision, halved from 0.1).
     float water_supply_scale = 0.05f;
-    float nutrient_supply_scale = 0.05f;
+    float nutrient_supply_scale = 0.0125f;
     float soil_capacity = 100.0f;
     float soil_refill_falloff_level = 75.0f;
     // A new world's stock follows the supply: soil_initial_level x tile supply
@@ -58,7 +58,14 @@ struct Config {
     // starts empty (World::reset_soil).
     float soil_initial_level = 100.0f;
     uint32_t soil_update_interval = 8;
-    float soil_diffusion = 0.2f;
+    // Blur of the soil step: each tile moves soil_blur_strength (0..1) of the
+    // way to the mean of the (2r+1) x (2r+1) square around it, r =
+    // soil_blur_radius; the map edge mirrors, so the total is unchanged.
+    // Radius 5 (owner's decision) so that a plant's roots draw down the land
+    // around it instead of digging a hole in single tiles. Radius or
+    // strength 0: no blur.
+    uint32_t soil_blur_radius = 5;
+    float soil_blur_strength = 1.0f;
     // A root draws its full rate from a tile holding at least this much and
     // proportionally less below it.
     float soil_draw_falloff_level = 50.0f;

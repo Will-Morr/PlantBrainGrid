@@ -1022,7 +1022,7 @@ def resource_section(res: dict, img_dir: str, save_version=None) -> list:
         f"season x {p['interval']} "
         + (f"(slowing to nothing as it fills from {p['refill_falloff']:g} to {p['capacity']:g})"
            if p["refill_falloff"] < p["capacity"] else f"(up to {p['capacity']:g})")
-        + " and then diffuses with its neighbours. "
+        + " and is then blurred with the tiles around it. "
         f"Dead plants return their water and nutrients to their tiles. "
         f"Each enabled root draws its full rate from a tile holding {p['draw_falloff']:g}+ "
         f"and proportionally less below that.")
@@ -1589,11 +1589,10 @@ def checkpoint_age_history(run_dir: str, backup_dir: str | None = None) -> dict:
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             cache = json.load(f)
-    backup_dir = backup_dir or os.path.join(run_dir, "sim_backup")
-    names = sorted(n for n in os.listdir(backup_dir) if n.isdigit())
+    sources = ({n: os.path.join(backup_dir, n) for n in sorted(os.listdir(backup_dir))
+                if n.isdigit()} if backup_dir else run_checkpoints(run_dir))
     changed = False
-    for n in names:
-        path = os.path.join(backup_dir, n)
+    for n, path in sources.items():
         # Entries cached before cell counts were recorded are read again
         if ((n in cache and "cells" in cache[n]) or not os.path.exists(path)
                 or time.time() - os.path.getmtime(path) < 10):
@@ -1849,59 +1848,194 @@ def plot_death_causes(causes: dict, img_dir: str, window_ticks: int) -> str:
 LINEAGE_SAMPLE = 1200      # plants clustered per checkpoint
 LINEAGE_COMPARE = 80       # plants per species compared across checkpoints
 LINEAGE_MIN_GAP = 400_000  # ticks between the checkpoints drawn (plus the newest)
+LINEAGE_VERSION = 2        # bump to rebuild analysis/lineage/*.npz
 
 
-def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int) -> list:
+EARLIER_DIR = "sim_backup_earlier"
+
+
+def run_checkpoints(run_dir: str) -> dict:
+    """{checkpoint name: path} of a run: sim_backup/, plus sim_backup_earlier/
+    when the run has one (checkpoints of an earlier leg, e.g. from before the
+    run was moved; the sim never writes or thins that folder)."""
+    out = {}
+    for sub in (EARLIER_DIR, "sim_backup"):
+        d = os.path.join(run_dir, sub)
+        if os.path.isdir(d):
+            out.update({n: os.path.join(d, n) for n in os.listdir(d) if n.isdigit()})
+    return dict(sorted(out.items()))
+
+
+def founder_node(run_dir: str):
+    """The tree's root: the founder genomes big_sim.sh copied into the run
+    (*.asm), as one species at tick 0 with the body each grows alone in 300
+    ticks. None if the run has no founder files."""
+    import re
+    from plantbraingrid.brain_probe import load_genome, sandbox
+    paths = sorted(os.path.join(run_dir, n) for n in os.listdir(run_dir) if n.endswith(".asm"))
+    if not paths:
+        return None
+    genomes, votes = [], {}
+    for path in paths:
+        g = load_genome(path)
+        g = (g + bytes(GENOME_LEN))[:GENOME_LEN]
+        genomes.append(np.frombuffer(g, dtype=np.uint8))
+        sim, pid = sandbox(g)
+        sim.run(300)
+        plant = sim.find_plant(pid)
+        if plant is None:
+            continue
+        pos = plant.primary_position()
+        for c in plant.cells():
+            name = CELL_TYPE_NAMES.get(int(c.type), str(c.type))
+            if name != "Primary":
+                votes.setdefault((c.position.x - pos.x, c.position.y - pos.y), Counter())[name] += 1
+    count = len(paths)
+    log = os.path.join(run_dir, "sim.log")
+    if os.path.exists(log):
+        with open(log) as f:
+            m = re.search(r"Start:\s+(\d+) plants", f.read(2000))
+        if m:
+            count = int(m.group(1))
+    cells = [[dx, dy, c.most_common(1)[0][0], sum(c.values()) / len(paths), 1.0]
+             for (dx, dy), c in votes.items()]
+    return {"tick": 0, "sizes": [count], "genomes": [np.array(genomes, dtype=np.uint8)],
+            "bodies": [{"cells": cells, "share": 1.0, "tracked": len(paths),
+                        "note": "founders: " + ", ".join(os.path.basename(q)[:-4] for q in paths)}]}
+
+
+def _replay_logs(run_dir: str, name: str) -> str:
+    return os.path.join(run_dir, "analysis", name, "logs")
+
+
+def _has_replay(log_dir: str) -> bool:
+    return all(os.path.exists(os.path.join(log_dir, f))
+               for f in ("tick_stats.parquet", "plant_events.parquet", "cell_actions.parquet",
+                         "bodies.parquet"))
+
+
+def _species_bodies(log_dir: str, ids, labels, n_sp: int, plan_threshold: float,
+                    min_observed: int) -> list:
+    """Per species: its commonest body plan family from the replay in log_dir,
+    as {"cells": [[dx, dy, type, share planning it, share holding it]],
+    "share": of the species' tracked plants, "tracked": plants}."""
+    _, b_ticks, d_ticks = _event_lookups(load_plant_events(log_dir))
+    ticks = load_tick_stats(log_dir)["tick"]
+    plans = PlantPlans(log_dir, b_ticks, d_ticks, max(ticks) if ticks else 0)
+    out = []
+    for sp in range(n_sp):
+        pids = [int(i) for i in ids[labels == sp] if plans.observed.get(int(i), 0) >= min_observed]
+        fams = plan_families(pids, plans, plan_threshold)
+        if not fams:
+            out.append({"cells": [], "share": 0.0, "tracked": 0})
+            continue
+        members = fams[0][0]
+        cons = family_consensus(members, plans)
+        out.append({"cells": [[dx, dy, nm, sh, held] for (dx, dy), (nm, sh, held) in cons.items()],
+                    "share": len(members) / len(pids), "tracked": len(pids)})
+    return out
+
+
+def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay_ticks: int,
+                       plan_threshold: float, min_observed: int, workers: int = 3) -> list:
     """Species at spaced checkpoints of a run, for the tree of life:
-    [{"tick", "sizes": plants per species, "genomes": [sample per species]}].
-    Each checkpoint is clustered once (a random LINEAGE_SAMPLE of its plants,
-    the report's own species definition) and cached in
-    analysis/lineage/<tick>.npz, so thinned checkpoints stay in the tree."""
+    [{"tick", "sizes": plants per species, "genomes": [sample per species],
+    "bodies": [commonest body plan per species]}].
+
+    Each checkpoint is handled once and cached, so thinned checkpoints stay in
+    the tree: it is replayed for replay_ticks with the cell action log (the
+    same replay, in the same analysis/<tick>/logs, the report makes for the
+    snapshot it analyses), a random LINEAGE_SAMPLE of its plants is clustered
+    with the report's species definition, and each species' commonest body
+    plan family is taken from the replay. The result is in
+    analysis/lineage/<tick>.npz."""
+    import time
+    from concurrent.futures import ProcessPoolExecutor
     cache_dir = os.path.join(run_dir, "analysis", "lineage")
     os.makedirs(cache_dir, exist_ok=True)
-    backup_dir = os.path.join(run_dir, "sim_backup")
-    import time
+    sources = run_checkpoints(run_dir)
+
+    def cached_version(t):
+        try:
+            return int(np.load(os.path.join(cache_dir, f"{t}.npz"))["version"])
+        except Exception:  # noqa: BLE001 — unreadable or from before versions
+            return 0
+
     have = {int(n[:-4]) for n in os.listdir(cache_dir) if n.endswith(".npz")}
-    names = sorted(n for n in os.listdir(backup_dir) if n.isdigit())
-    last = max(have) if have else None
+    current = {t for t in have if cached_version(t) == LINEAGE_VERSION}
+    names = list(sources)
+    # Spaced checkpoints only: walking forward in time, take one cached by an
+    # older version, one LINEAGE_MIN_GAP or more after the last one kept, and
+    # the newest
+    todo, last = [], None
     for i, n in enumerate(names):
         t = int(n)
-        path = os.path.join(backup_dir, n)
-        newest = i == len(names) - 1
-        # A checkpoint can be thinned away while this runs
-        if t in have or not os.path.exists(path) or time.time() - os.path.getmtime(path) < 10:
+        path = sources[n]
+        if t in current:
+            last = t
             continue
-        # Spaced checkpoints only: older than the cache (an earlier leg), far
-        # enough after the last one kept, or the newest
-        if last is not None and not newest and min(have) < t < last + LINEAGE_MIN_GAP:
+        # A checkpoint can be thinned away while this runs
+        if not os.path.exists(path) or time.time() - os.path.getmtime(path) < 10:
+            continue
+        if (t in have or last is None or t - last >= LINEAGE_MIN_GAP
+                or i == len(names) - 1):
+            todo.append(n)
+            last = t
+
+    # Replays first, a few at a time (each is a simulation of its own)
+    missing = [n for n in todo if not _has_replay(_replay_logs(run_dir, n))]
+    if missing:
+        sys.path.insert(0, _SCRIPT_DIR)
+        from tree_of_life import _run_one_sim
+        print(f"  replaying {len(missing)} checkpoints for {replay_ticks} ticks each...")
+        with ProcessPoolExecutor(max_workers=max(1, min(workers, len(missing)))) as ex:
+            futs = [ex.submit(_run_one_sim, sources[n], _replay_logs(run_dir, n),
+                              replay_ticks, 1) for n in missing]
+            for n, f in zip(missing, futs):
+                try:
+                    f.result()
+                except Exception as e:  # noqa: BLE001 — e.g. thinned meanwhile
+                    print(f"[WARN] Replay of checkpoint {n} failed: {e}")
+
+    for n in todo:
+        t = int(n)
+        path, log_dir = sources[n], _replay_logs(run_dir, n)
+        if not os.path.exists(path) or not _has_replay(log_dir):
             continue
         try:
             sim, _ = load_snapshot(path)
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] Skipping {path}: {e}")
             continue
-        genomes = np.array([np.frombuffer(p.brain().memory()[:GENOME_LEN], dtype=np.uint8)
-                            for p in sim.plants()], dtype=np.uint8)
-        if len(genomes) < 2:
+        plants = sim.plants()
+        if len(plants) < 2:
             continue
-        rng = np.random.default_rng(seed + t)
-        total = len(genomes)
+        ids = np.array([p.id() for p in plants], dtype=np.int64)
+        genomes = np.array([np.frombuffer(p.brain().memory()[:GENOME_LEN], dtype=np.uint8)
+                            for p in plants], dtype=np.uint8)
+        total = len(ids)
         if total > LINEAGE_SAMPLE:
-            genomes = genomes[rng.choice(total, LINEAGE_SAMPLE, replace=False)]
+            pick = np.random.default_rng(seed + t).choice(total, LINEAGE_SAMPLE, replace=False)
+            ids, genomes = ids[pick], genomes[pick]
         labels = cluster_species(genomes, threshold, min_size, seed)[0]
-        np.savez_compressed(os.path.join(cache_dir, f"{t}.npz"), genomes=genomes,
-                            labels=labels, total=total)
+        n_sp = int(labels.max() + 1) if (labels >= 0).any() else 0
+        bodies = _species_bodies(log_dir, ids, labels, n_sp, plan_threshold, min_observed)
+        np.savez_compressed(os.path.join(cache_dir, f"{t}.npz"), genomes=genomes, labels=labels,
+                            ids=ids, total=total, bodies=json.dumps(bodies),
+                            version=LINEAGE_VERSION)
         have.add(t)
-        last = max(have)
+
     out = []
     for t in sorted(have):
         d = np.load(os.path.join(cache_dir, f"{t}.npz"))
         labels, genomes, total = d["labels"], d["genomes"], int(d["total"])
         n_sp = int(labels.max() + 1) if (labels >= 0).any() else 0
         scale = total / max(len(labels), 1)
+        bodies = json.loads(str(d["bodies"])) if "bodies" in d else [None] * n_sp
         out.append({"tick": t,
                     "sizes": [int(round((labels == k).sum() * scale)) for k in range(n_sp)],
-                    "genomes": [genomes[labels == k][:LINEAGE_COMPARE] for k in range(n_sp)]})
+                    "genomes": [genomes[labels == k][:LINEAGE_COMPARE] for k in range(n_sp)],
+                    "bodies": bodies})
     # Drawn: checkpoints LINEAGE_MIN_GAP apart, and always the newest
     kept = []
     for c in out:
@@ -1910,7 +2044,11 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int) -> lis
                 kept[-1] = c
             else:
                 kept.append(c)
-    return [c for c in kept if c["sizes"]]
+    kept = [c for c in kept if c["sizes"]]
+    root = founder_node(run_dir)
+    if root is not None and kept and kept[0]["tick"] > 0:
+        kept.insert(0, root)
+    return kept
 
 
 def _mean_shared(a: np.ndarray, b: np.ndarray) -> float:
@@ -1919,9 +2057,9 @@ def _mean_shared(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
-    """Species at each checkpoint (circles, area = plants) joined to the
-    species of the checkpoint before that its genomes share most bytes with.
-    Returns (image, [mean shared bytes of every link])."""
+    """Species at each checkpoint, drawn as their commonest body plan and
+    joined to the species of the checkpoint before that their genomes share
+    most bytes with. Returns (image, [mean shared bytes of every link])."""
     if len(lineage) < 2:
         return "", []
     chance = lineage[0]["genomes"][0].shape[1] / 256.0
@@ -1969,34 +2107,55 @@ def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
         rows.append((xs, colors, cp))
         xs_prev, colors_prev = xs, colors
 
-    fig, ax = plt.subplots(figsize=(18, max(8, 1.15 * len(lineage) + 2)))
+    widest = max(len(cp["sizes"]) for cp in lineage)
+    fig_w = max(18.0, 2.3 * widest)
+    row_h = 2.3                       # inches per checkpoint
+    fig_h = row_h * len(lineage) + 1.5
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    ax.set_xlim(0, 1)
+    ax.set_ylim(-0.5, len(lineage) - 0.5)
     for x0, y0, x1, y1, sh, col in links:
         strong = sh >= 4 * chance
         ax.plot([x0, x1], [y0, y1], color=col, alpha=0.9 if strong else 0.45,
-                linewidth=1.0 + 1.6 * math.log10(max(sh / chance, 1.0)),
+                linewidth=1.5 + 2.0 * math.log10(max(sh / chance, 1.0)),
                 linestyle="-" if strong else ":", zorder=1)
-        ax.text((x0 + x1) / 2, (y0 + y1) / 2, f"{sh:.0f}", fontsize=7, color="#bbbbbb",
+        ax.text((x0 + x1) / 2, (y0 + y1) / 2, f"{sh:.0f}", fontsize=8, color="#cccccc",
                 ha="center", va="center", zorder=3,
-                bbox=dict(facecolor="black", edgecolor="none", pad=0.6, alpha=0.7))
-    biggest = max(max(cp["sizes"]) for cp in lineage)
+                bbox=dict(facecolor="black", edgecolor="none", pad=0.8, alpha=0.75))
+    # Body thumbnails: square, a fixed size in inches, centred on the node
+    side_in = 1.25
+    w, h = side_in / fig_w, side_in / row_h   # in data units of each axis (x spans 1, y rows)
+    used = set()
     for li, (xs, colors, cp) in enumerate(rows):
         for k, x in enumerate(xs):
-            ax.scatter([x], [li], s=60 + 1500 * cp["sizes"][k] / biggest, color=colors[k],
-                       edgecolor="white", linewidth=0.8, zorder=2)
-            ax.text(x, li + 0.26, f"S{k + 1}: {cp['sizes'][k]:,}", fontsize=8, ha="center",
-                    va="bottom", color="white", zorder=4)
+            body = cp["bodies"][k] if k < len(cp["bodies"]) else None
+            inset = ax.inset_axes([x - w / 2, li - h / 2, w, h], transform=ax.transData, zorder=5)
+            if body and body["cells"]:
+                cons = {(dx, dy): (nm, sh, held) for dx, dy, nm, sh, held in body["cells"]}
+                used |= _draw_consensus(inset, cons)
+                note = body.get("note") or f"{body['share'] * 100:.0f}% of {body['tracked']} tracked"
+            else:
+                _frame_cells(inset, [(0, 0)])
+                inset.text(0, 0, "no plan", color="#888888", fontsize=7, ha="center", va="center")
+                note = "no plants tracked long enough"
+            for sp in inset.spines.values():
+                sp.set_edgecolor(colors[k])
+                sp.set_linewidth(2.5)
+            ax.text(x, li + h / 2 + 0.02, f"S{k + 1}: {cp['sizes'][k]:,} plants", fontsize=9,
+                    ha="center", va="bottom", color="white", zorder=6)
+            ax.text(x, li - h / 2 - 0.02, note, fontsize=7, ha="center", va="top",
+                    color="#aaaaaa", zorder=6)
     ax.set_yticks(range(len(lineage)))
     ax.set_yticklabels([f"{cp['tick']:,}" for cp in lineage])
     ax.set_ylabel("tick (oldest at the bottom)")
     ax.set_xticks([])
-    ax.set_xlim(-0.03, 1.03)
-    ax.set_ylim(-0.6, len(lineage) - 0.3)
-    ax.set_title("Tree of life: species at each checkpoint, joined to their closest species "
-                 "in the checkpoint before (numbers: mean bytes shared)")
+    ax.set_title("Tree of life: each checkpoint's species as their commonest body plan, joined "
+                 "to their closest species in the checkpoint before (numbers: mean bytes shared)")
     for sp in ("top", "right", "bottom"):
         ax.spines[sp].set_visible(False)
+    _cell_legend(fig, used)
     plt.tight_layout()
-    fig.savefig(os.path.join(img_dir, "tree_of_life.png"), dpi=130, bbox_inches="tight")
+    fig.savefig(os.path.join(img_dir, "tree_of_life.png"), dpi=110, bbox_inches="tight")
     plt.close(fig)
     return "images/tree_of_life.png", shared_all
 
@@ -2399,19 +2558,25 @@ def main():
     if run_dir and os.path.isdir(os.path.join(run_dir, "sim_backup")):
         print("Building the tree of life from the checkpoints...")
         lineage = checkpoint_lineage(run_dir, args.species_threshold, args.min_species_size,
-                                     args.seed)
+                                     args.seed, args.replay_ticks, args.plan_threshold,
+                                     args.min_observed)
         tree_img, tree_shared = plot_tree_of_life(lineage, img_dir)
         if tree_img:
             chance = GENOME_LEN / 256.0
             md("## Tree of Life")
             md()
             md(f"Species at {len(lineage)} checkpoints (each clustered like the snapshot above, "
-               f"from up to {LINEAGE_SAMPLE:,} of its plants; circle area = plants). Each "
-               "species is joined to the species of the checkpoint before whose genomes share "
+               f"from up to {LINEAGE_SAMPLE:,} of its plants). Each species is drawn as its "
+               f"commonest body plan family, found the same way as in Body plans below: the "
+               f"checkpoint is replayed for {args.replay_ticks:,} ticks and the plans of the "
+               f"plants watched for {args.min_observed}+ ticks are grouped (the line under a "
+               "body is that family's share of them). Replays and results are cached per "
+               "checkpoint. Each species is joined to the species of the checkpoint before whose genomes share "
                "the most bytes with its own, and the number on the line is that mean share "
                f"(unrelated genomes share about {chance:.0f} bytes; dotted lines are under "
                f"{4 * chance:.0f}, too weak to trust). The biggest descendant keeps its "
-               "ancestor's colour and the others start a new one. Species numbers are sizes "
+               "ancestor's colour and the others start a new one. The bottom row is the founders. "
+               "Rows are unevenly spaced in time: the tick is on the left. Species numbers are sizes "
                "within one checkpoint, so S1 is not the same lineage from row to row. Median "
                f"link here: {np.median(tree_shared):.0f} bytes.")
             md()

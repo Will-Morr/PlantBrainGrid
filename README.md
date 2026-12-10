@@ -50,7 +50,8 @@ Every tile has two numbers per resource:
 - **Supply** (fixed): how much flows into the tile per tick, before the
   season. It comes from the Perlin terrain (the old static "water level"
   and "nutrient level") times `water_supply_scale` / `nutrient_supply_scale`
-  (0.05 each). A typical tile gets a few hundredths of a unit per tick.
+  (0.05 for water, 0.0125 for nutrients). A typical tile gets a few hundredths of a
+  unit of water and under a hundredth of a unit of nutrients per tick.
 - **Stock** (changes): how much the tile holds now. A new world's stock
   follows the supply: `soil_initial_level` (100) × the tile's supply ÷ the
   highest supply on the map, for water and nutrients separately. The richest
@@ -66,11 +67,13 @@ refilled and then blurred:
    `soil_capacity` (100), and never carries the stock past 100 by itself.
    There is no hard cap: deposits from dead plants and the blur can push a
    tile above 100, and then it simply gets no refill until it drops again.
-2. **Blur** (diffusion): each tile moves towards its 4 neighbours,
-   `new = own + 0.2 × Σ(neighbour − own)` (`soil_diffusion`), computed from
-   a snapshot so the order of tiles does not matter. Nothing leaks over the
-   map edge, and occupied tiles diffuse like any other, so a root slowly
-   pulls water in from the tiles around it.
+2. **Blur**: each tile becomes the mean of the 11 × 11 square of tiles
+   around it (`soil_blur_radius` 5; `soil_blur_strength` 1, lower values
+   move a tile only that fraction of the way to the mean). It is computed
+   from a snapshot so the order of tiles does not matter. The map edge acts
+   as a mirror, so nothing leaks over it and the total is unchanged.
+   Occupied tiles blur like any other, so a root draws down the land around
+   it instead of emptying its own tile.
 
 `soil_update_interval = 0` turns the soil step off (no refill, no blur).
 
@@ -89,7 +92,7 @@ tile. The season no longer acts on the draw; it acts on the refill.
 
 A root's draw is therefore not a fixed income: a FiberRoot (1.2 water/tick)
 on a tile that gets 0.05 water/tick empties it in about 50 ticks of full
-draw, then lives on what refills plus what diffuses in from the neighbours.
+draw, then lives on what refills plus what the blur brings in from the land around it.
 
 **No waste at the cap**: a plant never draws more than it can store. If the
 total water its cells would draw is more than its free water storage
@@ -592,12 +595,13 @@ Fields of the soil, shading and exposure rules:
 | Field | Default | Meaning |
 |---|---|---|
 | `water_supply_scale` | 0.05 | Water supply per tick = Perlin water terrain × this |
-| `nutrient_supply_scale` | 0.05 | Nutrient supply per tick = Perlin nutrient terrain × this |
+| `nutrient_supply_scale` | 0.0125 | Nutrient supply per tick = Perlin nutrient terrain × this |
 | `soil_capacity` | 100 | The refill alone never takes a tile above this; it stops there |
 | `soil_initial_level` | 100 | Starting stock of the tile with the highest supply; every other tile starts at this × its supply ÷ that highest supply (also used for loaded v1/v2 saves) |
 | `soil_refill_falloff_level` | 75 | Refill is at full speed up to this stock, then slows linearly to 0 at `soil_capacity` |
 | `soil_update_interval` | 8 | Ticks between soil steps (refill × interval, then one blur); 0 = off |
-| `soil_diffusion` | 0.2 | Blur strength per neighbour: `new = own + d × Σ(neighbour − own)` |
+| `soil_blur_radius` | 5 | Blur window: the (2r+1) × (2r+1) square around a tile; 0 = no blur |
+| `soil_blur_strength` | 1.0 | Fraction of the way a tile moves to its window's mean each soil step (0..1) |
 | `soil_draw_falloff_level` | 50 | A root draws its full rate from a tile with at least this stock, proportionally less below |
 | `leaf_shade_radius` | 10 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
 | `small_leaf_shade_full` | 0 | A SmallLeaf has full output up to this many shade points (from other plants)... |
