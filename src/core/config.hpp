@@ -47,11 +47,11 @@ struct Config {
     // soil_capacity (0 above), and is then blurred with the tiles around it
     // (soil_blur_radius, soil_blur_strength). Inflow alone never fills a tile past
     // soil_capacity; deposits from dead plants and the blur may. 0 disables
-    // the soil step (no inflow, no blur). Water supply scale 0.014 (raised 40%
-    // from 0.01, before that 0.025, 0.05 and 0.1), nutrient 0.0065625 (cut by
+    // the soil step (no inflow, no blur). Water supply scale 0.028 (doubled
+    // from 0.014, before that 0.01, 0.025, 0.05 and 0.1), nutrient 0.0065625 (cut by
     // 30% from 0.009375, before that 0.0125 and 0.05); owner's decisions,
     // aiming for deaths from energy, water and nutrients at about 2:1:1.
-    float water_supply_scale = 0.014f;
+    float water_supply_scale = 0.028f;
     float nutrient_supply_scale = 0.0065625f;
     float soil_capacity = 100.0f;
     float soil_refill_falloff_level = 75.0f;
