@@ -1566,6 +1566,39 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
                     span[id(m)][1] >= a:
                 lim.append(xoff[id(m)] - 0.15)
         xoff[id(nd)] = min(lim)
+    # Then line up joins of the same split tick in x, oldest first, wherever
+    # every one of them can reach a common x without passing a child, its
+    # parent, a time-ordered neighbour or the tree's left end
+    parent = {id(c): nd for nd in joins for c in nd["children"] if "children" in c}
+    xmin = min(xoff.values(), default=0.0)
+
+    def x_bounds(nd, xo):
+        h, (a, b) = halfs[id(nd)], span[id(nd)]
+        lo, hi = xmin, np.inf
+        for c in nd["children"]:
+            hi = min(hi, -h - 0.27 if "species" in c else xo[id(c)] - halfs[id(c)] - 0.22 - h)
+        if id(nd) in parent:
+            pn = parent[id(nd)]
+            lo = max(lo, xo[id(pn)] + halfs[id(pn)] + 0.22 + h)
+        for m in joins:
+            if m is nd or span[id(m)][0] > b or span[id(m)][1] < a:
+                continue
+            if age(m) > age(nd):
+                hi = min(hi, xo[id(m)] - 0.15)
+            elif age(m) < age(nd):
+                lo = max(lo, xo[id(m)] + 0.15)
+        return lo, hi
+    xoff_aligned = dict(xoff)
+    for a_ in sorted({age(nd) for nd in joins}):
+        group = [nd for nd in joins if age(nd) == a_]
+        if len(group) < 2:
+            continue
+        bnds = [x_bounds(nd, xoff_aligned) for nd in group]
+        L, U = max(b[0] for b in bnds), min(b[1] for b in bnds)
+        if L <= U:
+            x = float(np.clip(np.median([xoff_aligned[id(nd)] for nd in group]), L, U))
+            for nd in group:
+                xoff_aligned[id(nd)] = x
     tree_x = 0.25
     tree_w = 0.15 + max([-xoff[id(nd)] + halfs[id(nd)] for nd in joins], default=0.2)
     label_x, label_w = tree_x + tree_w + 0.1, 1.45
@@ -1618,10 +1651,8 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     nonlocal_used = set()
     leaf_x = tree_x + tree_w
     ys_ = {}
-    xs_ = {id(nd): leaf_x + xoff[id(nd)] for nd in joins}
+    xs_ = {}
     yof = lambda c: row_y[c["species"]] if "species" in c else ys_[id(c)]
-    for node in joins:  # joins come most recent first, so children are placed
-        ys_[id(node)] = float(np.mean([yof(c) for c in node["children"]]))
     spine = lambda n: xs_[id(n)] + halfs[id(n)] + 0.12
 
     def segments():  # horizontal lines: (x0, x1, y, node they lead to)
@@ -1635,28 +1666,51 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
         return out
 
     y_min, y_max = bottom, H - top
-    for _ in range(8):
-        moved = False
-        for n in sorted(joins, key=lambda n: -xs_[id(n)]):
-            h, x = halfs[id(n)], xs_[id(n)]
-            bx0, bx1 = x - max(h, 0.22) - 0.05, x + max(h, 0.22) + 0.05
-            bad = [(y - h - TREE_LABEL_H - 0.06, y + h + 0.06)
-                   for x0, x1, y, c in segments() if c is not n and x0 < bx1 and x1 > bx0]
-            # Joins whose boxes share some x: boxes and labels must not meet
-            bad += [(ys_[id(m)] - halfs[id(m)] - h - TREE_LABEL_H - 0.08,
-                     ys_[id(m)] + halfs[id(m)] + TREE_LABEL_H + h + 0.08)
-                    for m in joins if m is not n and
-                    abs(xs_[id(m)] - x) < max(halfs[id(m)], 0.22) + max(h, 0.22) + 0.1]
-            want = float(np.mean([yof(c) for c in n["children"]]))
-            lo, hi = y_min + h, y_max - h - TREE_LABEL_H
-            free = lambda y: lo <= y <= hi and not any(a < y < b for a, b in bad)
-            cands = [want] + [v for a, b in bad for v in (a, b)] + [lo, hi]
-            ok = [y for y in cands if free(y)]
-            y = min(ok, key=lambda y: abs(y - want)) if ok else want
-            if abs(y - ys_[id(n)]) > 1e-6:
-                ys_[id(n)], moved = y, True
-        if not moved:
-            break
+
+    def blocked(n):  # (y intervals n's box and label must avoid, lowest y, highest y)
+        h, x = halfs[id(n)], xs_[id(n)]
+        bx0, bx1 = x - max(h, 0.22) - 0.05, x + max(h, 0.22) + 0.05
+        bad = [(y - h - TREE_LABEL_H - 0.06, y + h + 0.06)
+               for x0, x1, y, c in segments() if c is not n and x0 < bx1 and x1 > bx0]
+        # Joins whose boxes share some x: boxes and labels must not meet
+        bad += [(ys_[id(m)] - halfs[id(m)] - h - TREE_LABEL_H - 0.08,
+                 ys_[id(m)] + halfs[id(m)] + TREE_LABEL_H + h + 0.08)
+                for m in joins if m is not n and
+                abs(xs_[id(m)] - x) < max(halfs[id(m)], 0.22) + max(h, 0.22) + 0.1]
+        return bad, y_min + h, y_max - h - TREE_LABEL_H
+
+    def layout_y(xo):
+        """Place the joins in y for x offsets xo (each at its children's mean,
+        moved as little as it can off lines and other boxes); returns how
+        many joins still overlap something."""
+        xs_.clear()
+        xs_.update({id(nd): leaf_x + xo[id(nd)] for nd in joins})
+        ys_.clear()
+        for node in joins:  # joins come most recent first, so children are placed
+            ys_[id(node)] = float(np.mean([yof(c) for c in node["children"]]))
+        for _ in range(8):
+            moved = False
+            for n in sorted(joins, key=lambda n: -xs_[id(n)]):
+                bad, lo, hi = blocked(n)
+                want = float(np.mean([yof(c) for c in n["children"]]))
+                free = lambda y: lo <= y <= hi and not any(a < y < b for a, b in bad)
+                cands = [want] + [v for a, b in bad for v in (a, b)] + [lo, hi]
+                ok = [y for y in cands if free(y)]
+                y = min(ok, key=lambda y: abs(y - want)) if ok else want
+                if abs(y - ys_[id(n)]) > 1e-6:
+                    ys_[id(n)], moved = y, True
+            if not moved:
+                break
+        clashes = 0
+        for n in joins:
+            bad, lo, hi = blocked(n)
+            y = ys_[id(n)]
+            clashes += not (lo <= y <= hi) or any(a < y < b for a, b in bad)
+        return clashes
+
+    packed_clashes = layout_y(xoff)
+    if xoff_aligned != xoff and layout_y(xoff_aligned) > packed_clashes:
+        layout_y(xoff)
 
     line = lambda xx, yy, color: fig.add_artist(plt.Line2D(xx, yy, transform=tr, color=color,
                                                           linewidth=1.8))
@@ -3114,7 +3168,8 @@ def main():
                "commonest body plan of the ancestor species in which the two lineages meet. "
                "Each join sits as far right as its children allow, but left of any "
                "younger join in the same rows, so the tree reads in time order without "
-               "a time scale. Each join's two "
+               "a time scale; joins of the same split tick are then lined up in x where "
+               "that fits without making the tree wider or anything overlap. Each join's two "
                "branches are flipped so the species come as close to the heatmap's "
                "dendrogram order as possible (fewest plant pairs in swapped order); the "
                "heatmap's species blocks then follow the tree, so no lines cross. Bodies are drawn as in Body plans "
