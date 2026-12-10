@@ -152,23 +152,62 @@ def test_compose_tile_image_layers():
         "x": 0, "y": 0,
         "plant_id": np.array([[0, 7], [0, 0]], dtype=np.uint64),
         "cell_type": np.array([[0, int(pbg.CellType.SmallLeaf)], [0, 0]], dtype=np.uint8),
-        "water": np.array([[0.0, 0.0], [3.0, 0.0]], dtype=np.float32),
-        "nutrients": np.zeros((2, 2), dtype=np.float32),
         "fire_ticks": np.array([[0, 0], [0, 5]], dtype=np.uint16),
     }
-    img = vis.compose_tile_image(view, show_water=True, show_plants=True, show_fire=True)
+    img = vis.compose_tile_image(view, show_plants=True, show_fire=True)
     assert img.shape == (2, 2, 4) and img.dtype == np.uint8
     assert img.flags["C_CONTIGUOUS"]
     assert tuple(img[0, 0, :3]) == vis.BACKGROUND_COLOR
     assert tuple(img[0, 1, :3]) == vis.CELL_COLORS[int(pbg.CellType.SmallLeaf)]
-    # Water at 3.0 saturates the overlay alpha
-    assert tuple(img[1, 0, :3]) == (0, 100, 200)
     # Fire blends over the background
     assert img[1, 1, 0] > 200 and img[1, 1, 2] < 60
     assert (img[..., 3] == 255).all()
 
-    off = vis.compose_tile_image(view, show_water=False, show_plants=False, show_fire=False)
+    # An overlay replaces the background; plants stay on top
+    water = np.array([[0.0, 50.0], [100.0, 250.0]], dtype=np.float32)
+    ov = vis.OVERLAYS["water"]
+    bg = vis.overlay_image(water, 100.0, ov.ramp)
+    img = vis.compose_tile_image(view, background=bg, show_fire=False)
+    assert tuple(img[0, 0, :3]) == tuple(ov.ramp[0])
+    assert tuple(img[1, 0, :3]) == tuple(ov.ramp[255])
+    assert tuple(img[1, 1, :3]) == tuple(ov.ramp[255])        # over 100: clipped to the top
+    assert tuple(img[0, 1, :3]) == vis.CELL_COLORS[int(pbg.CellType.SmallLeaf)]
+
+    off = vis.compose_tile_image(view, show_plants=False, show_fire=False)
     assert (off[..., :3] == np.array(vis.BACKGROUND_COLOR, dtype=np.uint8)).all()
+
+
+def test_overlay_scales_are_fixed_and_labelled():
+    vis = _viewer()
+    cfg = pbg.get_config()
+    spring = cfg.seasons[0]
+    top, unit, note = vis.OVERLAYS["water"].scale(cfg, spring)
+    assert top == cfg.soil_capacity and unit == "units"
+    top, unit, note = vis.OVERLAYS["nutrient_supply"].scale(cfg, spring)
+    assert unit == "units/tick" and f"x{spring.nutrient_mult:.1f}" in note
+    assert top >= 0.75 * (cfg.nutrient_base + cfg.nutrient_amplitude) * cfg.nutrient_supply_scale
+    top, _, note = vis.OVERLAYS["light"].scale(cfg, spring)
+    assert top == max(s.light_mult for s in cfg.seasons)
+    # Brightness only rises along each ramp, so the scales read dark -> bright
+    for ov in vis.OVERLAYS.values():
+        assert (np.diff(ov.ramp.astype(int).sum(axis=1)) >= 0).all()
+
+
+def test_overlay_keys_cycle():
+    _, v = _visualizer()
+    vis = _viewer()
+    assert v.overlay is None
+    seen = []
+    for _ in range(3):
+        v.cycle_overlay(vis.WATER_CYCLE)
+        seen.append(v.overlay)
+    assert seen == ["water", "water_supply", None]
+    v.cycle_overlay(vis.WATER_CYCLE)
+    v.cycle_overlay(vis.NUTRIENT_CYCLE)     # switches straight to nutrient stock
+    assert v.overlay == "nutrients"
+    assert v.wanted_layers() == {"water": False, "nutrients": True, "light": False}
+    v.overlay = "nutrient_supply"           # static: no frame layer needed
+    assert not any(v.wanted_layers().values())
 
 
 def test_compose_tile_image_from_a_real_view():
@@ -182,17 +221,6 @@ def test_compose_tile_image_from_a_real_view():
     assert (img[primary][:, :3] == np.array(vis.CELL_COLORS[1], dtype=np.uint8)).all()
     assert (img[~occupied & (view["fire_ticks"] == 0)][:, :3]
             == np.array(vis.BACKGROUND_COLOR, dtype=np.uint8)).all()
-
-
-def test_compose_with_cached_terrain_matches_full_compose():
-    vis = _viewer()
-    sim = populated_sim()
-    view = sim.world().view(5, 5, 60, 40)
-    full = vis.compose_tile_image(view, show_water=True, show_nutrients=True)
-    terrain = vis.compose_tile_image(view, show_water=True, show_nutrients=True,
-                                     show_plants=False, show_fire=False)[..., :3]
-    cached = vis.compose_tile_image(view, terrain=terrain)
-    assert (full == cached).all()
 
 
 # ─────────────────────────────────────────────────────────
@@ -264,6 +292,76 @@ def test_frame_arrays_outlive_the_runner():
     del runner, f
     assert arr.shape == (30, 20)
     assert int(arr.sum()) >= 0
+
+
+def test_runner_frames_carry_soil_and_light_only_when_asked():
+    sim = populated_sim(ticks=60)
+    runner = pbg.SimRunner(sim)
+    runner.set_paused(True)
+    runner.set_viewport(3, 5, 80, 70, 2)
+    runner.start()
+    plain = _frame_where(runner, lambda f: f.stride == 2)
+    assert plain.water is None and plain.nutrients is None and plain.light is None
+    assert plain.probe is None
+
+    runner.set_layers(water=True, nutrients=True, light=True)
+    runner.set_probe(20, 30)
+    f = _frame_where(runner, lambda f: f.light is not None and f.probe is not None)
+    runner.set_layers(nutrients=True)
+    runner.set_probe(-1, -1)
+    g = _frame_where(runner, lambda f: f.light is None and f.probe is None)
+    runner.stop()
+
+    # The runner is stopped: the world is safe to read
+    v = sim.world().view(3, 5, 80, 70)
+    for key in ("water", "nutrients", "light"):
+        arr = getattr(f, key)
+        assert arr.dtype == np.float32 and arr.shape == (35, 40)
+        assert not arr.flags.writeable
+        assert np.array_equal(arr, v[key][::2, ::2]), key
+    assert not np.all(f.water == f.water.flat[0])     # roots have drawn some tiles down
+    assert g.water is None and np.array_equal(g.nutrients, v["nutrients"][::2, ::2])
+
+    p = f.probe
+    assert (p["x"], p["y"]) == (20, 30)
+    for key in ("water", "nutrients", "water_supply", "nutrient_supply", "light"):
+        assert p[key] == v[key][25, 17], key
+    assert p["plant_id"] == v["plant_id"][25, 17]
+
+
+def test_supply_view_samples_the_static_maps():
+    world = pbg.World(70, 50, 4)
+    full = world.view(0, 0, 70, 50)
+    s = world.supply_view(5, 3, 60, 40, 3)
+    assert (s["x"], s["y"]) == (5, 3)
+    for key in ("water_supply", "nutrient_supply"):
+        assert s[key].shape == (14, 20)
+        assert np.array_equal(s[key], full[key][3:43:3, 5:65:3])
+    assert world.supply_view(-5, 45, 20, 20)["water_supply"].shape == (5, 15)
+
+
+def test_selected_plant_snapshot_has_environment():
+    sim = populated_sim(ticks=40)
+    plant = max(sim.plants(), key=lambda p: p.cell_count())
+    runner = pbg.SimRunner(sim)
+    runner.set_paused(True)
+    runner.set_selected(plant.id())
+    runner.start()
+    f = _frame_where(runner, lambda f: f.selected is not None)
+    runner.stop()
+    s = f.selected
+    cfg = pbg.get_config()
+    cells = sim.find_plant(plant.id()).cells()
+    assert len(s["cell_light"]) == len(s["cells"]) == len(cells)
+    for c, light, exposed, factor in zip(cells, s["cell_light"], s["cell_exposed"],
+                                         s["cell_water_factor"]):
+        if c.type in (pbg.CellType.SmallLeaf, pbg.CellType.BigLeaf):
+            assert light == pytest.approx(c.light_efficiency)
+        else:
+            assert light is None
+        assert exposed == c.exposed_sides
+        assert factor == pytest.approx(cfg.water_exposure_base +
+                                       cfg.water_exposure_step * c.exposed_sides)
 
 
 # ─────────────────────────────────────────────────────────

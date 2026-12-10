@@ -1,7 +1,35 @@
 #include "core/plant_cell.hpp"
 #include "core/config.hpp"
 
+#include <algorithm>
+
 namespace pbg {
+
+uint32_t effective_shade_radius() {
+    return std::min<uint32_t>(get_config().leaf_shade_radius, kMaxShadeRadius);
+}
+
+float leaf_shade_efficiency(CellType type, float shade) {
+    const auto& cfg = get_config();
+    if (cfg.leaf_shade_radius == 0) return 1.0f;
+    switch (type) {
+        case CellType::SmallLeaf:
+            return shade_efficiency(shade, cfg.small_leaf_shade_full, cfg.small_leaf_shade_zero);
+        case CellType::BigLeaf:
+            return shade_efficiency(shade, cfg.big_leaf_shade_full, cfg.big_leaf_shade_zero);
+        default:
+            return 1.0f;
+    }
+}
+
+float PlantCell::light_efficiency() const {
+    return leaf_shade_efficiency(type, static_cast<float>(shade));
+}
+
+float PlantCell::water_exposure_factor() const {
+    const auto& cfg = get_config();
+    return cfg.water_exposure_base + cfg.water_exposure_step * static_cast<float>(exposed_sides);
+}
 
 const CellCosts& get_cell_costs(CellType type) {
     const auto& cfg = get_config();

@@ -80,43 +80,36 @@ TEST_CASE("Root water extraction", "[resources]") {
     World world(100, 100, 42);
     auto& cfg = get_config();
 
-    SECTION("Root extracts water from ground") {
+    SECTION("Root draws its full rate from a tile at or above the falloff level") {
         auto plant = make_test_plant();
         world.cell_at(plant.primary_position()).plant_id = plant.id();
         world.cell_at(plant.primary_position()).cell_type = CellType::Primary;
 
         GridCoord root_pos{51, 50};
-        float initial_water = 50.0f;
-        world.cell_at(root_pos).water_level = initial_water;
+        world.water_level(root_pos) = 80.0f;
 
         plant.place_cell(CellType::FiberRoot, root_pos, world);
 
         float extracted = ResourceSystem::calculate_root_water(plant, world);
 
-        // Extraction = water_level * rate (multiplicative model)
-        REQUIRE(extracted > 0.0f);
-        REQUIRE_THAT(extracted, WithinAbs(initial_water * cfg.fiber_root_water_rate * world.current_water_multiplier(), 0.01f));
-        // World water is infinite — cell level is not depleted
-        REQUIRE(world.cell_at(root_pos).water_level == initial_water);
+        // No season multiplier on the draw
+        REQUIRE_THAT(extracted, WithinAbs(cfg.fiber_root_water_rate, 1e-6f));
+        // Calculating draws nothing
+        REQUIRE(world.water_level(root_pos) == 80.0f);
     }
 
-    SECTION("Extraction scales with world water level") {
+    SECTION("Draw falls off linearly below the falloff level") {
         auto plant = make_test_plant();
         world.cell_at(plant.primary_position()).plant_id = plant.id();
         world.cell_at(plant.primary_position()).cell_type = CellType::Primary;
 
         GridCoord root_pos{51, 50};
-        float low_water = 0.5f;
-        world.cell_at(root_pos).water_level = low_water;
+        world.water_level(root_pos) = 10.0f;
 
         plant.place_cell(CellType::FiberRoot, root_pos, world);
 
         float extracted = ResourceSystem::calculate_root_water(plant, world);
-
-        // Extraction = water_level * rate (multiplicative model)
-        REQUIRE_THAT(extracted, WithinAbs(low_water * cfg.fiber_root_water_rate * world.current_water_multiplier(), 0.01f));
-        // Cell level is not depleted (infinite supply)
-        REQUIRE_THAT(world.cell_at(root_pos).water_level, WithinAbs(low_water, 0.01f));
+        REQUIRE_THAT(extracted, WithinAbs(cfg.fiber_root_water_rate * 10.0f / cfg.soil_draw_falloff_level, 1e-6f));
     }
 
     SECTION("Disabled roots don't extract water") {
@@ -126,7 +119,7 @@ TEST_CASE("Root water extraction", "[resources]") {
 
         GridCoord root_pos{51, 50};
         float initial_water = 50.0f;
-        world.cell_at(root_pos).water_level = initial_water;
+        world.water_level(root_pos) = initial_water;
 
         plant.place_cell(CellType::FiberRoot, root_pos, world);
         plant.toggle_cell(root_pos, false);
@@ -134,7 +127,8 @@ TEST_CASE("Root water extraction", "[resources]") {
         float extracted = ResourceSystem::calculate_root_water(plant, world);
 
         REQUIRE(extracted == 0.0f);
-        REQUIRE(world.cell_at(root_pos).water_level == initial_water);
+        ResourceSystem::process_tick(plant, world);
+        REQUIRE(world.water_level(root_pos) == initial_water);
     }
 }
 
@@ -142,24 +136,26 @@ TEST_CASE("Root nutrient extraction", "[resources]") {
     World world(100, 100, 42);
     auto& cfg = get_config();
 
-    SECTION("Root extracts nutrients from ground") {
+    SECTION("Root draws nutrients from its tile, which loses them") {
         auto plant = make_test_plant();
         world.cell_at(plant.primary_position()).plant_id = plant.id();
         world.cell_at(plant.primary_position()).cell_type = CellType::Primary;
 
         GridCoord root_pos{51, 50};
         float initial_nutrients = 30.0f;
-        world.cell_at(root_pos).nutrient_level = initial_nutrients;
+        world.nutrient_level(root_pos) = initial_nutrients;
 
         plant.place_cell(CellType::FiberRoot, root_pos, world);
 
-        float extracted = ResourceSystem::calculate_root_nutrients(plant, world);
+        const float expected = cfg.fiber_root_nutrient_rate * initial_nutrients / cfg.soil_draw_falloff_level;
+        REQUIRE_THAT(ResourceSystem::calculate_root_nutrients(plant, world), WithinAbs(expected, 1e-6f));
 
-        // Extraction = nutrient_level * rate (multiplicative model)
-        REQUIRE(extracted > 0.0f);
-        REQUIRE_THAT(extracted, WithinAbs(initial_nutrients * cfg.fiber_root_nutrient_rate * world.current_nutrient_multiplier(), 0.01f));
-        // World nutrients are infinite — cell level is not depleted
-        REQUIRE(world.cell_at(root_pos).nutrient_level == initial_nutrients);
+        const float before = plant.resources().nutrients;
+        ResourceTickResult r = ResourceSystem::process_tick(plant, world);
+        REQUIRE_THAT(r.nutrients_extracted, WithinAbs(expected, 1e-6f));
+        REQUIRE_THAT(world.nutrient_level(root_pos), WithinAbs(initial_nutrients - expected, 1e-5f));
+        REQUIRE_THAT(plant.resources().nutrients,
+                     WithinAbs(before + expected - r.nutrients_maintenance, 1e-4f));
     }
 }
 
@@ -185,6 +181,13 @@ TEST_CASE("Maintenance costs", "[resources]") {
         Resources maintenance = ResourceSystem::calculate_maintenance(plant);
 
         REQUIRE(maintenance.water >= cfg.small_leaf_costs.maintain_water);
+
+        // With the exposure cache refreshed: leaf and primary each have 3
+        // exposed sides (1.5x)
+        ResourceSystem::refresh_environment(plant, world);
+        maintenance = ResourceSystem::calculate_maintenance(plant);
+        REQUIRE_THAT(maintenance.water,
+                     WithinAbs(1.5f * (cfg.small_leaf_costs.maintain_water + cfg.primary_costs.maintain_water), 1e-6f));
     }
 
     SECTION("Big leaves cost more to maintain") {
@@ -235,8 +238,8 @@ TEST_CASE("Full resource tick", "[resources]") {
         // Add a leaf and root
         GridCoord leaf_pos{51, 50};
         GridCoord root_pos{49, 50};
-        world.cell_at(root_pos).water_level = 100.0f;
-        world.cell_at(root_pos).nutrient_level = 50.0f;
+        world.water_level(root_pos) = 100.0f;
+        world.nutrient_level(root_pos) = 50.0f;
 
         plant.place_cell(CellType::SmallLeaf, leaf_pos, world);
         plant.place_cell(CellType::FiberRoot, root_pos, world);

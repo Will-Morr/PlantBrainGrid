@@ -29,9 +29,32 @@ struct PlantSnapshot {
     std::vector<std::pair<uint16_t, uint8_t>> trace;
 };
 
+// Optional per-tile layers a viewer can ask a SimRunner to put in its frames
+// (SimRunner::set_layers). Each costs one parallel copy per published frame
+// while requested and nothing otherwise.
+enum FrameLayer : uint32_t {
+    kFrameWater = 1u << 0,      // soil water stock
+    kFrameNutrients = 1u << 1,  // soil nutrient stock
+    kFrameLight = 1u << 2,      // shade map: raw points and light 0..1 (World::copy_shade_view)
+};
+
+// The soil and shade of one tile, read at the frame's tick (SimRunner::set_probe)
+struct TileProbe {
+    bool valid = false;  // false: no probe requested, or off the map
+    int32_t x = 0, y = 0;
+    uint64_t plant_id = 0;
+    uint8_t cell_type = 0;  // 0 (Empty) on unoccupied tiles
+    float water = 0.0f, nutrients = 0.0f;              // stock
+    float water_supply = 0.0f, nutrient_supply = 0.0f;  // per tick, before the season
+    uint16_t shade = 0;          // shade points on the tile (every leaf's, own included)
+    float light = 0.0f;          // SmallLeaf efficiency at that shade, 0..1, before the season
+    float big_leaf_light = 0.0f; // BigLeaf efficiency at that shade
+};
+
 // An immutable picture of the simulation, published by SimRunner. Holds the
-// grid inside the requested viewport (row-major, width x height) and summary
-// statistics. Viewers read frames only, never the simulation itself.
+// grid inside the requested viewport (row-major, width x height), the
+// requested layers and summary statistics. Viewers read frames only, never
+// the simulation itself.
 struct Frame {
     uint64_t sequence = 0;       // increases with every published frame
     uint64_t tick = 0;
@@ -47,9 +70,19 @@ struct Frame {
     // arrays are rows x cols = ceil(height/stride) x ceil(width/stride).
     int32_t stride = 1;
     int32_t rows = 0, cols = 0;
-    std::vector<uint64_t> plant_id;
-    std::vector<uint8_t> cell_type;               // 0 (Empty) on unoccupied tiles
-    std::vector<uint16_t> fire_ticks;
+    TileArray<uint64_t> plant_id;
+    TileArray<uint8_t> cell_type;                 // 0 (Empty) on unoccupied tiles
+    TileArray<uint16_t> fire_ticks;
+    // Requested layers (FrameLayer bits); each array has rows x cols
+    // elements when its bit is set and is empty otherwise
+    uint32_t layers = 0;
+    TileArray<float> water;       // soil stock
+    TileArray<float> nutrients;
+    // kFrameLight: shade points per tile, and light = what a new SmallLeaf of
+    // a new plant would get there (0..1, before the season multiplier)
+    TileArray<uint16_t> shade;
+    TileArray<float> light;
+    TileProbe probe;
 
     std::optional<PlantSnapshot> selected;
     std::string error;           // set if a tick threw; the runner then pauses
@@ -71,10 +104,10 @@ size_t prune_checkpoints(const std::string& directory,
 // runner is started. Everything else talks to it through thread-safe setters
 // (pause, step, speed, viewport, selection, autosave) and reads the latest
 // Frame, which is swapped in atomically. Publishing a frame costs the sim
-// thread one parallel copy of the viewport, and happens at most once per
-// frame interval and only after the previous frame has been fetched, so a
-// slow or absent viewer never slows the simulation down, and the simulation
-// never makes the viewer wait.
+// thread one parallel copy of the viewport (and of each requested layer),
+// and happens at most once per frame interval and only after the previous
+// frame has been fetched, so a slow or absent viewer never slows the
+// simulation down, and the simulation never makes the viewer wait.
 class SimRunner {
 public:
     explicit SimRunner(Simulation& sim);
@@ -100,6 +133,11 @@ public:
     // smaller than a screen pixel
     void set_viewport(int32_t x, int32_t y, int32_t width, int32_t height, int32_t stride = 1);
     void set_selected(uint64_t plant_id);  // 0 = none
+    // FrameLayer bits to add to every frame (default 0: none)
+    void set_layers(uint32_t layers);
+    // Report the soil and light of tile (x, y) in every frame (Frame::probe);
+    // x or y < 0 = off
+    void set_probe(int32_t x, int32_t y);
 
     // Save every `every` ticks to directory/<tick, 16 digits> (0 = off), then
     // thin old saves with prune_checkpoints()
@@ -121,10 +159,22 @@ private:
         double frame_interval = 1.0 / 120.0;
         int32_t vx = 0, vy = 0, vw = 0, vh = 0, vstride = 1;
         uint64_t selected = 0;
+        uint32_t layers = 0;
+        int32_t probe_x = -1, probe_y = -1;
         uint64_t autosave_every = 0;
         std::string autosave_dir;
         bool dirty = true;  // viewer-visible settings changed; publish
     };
+
+    // Frames are recycled: one whose last reference is dropped (by the
+    // viewer or the runner) goes back to this pool, so steady-state frames
+    // allocate no tile arrays. Shared with the frames' deleters, which may
+    // outlive the runner.
+    struct FramePool {
+        std::mutex mutex;
+        std::vector<std::unique_ptr<Frame>> free;
+    };
+    std::shared_ptr<Frame> acquire_frame();
 
     void loop();
     void publish(const Control& c, const TickStats& last, double tps);
@@ -139,6 +189,7 @@ private:
     Control control_;
     uint64_t tick_ = 0;  // mirrors sim_.tick() for wait_for_tick
 
+    std::shared_ptr<FramePool> frame_pool_ = std::make_shared<FramePool>();
     std::mutex frame_mutex_;
     std::shared_ptr<const Frame> frame_;
     bool frame_consumed_ = true;

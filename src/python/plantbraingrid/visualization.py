@@ -38,8 +38,6 @@ CELL_COLORS = {
     13: (200, 0, 0),      # Haustorium (red)
 }
 
-WATER_COLOR = (0, 100, 200, 100)
-NUTRIENT_COLOR = (139, 69, 19, 100)
 FIRE_COLOR = (255, 100, 0, 200)
 SELECTION_COLOR = (255, 255, 0)
 BACKGROUND_COLOR = (30, 30, 30)
@@ -57,50 +55,102 @@ for _t, _c in CELL_COLORS.items():
     _PALETTE[_t] = _c
 
 
-def _blend(pixels: np.ndarray, color, alpha) -> np.ndarray:
-    """Alpha-blend `color` over uint8 RGB `pixels`; alpha is 0-255 (scalar or per pixel)."""
-    a = np.asarray(alpha, dtype=np.uint16)
-    if a.ndim:
-        a = a[:, None]
-    c = np.asarray(color, dtype=np.uint16)
-    out = (pixels.astype(np.uint16) * (255 - a) + c * a + 127) // 255
-    return out.astype(np.uint8)
+# ─── Resource overlays ───────────────────────────────────────────────────────
+#
+# One overlay at a time replaces the dark background under the plants. Each
+# has a fixed colour scale (values past the top are clipped to the top
+# colour). The scales stay dark enough for plant colours to stand out.
+
+def _ramp(stops):
+    """256-entry uint8 RGB lookup table from (position 0..1, (r, g, b)) stops."""
+    pos = np.array([p for p, _ in stops], dtype=np.float64)
+    rgb = np.array([c for _, c in stops], dtype=np.float64)
+    x = np.linspace(0.0, 1.0, 256)
+    return np.stack([np.interp(x, pos, rgb[:, k]) for k in range(3)], axis=1).round().astype(np.uint8)
 
 
-def compose_tile_image(view, show_water=False, show_nutrients=False,
-                       show_plants=True, show_fire=True, terrain=None) -> np.ndarray:
-    """Render a World.view() dict to an RGBA image, one pixel per tile.
+_WATER_RAMP = _ramp([(0.0, (12, 14, 22)), (0.35, (16, 42, 92)),
+                     (0.7, (24, 84, 150)), (1.0, (60, 140, 210))])
+_NUTRIENT_RAMP = _ramp([(0.0, (16, 12, 20)), (0.35, (58, 26, 76)),
+                        (0.7, (112, 48, 114)), (1.0, (178, 96, 172))])
+_LIGHT_RAMP = _ramp([(0.0, (10, 10, 10)), (0.4, (52, 48, 22)),
+                     (0.75, (110, 104, 58)), (1.0, (175, 170, 130))])
 
-    Layers, bottom to top: background, water, nutrients, plant cells, fire.
-    Overlays are alpha-blended the way the per-tile renderer draws them.
-    `terrain` may be an RGB image from an earlier call with the same view
-    rectangle and plants and fire off (terrain never changes), which skips
-    the first three layers. Returns a C-contiguous uint8 array of shape
-    (rows, cols, 4).
+
+def _nice_ceil(v: float) -> float:
+    """Smallest of 1, 2, 2.5, 5 x 10^k that is >= v."""
+    if v <= 0:
+        return 1.0
+    e = 10.0 ** math.floor(math.log10(v))
+    for m in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if m * e >= v * (1 - 1e-9):
+            return m * e
+    return 10.0 * e
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """A resource overlay: which values it shows and its colour scale."""
+    key: str          # frame layer or supply_view array
+    title: str
+    ramp: np.ndarray
+    supply: bool = False   # static map (World.supply_view), else from the frame
+
+    def scale(self, cfg, season):
+        """(top of the colour scale, unit text, note) for the live config and
+        the current season (may be None)."""
+        if self.key == "light":
+            top = max((s.light_mult for s in cfg.seasons), default=1.0) or 1.0
+            mult = season.light_mult if season is not None else 1.0
+            return top, "new SmallLeaf's output fraction", (
+                f"1 - shade/{cfg.small_leaf_shade_zero:g} x season light (x{mult:.1f} now)")
+        if self.supply:
+            if self.key == "water_supply":
+                raw = (cfg.water_base + cfg.water_amplitude) * cfg.water_supply_scale
+                mult = season.water_mult if season is not None else 1.0
+            else:
+                raw = (cfg.nutrient_base + cfg.nutrient_amplitude) * cfg.nutrient_supply_scale
+                mult = season.nutrient_mult if season is not None else 1.0
+            return _nice_ceil(0.75 * raw), "units/tick", f"before the season multiplier (x{mult:.1f} now)"
+        return cfg.soil_capacity, "units", f"stored in the tile; over {cfg.soil_capacity:g} = top colour"
+
+
+OVERLAYS = {
+    "water": Overlay("water", "Water stock", _WATER_RAMP),
+    "water_supply": Overlay("water_supply", "Water supply", _WATER_RAMP, supply=True),
+    "nutrients": Overlay("nutrients", "Nutrient stock", _NUTRIENT_RAMP),
+    "nutrient_supply": Overlay("nutrient_supply", "Nutrient supply", _NUTRIENT_RAMP, supply=True),
+    "light": Overlay("light", "Light", _LIGHT_RAMP),
+}
+# Key 1 cycles WATER_CYCLE, key 2 NUTRIENT_CYCLE (None = off); key 5 toggles light
+WATER_CYCLE = (None, "water", "water_supply")
+NUTRIENT_CYCLE = (None, "nutrients", "nutrient_supply")
+
+
+def overlay_image(values: np.ndarray, top: float, ramp: np.ndarray,
+                  multiplier: float = 1.0) -> np.ndarray:
+    """Colour `values * multiplier` on a fixed 0..top scale (clipped) with a
+    256-entry ramp; returns uint8 RGB of shape values.shape + (3,)."""
+    k = 255.0 * multiplier / top if top > 0 else 0.0
+    idx = np.clip(np.asarray(values, dtype=np.float32) * np.float32(k), 0.0, 255.0)
+    return ramp[idx.astype(np.uint8)]
+
+
+def compose_tile_image(view, background=None, show_plants=True, show_fire=True) -> np.ndarray:
+    """Render a World.view() or frame dict to an RGBA image, one pixel per tile.
+
+    Layers, bottom to top: `background` (an RGB image of the same shape,
+    e.g. an overlay_image(); the dark background colour when None), plant
+    cells, fire. Returns a C-contiguous uint8 array of shape (rows, cols, 4).
     """
-    shape = view["water"].shape
+    shape = view["plant_id"].shape
     out = np.empty(shape + (4,), dtype=np.uint8)
     out[..., 3] = 255
     rgb = out[..., :3]
-    if terrain is not None:
-        rgb[...] = terrain
-        show_water = show_nutrients = False
+    if background is not None:
+        rgb[...] = background
     else:
         rgb[...] = BACKGROUND_COLOR
-
-    # Terrain layers cover most tiles, so blend the whole image (alpha 0
-    # leaves a pixel unchanged) instead of gathering by mask.
-    def terrain_alpha(level):
-        return np.clip(level * 100.0, 0.0, 255.0).astype(np.uint16)[..., None]
-
-    if show_water or show_nutrients:
-        acc = rgb.astype(np.uint16)
-        for on, key, color in ((show_water, "water", (0, 100, 200)),
-                               (show_nutrients, "nutrients", (139, 69, 19))):
-            if on:
-                a = terrain_alpha(view[key])
-                acc = (acc * (255 - a) + np.asarray(color, dtype=np.uint16) * a + 127) // 255
-        rgb[...] = acc
     if show_plants:
         m = view["plant_id"] != 0
         rgb[m] = _PALETTE[view["cell_type"][m]]
@@ -109,6 +159,16 @@ def compose_tile_image(view, show_water=False, show_nutrients=False,
         if m.any():
             rgb[m] = _blend(rgb[m], FIRE_COLOR[:3], FIRE_COLOR[3])
     return out
+
+
+def _blend(pixels: np.ndarray, color, alpha) -> np.ndarray:
+    """Alpha-blend `color` over uint8 RGB `pixels`; alpha is 0-255 (scalar or per pixel)."""
+    a = np.asarray(alpha, dtype=np.uint16)
+    if a.ndim:
+        a = a[:, None]
+    c = np.asarray(color, dtype=np.uint16)
+    out = (pixels.astype(np.uint16) * (255 - a) + c * a + 127) // 255
+    return out.astype(np.uint8)
 
 
 def compose_detailed_image(view, base, cell_px, show_plants=True, show_fire=True) -> np.ndarray:
@@ -140,6 +200,22 @@ def compose_detailed_image(view, base, cell_px, show_plants=True, show_fire=True
             m = np.broadcast_to(fire[:, None, :, None], rgb.shape[:4])
             rgb[m] = _blend(rgb[m], FIRE_COLOR[:3], FIRE_COLOR[3])
     return out
+
+
+def _config():
+    from _plantbraingrid import get_config
+    return get_config()
+
+
+def _season(season_index):
+    """The SeasonDef for a frame's season index, or None without seasons."""
+    try:
+        seasons = _config().seasons
+    except ImportError:
+        return None
+    if not seasons:
+        return None
+    return seasons[min(season_index, len(seasons) - 1)]
 
 
 @dataclass
@@ -189,8 +265,8 @@ class Visualizer:
         self.title = title
         self.camera = Camera()
         self.selected_plant_id: Optional[int] = None
-        self.show_water = False
-        self.show_nutrients = False
+        # Resource overlay: None or a key of OVERLAYS
+        self.overlay: Optional[str] = None
         self.show_fire = True
         self.show_plants = True
         self.show_memory = False
@@ -204,8 +280,9 @@ class Visualizer:
         self._trace_history: list = []   # list of (ip: int, name: str)
         self._tile_texture = None
         self._tile_texture_size = (0, 0)
-        self._terrain_key = None
-        self._terrain_rgb = None
+        self._supply_key = None
+        self._supply_rgb = None
+        self._mouse_tile: Optional[Tuple[int, int]] = None
 
     def initialize(self, fullscreen: bool = False):
         """Initialize raylib window."""
@@ -274,17 +351,23 @@ class Visualizer:
         if rl.is_key_pressed(rl.KEY_MINUS) or rl.is_key_pressed(rl.KEY_KP_SUBTRACT):
             self._apply_zoom(1.0 / 1.2, center_x, center_y)
 
-        # Toggle overlays
+        # Resource overlay (one at a time)
         if rl.is_key_pressed(rl.KEY_ONE):
-            self.show_water = not self.show_water
+            self.cycle_overlay(WATER_CYCLE)
         if rl.is_key_pressed(rl.KEY_TWO):
-            self.show_nutrients = not self.show_nutrients
+            self.cycle_overlay(NUTRIENT_CYCLE)
+        if rl.is_key_pressed(rl.KEY_FIVE):
+            self.overlay = None if self.overlay == "light" else "light"
         if rl.is_key_pressed(rl.KEY_THREE):
             self.show_fire = not self.show_fire
         if rl.is_key_pressed(rl.KEY_FOUR):
             self.show_plants = not self.show_plants
         if rl.is_key_pressed(rl.KEY_M):
             self.show_memory = not self.show_memory
+
+        mx, my = rl.get_mouse_x(), rl.get_mouse_y()
+        inside = 0 <= mx < self.width and 25 < my < self.height
+        self._mouse_tile = self.camera.screen_to_world(mx, my) if inside else None
 
         # Speed cap
         if rl.is_key_pressed(rl.KEY_COMMA):
@@ -305,6 +388,25 @@ class Visualizer:
         # Deselect
         if rl.is_key_pressed(rl.KEY_ESCAPE):
             self.selected_plant_id = None
+
+    def cycle_overlay(self, cycle):
+        """Step to the next overlay of `cycle` (from another overlay or off:
+        its first mode after off)."""
+        if self.overlay in cycle:
+            self.overlay = cycle[(cycle.index(self.overlay) + 1) % len(cycle)]
+        else:
+            self.overlay = cycle[1]
+
+    def wanted_layers(self) -> dict:
+        """Frame layers the current overlay needs (SimRunner.set_layers)."""
+        return {"water": self.overlay == "water",
+                "nutrients": self.overlay == "nutrients",
+                "light": self.overlay == "light"}
+
+    def probe_tile(self):
+        """Tile to read out under the cursor (SimRunner.set_probe), or None
+        when no overlay is on."""
+        return self._mouse_tile if self.overlay is not None else None
 
     def _trace_lines(self, snapshot):
         """Format the selected plant's recent instructions, cached per frame."""
@@ -372,32 +474,46 @@ class Visualizer:
         y1 = min(world.height(), int(self.camera.y + vis_h) + 2 + my)
         return x0, y0, max(0, x1 - x0), max(0, y1 - y0), stride
 
-    def _terrain_for(self, world, x, y, rows, cols, stride=1):
-        """Blended water/nutrient layer for every stride-th tile of a rectangle,
-        cached (terrain is static)."""
-        if not (self.show_water or self.show_nutrients):
-            return None
-        key = (x, y, rows, cols, stride, self.show_water, self.show_nutrients)
-        if key != self._terrain_key:
-            t = world.terrain_view(x, y, cols * stride, rows * stride)
-            view = {"water": t["water"][::stride, ::stride][:rows, :cols],
-                    "nutrients": t["nutrients"][::stride, ::stride][:rows, :cols]}
-            rgb = compose_tile_image(
-                view, show_water=self.show_water, show_nutrients=self.show_nutrients,
-                show_plants=False, show_fire=False)[..., :3]
-            # Pad if the rectangle ran past the world edge
+    def _supply_for(self, world, x, y, rows, cols, stride=1):
+        """Coloured supply overlay for every stride-th tile of a rectangle,
+        cached (supply is static). World.supply_view is safe while the
+        runner ticks."""
+        ov = OVERLAYS[self.overlay]
+        key = (self.overlay, x, y, rows, cols, stride)
+        if key != self._supply_key:
+            top = ov.scale(_config(), None)[0]
+            values = world.supply_view(x, y, cols * stride, rows * stride, stride)[ov.key]
             out = np.empty((rows, cols, 3), dtype=np.uint8)
-            out[...] = BACKGROUND_COLOR
-            out[:rgb.shape[0], :rgb.shape[1]] = rgb
-            self._terrain_rgb = out
-            self._terrain_key = key
-        return self._terrain_rgb
+            out[...] = overlay_image(np.zeros(1, np.float32), top, ov.ramp)[0]
+            # The rectangle may run past the world edge
+            out[:values.shape[0], :values.shape[1]] = overlay_image(values, top, ov.ramp)
+            self._supply_rgb = out
+            self._supply_key = key
+        return self._supply_rgb
+
+    def _overlay_for(self, frame, world, r0, r1, c0, c1):
+        """RGB background for the visible part of a frame, or None."""
+        if self.overlay is None:
+            return None
+        ov = OVERLAYS[self.overlay]
+        st = frame.stride
+        if ov.supply:
+            return self._supply_for(world, frame.x + c0 * st, frame.y + r0 * st,
+                                    r1 - r0, c1 - c0, st)
+        values = getattr(frame, ov.key)
+        if values is None:     # requested; arrives with the next frame
+            return None
+        season = _season(frame.season_index)
+        top = ov.scale(_config(), season)[0]
+        mult = season.light_mult if (ov.key == "light" and season is not None) else 1.0
+        return overlay_image(values[r0:r1, c0:c1], top, ov.ramp, mult)
 
     def render(self, frame, world):
         """Draw one frame published by a SimRunner.
 
-        Reads nothing from the simulation except the world's size and static
-        terrain, so it never waits for, or slows down, the simulation.
+        Reads nothing from the simulation except the world's size and the
+        static supply maps, so it never waits for, or slows down, the
+        simulation.
         """
         # Sync every frame so fullscreen toggle and resize are always reflected
         self.width = rl.get_render_width()
@@ -421,20 +537,17 @@ class Visualizer:
             r1 = min(frame.plant_id.shape[0],
                      (int(self.camera.y + self.height / scale) + 2 - frame.y) // st + 1)
             if c1 > c0 and r1 > r0:
-                rows, cols = r1 - r0, c1 - c0
                 view = {
                     "plant_id": frame.plant_id[r0:r1, c0:c1],
                     "cell_type": frame.cell_type[r0:r1, c0:c1],
                     "fire_ticks": frame.fire_ticks[r0:r1, c0:c1],
-                    "water": np.empty((rows, cols), dtype=np.float32),  # shape only
                 }
                 wx0, wy0 = frame.x + c0 * st, frame.y + r0 * st
-                terrain = self._terrain_for(world, wx0, wy0, rows, cols, st)
+                background = self._overlay_for(frame, world, r0, r1, c0, c1)
                 draw_detailed = detailed and st == 1
-                image = compose_tile_image(view,
+                image = compose_tile_image(view, background=background,
                                            show_plants=self.show_plants and not draw_detailed,
-                                           show_fire=self.show_fire and not draw_detailed,
-                                           terrain=terrain)
+                                           show_fire=self.show_fire and not draw_detailed)
                 tile_scale = scale * st
                 if draw_detailed:
                     image = compose_detailed_image(view, image, cell_px,
@@ -476,7 +589,8 @@ class Visualizer:
         status += f"Zoom: {self.camera.zoom:.1f}x  "
         if self.paused:
             status += "[PAUSED]  "
-        status += "1:Water 2:Nutrients 3:Fire 4:Plants  M:Memory  Space:Pause  N:Step  F:Fullscreen"
+        status += ("1:Water 2:Nutrients 5:Light 3:Fire 4:Plants  M:Memory  Space:Pause  "
+                   "N:Step  F:Fullscreen")
 
         rl.draw_rectangle(0, 0, self.width, 25, rl.Color(0, 0, 0, 180))
         rl.draw_text(status, 10, 5, 16, rl.Color(255, 255, 255, 255))
@@ -486,6 +600,9 @@ class Visualizer:
             return
 
         self._draw_season_box(frame.season_index)
+        if self.overlay is not None:
+            top = self._draw_legend(frame)
+            self._draw_tile_readout(frame, top)
 
         snapshot = frame.selected
         if snapshot is not None and snapshot["alive"]:
@@ -494,26 +611,82 @@ class Visualizer:
                 mem_bottom = self._draw_memory_panel(snapshot)
                 self._draw_trace_panel(mem_bottom + 6, self._trace_lines(snapshot))
 
+    def _draw_legend(self, frame) -> int:
+        """Colour scale of the current overlay, bottom left; returns its top y."""
+        ov = OVERLAYS[self.overlay]
+        season = _season(frame.season_index)
+        top, unit, note = ov.scale(_config(), season)
+        pw, ph = 250, 66
+        px, py = 10, self.height - ph - 10
+        rl.draw_rectangle(px, py, pw, ph, rl.Color(0, 0, 0, 230))
+        rl.draw_rectangle_lines(px, py, pw, ph, rl.Color(180, 180, 180, 255))
+        title = f"{ov.title}  ({unit})"
+        rl.draw_text(title, px + 6, py + 5, 14, rl.Color(255, 255, 255, 255))
+        bx, by, bw, bh = px + 8, py + 23, pw - 16, 12
+        steps = 48
+        for i in range(steps):
+            c = ov.ramp[int(i * 255 / (steps - 1))]
+            x0 = bx + bw * i // steps
+            x1 = bx + bw * (i + 1) // steps
+            rl.draw_rectangle(x0, by, x1 - x0, bh, rl.Color(int(c[0]), int(c[1]), int(c[2]), 255))
+        rl.draw_rectangle_lines(bx, by, bw, bh, rl.Color(120, 120, 120, 255))
+        label = rl.Color(220, 220, 220, 255)
+        def fmt(v):
+            return f"{v:.3g}"
+        top_text = fmt(top) + ("+" if ov.key != "light" else "")
+        rl.draw_text("0", bx, by + bh + 2, 12, label)
+        mid = fmt(top / 2)
+        rl.draw_text(mid, bx + bw // 2 - rl.measure_text(mid, 12) // 2, by + bh + 2, 12, label)
+        rl.draw_text(top_text, bx + bw - rl.measure_text(top_text, 12), by + bh + 2, 12, label)
+        rl.draw_text(note, px + 6, py + ph - 14, 11, rl.Color(170, 170, 170, 255))
+        return py
+
+    def _draw_tile_readout(self, frame, bottom: int):
+        """Soil and light of the tile under the cursor (Frame.probe), above
+        the legend."""
+        p = frame.probe
+        if p is None:
+            return
+        season = _season(frame.season_index)
+        wm = season.water_mult if season is not None else 1.0
+        nm = season.nutrient_mult if season is not None else 1.0
+        lm = season.light_mult if season is not None else 1.0
+        lines = [f"Tile ({p['x']}, {p['y']})"]
+        if p["plant_id"]:
+            try:
+                from _plantbraingrid import CellType
+                name = CellType(p["cell_type"]).name
+            except (ImportError, ValueError):
+                name = str(p["cell_type"])
+            lines[0] += f"  plant #{p['plant_id']} {name}"
+        lines.append(f"Water:     {p['water']:6.1f}  supply {p['water_supply']:.3f}/t (x{wm:.1f})")
+        lines.append(f"Nutrients: {p['nutrients']:6.1f}  supply {p['nutrient_supply']:.3f}/t (x{nm:.1f})")
+        if "shade" in p:
+            lines.append(f"Shade:     {p['shade']:4d} pts  small {p['light']:.2f}  "
+                         f"big {p['big_leaf_light']:.2f}  (x{lm:.1f} light)")
+        else:
+            lines.append(f"Light:     {p['light']:.2f} x {lm:.1f} = {p['light'] * lm:.2f}")
+        pw, ph = 340, 8 + 16 * len(lines)
+        px, py = 10, bottom - ph - 6
+        rl.draw_rectangle(px, py, pw, ph, rl.Color(0, 0, 0, 230))
+        rl.draw_rectangle_lines(px, py, pw, ph, rl.Color(180, 180, 180, 255))
+        colors = [(255, 255, 255), (110, 170, 255), (215, 140, 210), (230, 225, 150)]
+        for i, (line, c) in enumerate(zip(lines, colors)):
+            self._draw_mono(line, px + 6, py + 4 + 16 * i, 13, rl.Color(*c, 255))
+
     def _draw_season_box(self, season_index):
         """Draw a box showing the current season and its multipliers."""
-        try:
-            from _plantbraingrid import get_config
-        except ImportError:
+        season = _season(season_index)
+        if season is None:
             return
 
-        cfg = get_config()
-        if not cfg.seasons:
-            return
-
-        season = cfg.seasons[min(season_index, len(cfg.seasons) - 1)]
-
-        panel_width = 170
+        panel_width = 200
         panel_height = 78
         panel_x = self.width - panel_width - 10
         panel_y = self.height - panel_height - 10
 
         rl.draw_rectangle(panel_x, panel_y, panel_width, panel_height,
-                          rl.Color(0, 0, 0, 200))
+                          rl.Color(0, 0, 0, 230))
         rl.draw_rectangle_lines(panel_x, panel_y, panel_width, panel_height,
                                 rl.Color(180, 180, 180, 255))
 
@@ -521,14 +694,14 @@ class Visualizer:
         rl.draw_text(f"Season: {season.name}", panel_x + 5, y, 14,
                      rl.Color(255, 255, 255, 255))
         y += 18
-        rl.draw_text(f"Light:     x{season.light_mult:.1f}", panel_x + 5, y, 13,
+        rl.draw_text(f"Light:            x{season.light_mult:.1f}", panel_x + 5, y, 13,
                      rl.Color(255, 255, 100, 255))
         y += 16
-        rl.draw_text(f"Water:     x{season.water_mult:.1f}", panel_x + 5, y, 13,
+        rl.draw_text(f"Water supply:     x{season.water_mult:.1f}", panel_x + 5, y, 13,
                      rl.Color(100, 150, 255, 255))
         y += 16
-        rl.draw_text(f"Nutrients: x{season.nutrient_mult:.1f}", panel_x + 5, y, 13,
-                     rl.Color(139, 100, 80, 255))
+        rl.draw_text(f"Nutrient supply:  x{season.nutrient_mult:.1f}", panel_x + 5, y, 13,
+                     rl.Color(200, 130, 200, 255))
 
     def _draw_plant_info(self, plant):
         """Draw info panel for the selected plant (a frame's snapshot dict)."""
@@ -560,14 +733,29 @@ class Visualizer:
         ]
         present = [(name, color, type_counts[ct]) for ct, name, color in cell_type_names if ct in type_counts]
 
-        panel_width = 220
-        # Header (id, age, cells, resources) + one row per present cell type
-        panel_height = 5 + 20 + 18 * 4 + 8 + 16 * len(present) + 8
+        # Environment, from the cells' cached shade and exposure
+        env_lines = []
+        leaf_light = [v for v in plant.get("cell_light", []) if v is not None]
+        if leaf_light:
+            shaded = sum(1 for v in leaf_light if v < 1.0)
+            env_lines.append(f"Leaf light: {sum(leaf_light) / len(leaf_light):.2f}, "
+                             f"{shaded}/{len(leaf_light)} shaded")
+            leaf_shade = [v for v in plant.get("cell_shade", []) if v is not None]
+            if leaf_shade:
+                env_lines.append(f"Leaf shade: {sum(leaf_shade) / len(leaf_shade):.1f} pts "
+                                 f"(max {max(leaf_shade)})")
+        factors = plant.get("cell_water_factor", [])
+        if factors:
+            env_lines.append(f"Water upkeep: x{sum(factors) / len(factors):.2f} (open sides)")
+
+        panel_width = 240
+        # Header (id, age, cells, resources) + environment + one row per present cell type
+        panel_height = 5 + 20 + 18 * 4 + 8 + 16 * len(env_lines) + 16 * len(present) + 8
         panel_x = self.width - panel_width - 10
         panel_y = 35
 
         rl.draw_rectangle(panel_x, panel_y, panel_width, panel_height,
-                         rl.Color(0, 0, 0, 200))
+                         rl.Color(0, 0, 0, 230))
         rl.draw_rectangle_lines(panel_x, panel_y, panel_width, panel_height,
                                rl.Color(255, 255, 0, 255))
 
@@ -580,8 +768,11 @@ class Visualizer:
         y += 18
         rl.draw_text(f"Water:     {plant['water']:.1f}", panel_x + 5, y, 14, rl.Color(100, 150, 255, 255))
         y += 18
-        rl.draw_text(f"Nutrients: {plant['nutrients']:.1f}", panel_x + 5, y, 14, rl.Color(139, 100, 80, 255))
+        rl.draw_text(f"Nutrients: {plant['nutrients']:.1f}", panel_x + 5, y, 14, rl.Color(200, 130, 200, 255))
         y += 22
+        for line in env_lines:
+            rl.draw_text(line, panel_x + 5, y, 13, rl.Color(220, 220, 170, 255))
+            y += 16
 
         rl.draw_text("Cell types:", panel_x + 5, y, 13, rl.Color(180, 180, 180, 255))
         y += 16
@@ -616,7 +807,7 @@ class Visualizer:
         panel_height = header_height + 4 + row_height * (end_row - start_row) + 4
 
         rl.draw_rectangle(panel_x, panel_y, panel_width, panel_height,
-                          rl.Color(0, 0, 0, 210))
+                          rl.Color(0, 0, 0, 230))
         rl.draw_rectangle_lines(panel_x, panel_y, panel_width, panel_height,
                                 rl.Color(80, 180, 80, 255))
 
@@ -685,7 +876,7 @@ class Visualizer:
         panel_height = header_height + 4 + row_height * n_rows + 4
 
         rl.draw_rectangle(panel_x, panel_y, panel_width, panel_height,
-                          rl.Color(0, 0, 0, 210))
+                          rl.Color(0, 0, 0, 230))
         rl.draw_rectangle_lines(panel_x, panel_y, panel_width, panel_height,
                                 rl.Color(80, 180, 80, 255))
 
@@ -777,6 +968,9 @@ def run_viewer(sim, title: str = "PlantBrainGrid", fullscreen: bool = False,
                 vis.select_plant_at(rl.get_mouse_x(), rl.get_mouse_y(), frame)
             runner.set_selected(vis.selected_plant_id or 0)
             runner.set_viewport(*vis.visible_rect(world))
+            runner.set_layers(**vis.wanted_layers())
+            probe = vis.probe_tile()
+            runner.set_probe(*(probe if probe is not None else (-1, -1)))
 
             latest = runner.latest_frame()
             if latest is not None:

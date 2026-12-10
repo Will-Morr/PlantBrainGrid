@@ -200,7 +200,7 @@ TEST_CASE("Resource edge cases", "[parallel][resources]") {
         Plant* p = sim.add_plant({25, 25}, make_halt_genome());
         REQUIRE(p != nullptr);
         // Set water high; zero world water so primary draw gives 0
-        sim.world().cell_at({25, 25}).water_level = 0.f;
+        sim.world().water_level({25, 25}) = 0.f;
         p->resources() = Resources{0.0f, 500.f, 100.f};
         // primary_costs.maintain_energy = 0.1 per tick → plant should die
         sim.advance_tick();
@@ -211,7 +211,7 @@ TEST_CASE("Resource edge cases", "[parallel][resources]") {
         Simulation sim(50, 50, 42);
         Plant* p = sim.add_plant({25, 25}, make_halt_genome());
         REQUIRE(p != nullptr);
-        sim.world().cell_at({25, 25}).water_level = 0.f;
+        sim.world().water_level({25, 25}) = 0.f;
         // Start slightly below zero — starvation check triggers at < 0
         p->resources() = Resources{500.f, -0.001f, 100.f};
         sim.advance_tick();
@@ -224,7 +224,7 @@ TEST_CASE("Resource edge cases", "[parallel][resources]") {
         Plant* p = sim.add_plant({25, 25}, make_halt_genome());
         REQUIRE(p != nullptr);
         // Give just enough water so primary water draw keeps water positive
-        sim.world().cell_at({25, 25}).water_level = 100.f;
+        sim.world().water_level({25, 25}) = 100.f;
         // Energy = maintenance + epsilon
         float epsilon = 0.001f;
         p->resources().energy = cfg.primary_costs.maintain_energy + epsilon;
@@ -364,25 +364,24 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
         Plant pa(1, {10, 25}, genome);
         pa.resources() = Resources{500.f, 500.f, 100.f};
         world.cell_at({10, 25}).plant_id = pa.id();
-        world.cell_at({10, 25}).water_level = 100.f;
-        world.cell_at({11, 25}).water_level = 100.f;
+        world.water_level({10, 25}) = 100.f;
+        world.water_level({11, 25}) = 100.f;
         pa.place_cell(CellType::FiberRoot, {11, 25}, world);
 
         Plant pb(2, {20, 25}, genome);
         pb.resources() = Resources{500.f, 500.f, 100.f};
         world.cell_at({20, 25}).plant_id = pb.id();
-        world.cell_at({20, 25}).water_level = 100.f;
-        world.cell_at({21, 25}).water_level = 100.f;
+        world.water_level({20, 25}) = 100.f;
+        world.water_level({21, 25}) = 100.f;
         pb.place_cell(CellType::TapRoot, {21, 25}, world);
 
         float water_fiber = ResourceSystem::calculate_root_water(pa, world);
         float water_tap   = ResourceSystem::calculate_root_water(pb, world);
 
-        // Extraction = water_level * rate (multiplicative model)
+        // A full tile gives each root its maximum rate
         REQUIRE(water_tap > water_fiber);
-        float wm = world.current_water_multiplier();
-        REQUIRE_THAT(water_tap,   WithinAbs(100.f * cfg.tap_root_water_rate * wm,   0.1f));
-        REQUIRE_THAT(water_fiber, WithinAbs(100.f * cfg.fiber_root_water_rate * wm, 0.1f));
+        REQUIRE_THAT(water_tap,   WithinAbs(cfg.tap_root_water_rate,   1e-5f));
+        REQUIRE_THAT(water_fiber, WithinAbs(cfg.fiber_root_water_rate, 1e-5f));
     }
 
     SECTION("TapRoot extracts a little nutrients, far less than FiberRoot") {
@@ -391,13 +390,12 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
         Plant p(3, {30, 25}, genome);
         p.resources() = Resources{500.f, 500.f, 100.f};
         world.cell_at({30, 25}).plant_id = p.id();
-        world.cell_at({31, 25}).nutrient_level = 100.f;
-        world.cell_at({31, 25}).water_level = 100.f;
+        world.nutrient_level({31, 25}) = 100.f;
+        world.water_level({31, 25}) = 100.f;
         p.place_cell(CellType::TapRoot, {31, 25}, world);
 
         float nutrients = ResourceSystem::calculate_root_nutrients(p, world);
-        float nm = world.current_nutrient_multiplier();
-        REQUIRE_THAT(nutrients, WithinAbs(100.f * cfg.tap_root_nutrient_rate * nm, 0.01f));
+        REQUIRE_THAT(nutrients, WithinAbs(cfg.tap_root_nutrient_rate, 1e-5f));
         REQUIRE(cfg.tap_root_nutrient_rate < cfg.fiber_root_nutrient_rate);
     }
 
@@ -407,8 +405,8 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
         Plant p(4, {40, 25}, genome);
         p.resources() = Resources{500.f, 500.f, 100.f};
         world.cell_at({40, 25}).plant_id = p.id();
-        world.cell_at({41, 25}).water_level = 100.f;
-        world.cell_at({41, 25}).nutrient_level = 100.f;
+        world.water_level({41, 25}) = 100.f;
+        world.nutrient_level({41, 25}) = 100.f;
         p.place_cell(CellType::FiberRoot, {41, 25}, world);
 
         float water     = ResourceSystem::calculate_root_water(p, world);
@@ -422,37 +420,45 @@ TEST_CASE("TapRoot water extraction", "[parallel][resources]") {
 // ─── primary cell water draw ──────────────────────────────────────────────────
 
 TEST_CASE("Primary cell water draw", "[parallel][resources]") {
-    SECTION("Primary cell draws water proportional to world water level") {
+    SECTION("Primary cell draws its water rate from a full tile") {
         const auto& cfg = get_config();
         Simulation sim(50, 50, 42);
         Plant* p = sim.add_plant({25, 25}, make_halt_genome());
         REQUIRE(p != nullptr);
 
-        // High world water → primary draws more
-        sim.world().cell_at({25, 25}).water_level = 100.f;
+        sim.world().water_level({25, 25}) = 100.f;
         p->resources() = Resources{500.f, 0.f, 100.f};  // start at 0 water
 
         sim.advance_tick();
 
-        // primary water draw = water_level * primary_water_rate * water_mult
-        float expected = 100.f * cfg.primary_water_rate * sim.world().current_water_multiplier();
+        // primary water draw = primary_water_rate (tile above the falloff
+        // level), taken out of the tile
+        // A lone primary has 4 exposed sides
+        const float upkeep = cfg.primary_costs.maintain_water *
+                             (cfg.water_exposure_base + 4 * cfg.water_exposure_step);
+        float expected = cfg.primary_water_rate - upkeep;
         REQUIRE(p->resources().water > 0.0f);
-        REQUIRE_THAT(p->resources().water, WithinAbs(expected, 0.5f));
+        REQUIRE_THAT(p->resources().water, WithinAbs(expected, 1e-5f));
+        REQUIRE_THAT(sim.world().water_level({25, 25}),
+                     WithinAbs(100.f - cfg.primary_water_rate, 1e-4f));
     }
 
     SECTION("Primary cell draws zero water when world water is zero") {
         Simulation sim(50, 50, 42);
         Plant* p = sim.add_plant({25, 25}, make_halt_genome());
         REQUIRE(p != nullptr);
-        sim.world().cell_at({25, 25}).water_level = 0.f;
+        sim.world().water_level({25, 25}) = 0.f;
         p->resources() = Resources{500.f, 10.f, 100.f};
 
         float water_before = p->resources().water;
         sim.advance_tick();
 
-        // No primary water gained (cell water = 0); only maintenance subtracted
-        // primary has no water maintenance, so water stays at 10
-        REQUIRE_THAT(p->resources().water, WithinAbs(water_before, 0.01f));
+        // No primary water gained (tile water = 0); only maintenance subtracted
+        const auto& cfg = get_config();
+        REQUIRE_THAT(p->resources().water,
+                     WithinAbs(water_before - cfg.primary_costs.maintain_water *
+                               (cfg.water_exposure_base + 4 * cfg.water_exposure_step), 0.001f));
+        REQUIRE(sim.world().water_level({25, 25}) == 0.0f);
     }
 }
 

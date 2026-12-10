@@ -87,6 +87,9 @@ public:
                      const std::vector<uint8_t>& inactive_genome = {});
     Plant* find_plant(uint64_t id);
     const Plant* find_plant(uint64_t id) const;
+    // Removes dead plants (in id order): each returns its remaining water and
+    // nutrients to the soil, split evenly over the tiles of its cells (see
+    // deposit_remains), its tiles are cleared and the death callback runs.
     void remove_dead_plants();
 
     // Seed management
@@ -117,12 +120,24 @@ public:
     // concurrency). Results are identical for every thread count.
     void set_thread_count(unsigned int threads);
     unsigned int thread_count() const { return thread_count_; }
+    // The pool the phases run on, for callers that copy simulation state
+    // between ticks on the ticking thread (SimRunner); never null
+    ThreadPool& thread_pool() const { return *pool_; }
 
     // Copy every stride-th grid tile of [x0, x1) x [y0, y1) (inside the
     // world) into row-major arrays of ceil(h/stride) x ceil(w/stride), in
-    // parallel. cell_type is 0 on unoccupied tiles.
+    // parallel. cell_type is 0 on unoccupied tiles. water and nutrients
+    // (the soil stock) are copied too when not null.
     void copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
-                   uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const;
+                   uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks,
+                   float* water = nullptr, float* nutrients = nullptr) const;
+
+    // Shade map of the same tiles (see World::copy_shade_view: raw shade
+    // points, and/or light = what a new SmallLeaf of a new plant would get,
+    // 0..1 before the season multiplier; either may be null), in parallel
+    // over row chunks. Safe between ticks (not while another thread ticks).
+    void copy_shade_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
+                         uint16_t* shade, float* light) const;
 
     // Opt-in record of every cell placement, removal and toggle brains
     // attempt, for analysis. It only observes: the simulation evolves
@@ -138,7 +153,8 @@ public:
     void reset_phase_timings() { timings_.reset(); }
 
     // Hash of the full simulation state: tick, plants (including cells, brain
-    // memory and resources), seeds and the occupied/burning parts of the grid.
+    // memory and resources), seeds, the occupied/burning parts of the grid and
+    // the soil stock of every tile.
     // Two runs are bit-identical exactly when their hashes match every tick.
     uint64_t state_hash() const;
 
@@ -148,6 +164,9 @@ public:
     void load_state(const std::string& filename);
 
 private:
+    // Declared before world_: the world's terrain is generated on the pool
+    unsigned int thread_count_;
+    std::unique_ptr<ThreadPool> pool_;
     World world_;
     std::vector<Plant> plants_;  // ascending id order (ids are never reused)
     std::vector<Seed> seeds_;
@@ -167,12 +186,10 @@ private:
     float auto_spawn_nutrients_ = 30.0f;
 
     PhaseTimings timings_;
-    unsigned int thread_count_;
 
     bool cell_action_log_enabled_ = false;
     std::vector<CellActionRecord> cell_action_log_;
     std::vector<std::vector<CellActionRecord>> plant_toggle_log_;  // by plant index, per tick
-    std::unique_ptr<ThreadPool> pool_;
 
     // Per-tick scratch, reused across ticks
     std::vector<std::vector<QueuedAction>> plant_actions_;  // by plant index
@@ -181,6 +198,11 @@ private:
     MateIndex mate_index_;
 
     size_t index_of(uint64_t id) const;  // plants_.size() if absent
+
+    // A dead plant's water and nutrients (each only if > 0) split evenly
+    // over the tiles of its cells (on its primary tile with no cells);
+    // shares of cells off the map are lost
+    void deposit_remains(const Plant& plant);
 
     // Tick phases, in order
     void process_fire_damage();

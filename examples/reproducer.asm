@@ -1,58 +1,81 @@
-; Reproducer
+; Reproducer — the default founder
 ;
-; Strategy:
-;   The brain advances one byte/tick after each HALT, cycling through
-;   the program in ~989 ticks. LAUNCH_SEED fires at tick 501 of each cycle.
+; No decision logic: the program only places cells, waits (HALT) and launches
+; a seed, then jumps back and does it all again. It never senses anything.
 ;
-; Body: Primary + Anther (+0,-1) + SmallLeaf (+1,0) + SmallLeaf (-1,0)
-;       + FiberRoot (+0,+1)   [all cells directly adjacent to primary]
-;   Build costs: Anther(10E) + 2×SmallLeaf(20E) + FiberRoot(8E) = 38 energy
+; Program (one cycle = 250 ticks; a plant lives 2500, so about 10 seeds):
+;   tick   1  PLACE FiberRoot (0,+1), wait 25 ticks
+;   tick  26  PLACE SmallLeaf (+1,0), wait 25 ticks   <- the BigLeaf switch
+;   tick  51  PLACE SmallLeaf (-1,0), wait 25 ticks
+;   tick  76  PLACE Anther    (0,-1), wait 25 ticks
+;   tick 101  wait 100 ticks (energy builds up for the launch)
+;   tick 201  MATE_BY_SIZE, LAUNCH_SEED, wait 50 ticks
+;   tick 251  JUMP back into the NOP sled: place every cell again
+; Each pass re-places every cell: 10% of its build cost while the cell is
+; there, and it regrows cells lost to old age (max_cell_age) or fire.
 ;
-; Net income (fully grown; light averages 0.8 over the seasons, 0.3 in winter):
-;   Energy:  2 SmallLeaf × 0.75 × light − primary(0.1) − anther(0.2) − fiberroot(0.2)
-;            = 1.2 − 0.5 = +0.7 E/tick on average
-;   Winter:  2 × 0.75 × 0.3 − 0.5 = −0.05 E/tick  (−10E over a winter, covered by stores)
-;   Water:   fiberroot(1.2 × soil water) + primary(0.2 × soil water) − 2×leaf(0.2)
+; Body: Primary + FiberRoot (0,+1) + SmallLeaf (+1,0) + SmallLeaf (-1,0)
+;       + Anther (0,-1)   [all next to the primary]
+;   Build: FiberRoot 8 + 2 × SmallLeaf 10 + Anther 10 = 38 energy, no nutrients.
+;   Nothing in this body uses nutrients, so it lives on land with no nutrient
+;   supply (and on land whose nutrient stock other plants have used up).
 ;
-; Seed child resources: energy≈39E, water≈4W, nutrients≈20N
-;   Child builds body (38E) → ~1E remaining; earns ~0.7E/tick on avg
-;   At LAUNCH_SEED (500 ticks later): ~300E (the cap) → always launches viable seeds
+; The root goes down first: a seed carries only ~4 water, and until the root
+; is in, the primary's 0.2/tick draw is the plant's only water income, less
+; than one leaf's upkeep. With the leaves first a seedling dries out.
 ;
-; The 499-HALT accumulation window spans half a season, averaging out
-; light variation so winter-born children still reach the energy threshold.
+; Income, fully grown (light averages 0.8 over the seasons, 0.3 in winter):
+;   Energy:  2 SmallLeaf × 1.5 × light × shade efficiency
+;            − primary 0.1 − FiberRoot 0.2 − Anther 0.2
+;            = 2.4 − 0.5 = +1.9/tick on average unshaded; winter 0.9 − 0.5 = +0.4
+;   Water:   FiberRoot draws up to 1.2 and the primary up to 0.2 from their
+;            tiles' soil stock (full rate while the tile holds 50+);
+;            upkeep 2 × leaf 0.2 + primary, root, Anther 0.05 each, each
+;            × (0.75 + 0.25 × open sides) = 0.79/tick for this body
+;
+; Seed (LAUNCH_SEED bytes 150, 10, 50 on the 0-255 scale): 59 energy,
+; 4 water, 20 nutrients, plus 15 energy launch power (lands up to 30 tiles
+; away). The launch costs the mother 74 energy. There is no energy check:
+;   - the 100-tick wait before it lets a seedling born in fall or winter
+;     build up enough energy for its first launch (tick 201);
+;   - a mother that cannot pay the whole launch gives what she has and is
+;     left with no energy, so the launch is followed by 50 ticks of waiting:
+;     with no cell placed in that time (a re-placement costs 0.8-1 energy)
+;     she survives as long as her leaves earn more than her 0.5/tick upkeep.
+; The seed's 59 energy and 20 nutrients are more than this body needs; they
+; are sized for the one-byte BigLeaf variant (bigleaf_reproducer.asm), whose
+; BigLeaf costs 25 energy and 10 nutrients at tick 26.
 ;
 ; Reproduction mode:
-;   MATE_BY_SIZE 128, 1 prefers large mates up to 128 cells away.
-;   The always-active distance bias selects the nearest Anther-bearing
-;   mate for mutated offspring that have lost MATE_BY_* instructions.
-;   Asexual fallback fires only when no other Anther-bearing plant exists.
+;   MATE_BY_SIZE 128, 1 prefers large mates (the search radius is capped at
+;   max_mate_search_radius, 64). The always-active distance bias selects the
+;   nearest Anther-bearing mate. Asexual only when no other Anther-bearing
+;   plant is in range.
 ;
 ; Memory layout:
 ;   byte 0-2:  JUMP main  (only runs on an explicit jump to 0; wrapping and
 ;              an empty-stack RET resume at byte 8)
-;   byte 3-6:  scratch variables (unused by this program)
-;   byte 7+:   main program
+;   byte 3-6:  unused registers
+;   byte 7-56: NOP sled (the loop jumps to 0x16 inside it)
+;   byte 57+:  main program
 
     JUMP main   ; bytes 0-2
-    .db 0x00    ; byte 3: scratch
-    .db 0x00    ; byte 4: scratch
-    .db 0x00    ; byte 5: unused
-    .db 0x00    ; byte 6: unused
+    .fill 4, 0x00   ; bytes 3-6: unused
 
     .fill 50, 0x00
 main:
-    PLACE_CELL Anther,    +0, -1
+    PLACE_CELL FiberRoot, +0, +1
     .fill 25, 0x01
     PLACE_CELL SmallLeaf, +1,  0
     .fill 25, 0x01
     PLACE_CELL SmallLeaf, -1,  0
     .fill 25, 0x01
-    PLACE_CELL FiberRoot, +0, +1
+    PLACE_CELL Anther,    +0, -1
     .fill 25, 0x01
 
-reproduce:
-    .fill 100, 0x01
+    .fill 100, 0x01             ; wait before launching
 
     MATE_BY_SIZE 128, 1
-    LAUNCH_SEED RandomMix, 100, 10, 50, 15, +0, +0, random
+    LAUNCH_SEED RandomMix, 150, 10, 50, 15, +0, +0, random
+    .fill 50, 0x01              ; wait after launching
     JUMP 0x16

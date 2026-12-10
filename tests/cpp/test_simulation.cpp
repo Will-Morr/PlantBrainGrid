@@ -289,7 +289,7 @@ TEST_CASE("Fire damage to plants", "[simulation]") {
         REQUIRE(plant->cell_count() == 2);
 
         // Set fire to leaf position
-        sim.world().cell_at(51, 50).water_level = 0.0f;
+        sim.world().water_level(51, 50) = 0.0f;
         sim.world().ignite({51, 50});
 
         // Run ticks until fire destroys cell
@@ -306,7 +306,7 @@ TEST_CASE("Fire damage to plants", "[simulation]") {
         plant->resources().energy = 1000.0f;
         plant->resources().water = 1000.0f;
 
-        sim.world().cell_at(50, 50).water_level = 0.0f;
+        sim.world().water_level(50, 50) = 0.0f;
         sim.world().ignite({50, 50});
 
         // Run until fire destroys primary
@@ -325,7 +325,7 @@ TEST_CASE("Fire damage to plants", "[simulation]") {
 
         plant->place_cell(CellType::SmallLeaf, {51, 50}, sim.world());
 
-        sim.world().cell_at(51, 50).water_level = 0.0f;
+        sim.world().water_level(51, 50) = 0.0f;
         sim.world().ignite({51, 50});
         REQUIRE(sim.world().cell_at(51, 50).is_on_fire());
 
@@ -339,7 +339,7 @@ TEST_CASE("Fire damage to plants", "[simulation]") {
         plant->resources().energy = 1000.0f;
         plant->resources().water = 1000.0f;
 
-        sim.world().cell_at(50, 50).water_level = 0.0f;
+        sim.world().water_level(50, 50) = 0.0f;
         sim.world().ignite({50, 50});
         REQUIRE(sim.world().cell_at(50, 50).is_on_fire());
 
@@ -356,8 +356,8 @@ TEST_CASE("Fire damage to plants", "[simulation]") {
 
         plant->place_cell(CellType::Bark, {51, 50}, sim.world());
 
-        sim.world().cell_at(50, 50).water_level = 0.0f;
-        sim.world().cell_at(51, 50).water_level = 0.0f;
+        sim.world().water_level(50, 50) = 0.0f;
+        sim.world().water_level(51, 50) = 0.0f;
         sim.world().ignite({50, 50});
 
         for (uint16_t i = 0; i < cfg.fire_destroy_ticks + 2; ++i) {
@@ -504,10 +504,11 @@ TEST_CASE("Starvation death", "[simulation]") {
     }
 
     SECTION("Negative nutrients from placement cost kills the plant") {
-        // Brain places Bark (build costs 1 water + 1 nutrient); plant has 0 nutrients.
-        // OP_PLACE_CELL=0x60, Bark=6, dx=+1, dy=0, HALT=0x01
+        // Brain places a BigLeaf (its build costs nutrients); plant has 0 nutrients.
+        // OP_PLACE_CELL=0x60, BigLeaf=3, dx=+1, dy=0, HALT=0x01
+        REQUIRE(get_cell_costs(CellType::BigLeaf).build_nutrients > 0.0f);
         std::vector<uint8_t> bark_placer(1024, 0);
-        bark_placer[P] = 0x60; bark_placer[P+1] = 0x06;  // OP_PLACE_CELL, Bark
+        bark_placer[P] = 0x60; bark_placer[P+1] = 0x03;  // OP_PLACE_CELL, BigLeaf
         bark_placer[P+2] = 0x01; bark_placer[P+3] = 0x00;  // dx=+1, dy=0
         bark_placer[P+4] = 0x01;                            // OP_HALT
 
@@ -515,11 +516,11 @@ TEST_CASE("Starvation death", "[simulation]") {
         Plant* plant = sim.add_plant({50, 50}, bark_placer);
         plant->resources().energy    = 1000.0f;
         plant->resources().water     = 1000.0f;
-        plant->resources().nutrients = 0.0f;  // can't afford the 1-nutrient build cost
+        plant->resources().nutrients = 0.0f;  // can't afford the nutrient build cost
 
         sim.advance_tick();
 
-        // Nutrients go to -1 from force_deduct; plant should die
+        // Nutrients go negative from force_deduct; plant should die
         REQUIRE(sim.plants().empty());
     }
 }
@@ -555,32 +556,85 @@ TEST_CASE("Ghost cell cleanup before germination", "[simulation]") {
     REQUIRE(sim.plants()[0].primary_position() == GridCoord(50, 50));
 }
 
-TEST_CASE("Reproducer colonises world", "[simulation]") {
-    // Load the compiled reproducer genome from examples/reproducer.bin
-    std::string bin_path = std::string(EXAMPLES_DIR) + "/reproducer.bin";
-    std::ifstream f(bin_path, std::ios::binary);
-    REQUIRE(f.good());
-    std::vector<uint8_t> genome(
-        (std::istreambuf_iterator<char>(f)),
-        std::istreambuf_iterator<char>());
-    REQUIRE_FALSE(genome.empty());
+namespace {
 
-    // 128×128 world gives seeds (max radius 100) plenty of room to land
-    Simulation sim(128, 128, 42);
-    Plant* plant = sim.add_plant({64, 64}, genome);
+std::vector<uint8_t> example_genome(const std::string& name) {
+    std::ifstream f(std::string(EXAMPLES_DIR) + "/" + name + ".bin", std::ios::binary);
+    REQUIRE(f.good());
+    std::vector<uint8_t> genome((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+    REQUIRE_FALSE(genome.empty());
+    return genome;
+}
+
+// Runs with the default config from one plant at `pos` until the colony
+// has 50 plants: a single line of descent has to make it through every
+// season, with each seedling living on its seed's ~4 water until its first
+// cell, the FiberRoot, is in.
+uint64_t ticks_to_colonise(Simulation& sim, GridCoord pos, const std::vector<uint8_t>& genome) {
+    Plant* plant = sim.add_plant(pos, genome);
     REQUIRE(plant != nullptr);
     plant->resources().energy    = 500.0f;
     plant->resources().water     = 300.0f;
     plant->resources().nutrients = 200.0f;
 
-    // Stop as soon as the colony is established (about 1800 ticks); running
-    // on would only simulate a large population for no extra coverage.
+    // Stop as soon as the colony is established; running on would only
+    // simulate a large population for no extra coverage.
     uint64_t ticks = 0;
     while (sim.plants().size() < 50 && ticks < 10000) {
         sim.advance_tick();
         ++ticks;
     }
+    return ticks;
+}
+
+}  // namespace
+
+TEST_CASE("Reproducer colonises world", "[simulation]") {
+    const auto genome = example_genome("reproducer");
+
+    // 128×128 world gives seeds (max radius 30) plenty of room to land
+    Simulation sim(128, 128, 42);
+    const uint64_t ticks = ticks_to_colonise(sim, {64, 64}, genome);
     INFO("ticks run: " << ticks);
+    REQUIRE(sim.plants().size() >= 50);
+}
+
+TEST_CASE("BigLeaf reproducer is reproducer with one byte changed and colonises nutrient land",
+          "[simulation]") {
+    const auto small = example_genome("reproducer");
+    const auto big = example_genome("bigleaf_reproducer");
+
+    // The shipped variant switches one leaf placement's cell type, nothing else
+    REQUIRE(small.size() == big.size());
+    std::vector<size_t> diff;
+    for (size_t i = 0; i < small.size(); ++i) {
+        if (small[i] != big[i]) diff.push_back(i);
+    }
+    REQUIRE(diff.size() == 1);
+    const size_t at = diff[0];
+    REQUIRE(at >= 1);
+    CHECK(small[at - 1] % NUM_OPCODES == OP_PLACE_CELL);
+    CHECK(small[at] % kNumCellTypes == static_cast<uint8_t>(CellType::SmallLeaf));
+    CHECK(big[at] % kNumCellTypes == static_cast<uint8_t>(CellType::BigLeaf));
+
+    // Start on the tile with the most nutrient supply: the BigLeaf's upkeep
+    // has to come from the soil
+    Simulation sim(128, 128, 42);
+    GridCoord best{0, 0};
+    float best_supply = -1.0f;
+    for (int32_t y = 8; y < 120; ++y) {
+        for (int32_t x = 8; x < 120; ++x) {
+            const float s = sim.world().nutrient_supply_at(x, y);
+            if (s > best_supply) {
+                best_supply = s;
+                best = {x, y};
+            }
+        }
+    }
+    REQUIRE(best_supply > 0.0f);
+    const uint64_t ticks = ticks_to_colonise(sim, best, big);
+    INFO("start " << best.x << "," << best.y << " supply " << best_supply << ", ticks run: " << ticks);
     REQUIRE(sim.plants().size() >= 50);
 }
 

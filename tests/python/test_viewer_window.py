@@ -33,6 +33,9 @@ def _screen_pixels():
     return arr
 
 
+MODES = ["water", "water_supply", "nutrients", "nutrient_supply", "light"]
+
+
 def test_run_viewer_end_to_end(monkeypatch):
     import pyray as rl
 
@@ -79,9 +82,32 @@ def test_run_viewer_end_to_end(monkeypatch):
             self.show_memory = True
         elif n == 110:
             state["checks"]["zoomed_in"] = plant_fraction(_screen_pixels())
+            self.show_memory = False
+        # Resource overlays: each mode for a few frames, cursor on screen
+        elif 115 <= n < 115 + 8 * len(MODES):
+            i, k = divmod(n - 115, 8)
+            mode = MODES[i]
+            if k == 0:
+                while self.overlay != mode:            # the keys' cycles, as pressed
+                    if mode == "light":
+                        self.overlay = "light"
+                    else:
+                        self.cycle_overlay(V.WATER_CYCLE if mode.startswith("water")
+                                           else V.NUTRIENT_CYCLE)
+            self._mouse_tile = self.camera.screen_to_world(self.width / 3, self.height / 2)
+            if k == 7:
+                px = _screen_pixels()
+                f = state["frames"][-1]
+                state["checks"][mode] = {
+                    "layers": (f.water is not None, f.nutrients is not None, f.light is not None),
+                    "probe": f.probe,
+                    # Mean colour of the map area, and the legend box (bottom left)
+                    "map": px[100:500, 500:900, :3].reshape(-1, 3).mean(axis=0),
+                    "legend": px[self.height - 70:self.height - 10, 10:260, :3].std(),
+                }
 
     def should_close(self):
-        return state["n"] >= 120
+        return state["n"] >= 115 + 8 * len(MODES) + 2
 
     real_handle_input = V.Visualizer.handle_input
     monkeypatch.setattr(V.Visualizer, "handle_input", scripted_input)
@@ -102,6 +128,22 @@ def test_run_viewer_end_to_end(monkeypatch):
     if last.selected["alive"]:                       # ...and its snapshot arrived
         assert len(last.selected["memory"]) >= 1024
         assert last.selected["cells"]
+    # Overlays: stock and light come in the frames only while shown
+    checks = state["checks"]
+    assert checks["water"]["layers"] == (True, False, False)
+    assert checks["nutrients"]["layers"] == (False, True, False)
+    assert checks["light"]["layers"] == (False, False, True)
+    assert checks["water_supply"]["layers"] == (False, False, False)
+    assert checks["nutrient_supply"]["layers"] == (False, False, False)
+    for mode in MODES:
+        assert checks[mode]["probe"] is not None, mode   # the tile readout's data
+        assert checks[mode]["legend"] > 20, mode          # a legend was drawn
+    # Each overlay tints the map in its own colour (water blue, nutrients
+    # purple, light neutral)
+    w, nu = checks["water"]["map"], checks["nutrients"]["map"]
+    assert w[2] > w[0] + 20
+    assert nu[0] > nu[1] + 10 and nu[2] > nu[1] + 10
+    assert not np.allclose(checks["water"]["map"], checks["water_supply"]["map"])
     # The runner stopped with the window; the sim is safe to use again
     tick = sim.tick()
     sim.advance_tick()

@@ -6,7 +6,7 @@ Fair warning, this is my first real vibe code project (if that isn't obvious fro
 
 ## Overview
 
-- **World**: 2D grid with water/nutrients (Perlin noise), light levels varying by season, and fire propagation
+- **World**: 2D grid whose soil stores water and nutrients that roots use up and that refill from a fixed per-tile supply (Perlin noise), light varying by season and shaded by other plants' leaves, and fire propagation
 - **Plants**: Multicellular organisms that place cells (leaves, roots, bark, thorns, fire starters, storage organs, haustoria)
 - **Brain VM**: bytecode interpreter (54 instructions, opcode = byte % 160) — senses the world, queues cell placement/removal, launches seeds
 - **Evolution**: Sexual reproduction with configurable recombination and per-byte random mutation
@@ -17,21 +17,150 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 
 | Cell | Description | Key stats |
 |------|-------------|-----------|
-| **Primary** | The plant's origin cell. Destroying it kills the plant. Draws a small amount of water passively. | water +0.2/tick |
-| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. | energy +0.75/tick, costs 10E to build, 0.2W/tick upkeep |
-| **BigLeaf** | High energy output but consumes water and nutrients. | energy +5.0/tick, costs 25E+10N to build, 0.2W+0.3N/tick upkeep |
-| **FiberRoot** | Extracts water and nutrients from the soil. | water +1.2/tick, nutrients +1.0/tick |
-| **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients (enough for about one Thorn on richer soil). | water +3.5/tick, nutrients +0.12/tick |
-| **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build |
-| **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 1W+1N to build |
-| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.05N/tick upkeep |
-| **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build |
-| **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build |
-| **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build |
-| **StoreNutrients** | Increases the plant's nutrients storage cap by 300. | costs 10E to build |
-| **Haustorium** | Parasitic cell that steals resources from adjacent enemy plants. | steals 0.5/tick per neighbor |
+| **Primary** | The plant's origin cell. Destroying it kills the plant. Draws a little water from its own tile. | water draw up to 0.2/tick, 0.1E + 0.05W/tick upkeep |
+| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. Loses output to other plants' leaves nearby (nothing left at 20 shade points). | energy +1.5/tick × light × shade, costs 10E to build, 0.2W/tick upkeep |
+| **BigLeaf** | High energy output but consumes water and nutrients. Loses output to other plants' leaves nearby, but tolerates more (full up to 5 shade points, nothing at 25). | energy +5.0/tick × light × shade, costs 25E+10N to build, 0.2W+0.3N/tick upkeep |
+| **FiberRoot** | Draws water and nutrients from the soil of its own tile. | water draw up to 1.2/tick, nutrients up to 2.5/tick, 0.2E + 0.05W/tick upkeep |
+| **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.12/tick, 0.1E + 0.05W/tick upkeep |
+| **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
+| **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 1W to build, 0.01W/tick upkeep |
+| **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.01W + 0.05N/tick upkeep |
+| **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build, 0.05W/tick upkeep |
+| **StoreEnergy** | Increases the plant's energy storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
+| **StoreWater** | Increases the plant's water storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
+| **StoreNutrients** | Increases the plant's nutrients storage cap by 300. | costs 10E to build, 0.02W/tick upkeep |
+| **Haustorium** | Parasitic cell that steals resources from adjacent enemy plants. | steals 0.5/tick per neighbor, 0.1E + 0.05W/tick upkeep |
 
 Base resource cap is 300 for each resource. Store cells stack additively.
+Every water upkeep above is the value for a cell with one open side; it is
+scaled by how many sides are open (see "Resources" below). All numbers are
+`Config` defaults (`src/core/config.hpp`).
+
+## Resources
+
+Each plant has one pool of energy, water and nutrients; cells do not move
+resources between each other. Every tick, in this order, a plant earns
+income, is clamped to its storage caps, then pays upkeep. It dies if energy
+or water is 0 or less afterwards.
+
+### Soil: supply and stock
+
+Every tile has two numbers per resource:
+
+- **Supply** (fixed): how much flows into the tile per tick, before the
+  season. It comes from the Perlin terrain (the old static "water level"
+  and "nutrient level") times `water_supply_scale` / `nutrient_supply_scale`
+  (0.05 each). A typical tile gets a few hundredths of a unit per tick.
+- **Stock** (changes): how much the tile holds now. Every tile starts at
+  `soil_initial_level` (100), the level unused land settles at.
+
+Every `soil_update_interval` (8) ticks, in the world update, every tile is
+refilled and then blurred:
+
+1. **Refill**: stock += supply × season multiplier × 8 (the season's
+   `water_mult` / `nutrient_mult`, e.g. no water in Winter). The refill
+   slows as the tile fills: it is at full speed while the stock is at most
+   `soil_refill_falloff_level` (75), falls linearly to nothing at
+   `soil_capacity` (100), and never carries the stock past 100 by itself.
+   There is no hard cap: deposits from dead plants and the blur can push a
+   tile above 100, and then it simply gets no refill until it drops again.
+2. **Blur** (diffusion): each tile moves towards its 4 neighbours,
+   `new = own + 0.2 × Σ(neighbour − own)` (`soil_diffusion`), computed from
+   a snapshot so the order of tiles does not matter. Nothing leaks over the
+   map edge, and occupied tiles diffuse like any other, so a root slowly
+   pulls water in from the tiles around it.
+
+`soil_update_interval = 0` turns the soil step off (no refill, no blur).
+
+### Roots draw from the stock
+
+Every tick, each **enabled** FiberRoot or TapRoot, and the primary cell (water
+only), draws from the stock of its **own tile**:
+
+    draw = rate × min(1, stock / 50)      (never more than the tile holds)
+
+`rate` is the cell's rate in the table above (`fiber_root_water_rate` etc.),
+which is now the most a cell takes per tick, reached while its tile holds
+at least `soil_draw_falloff_level` (50). Below 50 the draw shrinks in
+proportion: a tile at 25 gives half the rate. The draw is removed from the
+tile. The season no longer acts on the draw; it acts on the refill.
+
+A root's draw is therefore not a fixed income: a FiberRoot (1.2 water/tick)
+on a tile that gets 0.05 water/tick empties it in about 50 ticks of full
+draw, then lives on what refills plus what diffuses in from the neighbours.
+
+**No waste at the cap**: a plant never draws more than it can store. If the
+total water its cells would draw is more than its free water storage
+(cap − current, at least 0), every cell's draw is scaled down by the same
+factor so the total fits exactly; the same for nutrients. What a full plant
+does not take stays in the ground.
+
+**Dead plants return water and nutrients**: when a plant dies, its remaining
+water and nutrients (if above 0) are split evenly over the tiles of the cells
+it has when it is removed and added to their stock, with no cap. Energy is
+not returned. A plant with no cells left gives everything to its primary
+tile; shares that would land off the map are lost.
+
+`SENSE_WATER` / `SENSE_NUTRIENTS` read the stock (× 2.55, so 100 reads 255,
+and anything above 100 also reads 255). Fire's `fire_water_threshold` check
+reads the stock too.
+
+### Leaves are shaded by other plants' leaves
+
+Every leaf (SmallLeaf or BigLeaf, switched on or off, of any plant) casts
+**shade points** on the tiles around it: `10 − d` on each tile at Manhattan
+distance `d` (steps along rows and columns, not diagonals): 10 on its own
+tile, 9 one step away, ... 1 nine steps away, nothing from 10 steps on
+(`leaf_shade_radius` = 10). Points from all leaves add up per tile. Small
+and big leaves cast the same.
+
+A leaf's **shade** is the points on its tile minus the points cast there by
+its own plant's leaves (itself included): a plant never shades itself, only
+other plants' leaves count. Its energy is `rate × season light ×
+efficiency`, where the efficiency falls in a straight line with the shade
+and stays between 0 and 1:
+
+| shade (points) | 0 | 5 | 10 | 15 | 20 | 25 | 30 |
+|---|---|---|---|---|---|---|---|
+| SmallLeaf efficiency (full at 0, nothing at 20) | 1.0 | 0.75 | 0.5 | 0.25 | 0 | 0 | 0 |
+| BigLeaf efficiency (full up to 5, nothing at 25) | 1.0 | 1.0 | 0.75 | 0.5 | 0.25 | 0 | 0 |
+
+i.e. `1 − (shade − full) / (zero − full)` clamped to 0..1, with `full` /
+`zero` = `small_leaf_shade_full` / `small_leaf_shade_zero` (0 / 20) and
+`big_leaf_shade_full` / `big_leaf_shade_zero` (5 / 25). For example, one
+foreign leaf 3 steps away gives 7 points: a SmallLeaf keeps 65%, a BigLeaf
+90%. Two foreign leaves next to a SmallLeaf (9 + 9 = 18 points) leave it 10%.
+`leaf_shade_radius = 0` turns shading off.
+
+The points are always current: a leaf that appears or disappears anywhere
+changes the shade of every leaf near it from the next upkeep on.
+
+### Water upkeep depends on exposed sides
+
+A cell's `exposed` count is how many of its 4 neighbouring tiles hold no
+plant cell (any plant's cell counts as cover; tiles off the map count as
+exposed). Its water upkeep is
+
+    maintain_water × (0.75 + 0.25 × exposed)
+
+so 0.75× when surrounded, 1.0× with one open side, up to 1.75× for a lone
+primary with all four open (`water_exposure_base`, `water_exposure_step`).
+Energy and nutrient upkeep do not depend on it. Cell types that used to need
+no water (Primary, FiberRoot, TapRoot, Anther, FireStarter, Haustorium) now
+pay 0.05 water per tick each before this scaling.
+
+### How fresh exposure is
+
+Exposed sides are worked out per cell and remembered. Every plant recomputes
+them in the same tick, every `env_refresh_interval` (16) ticks (the ticks
+whose world tick is a multiple of 16, which are also soil-step ticks), and
+also at the start of the next upkeep after its own cells changed (a cell
+placed, removed or lost). So a plant's own changes count at once, but a
+neighbour that grows a cell next to it, or dies, only shows up in its water
+upkeep at the next refresh tick, up to 15 ticks later. A new plant or a new
+cell is always computed before it first earns or pays anything. Shade has
+no such delay (see above).
+
 
 ## Building
 
@@ -104,11 +233,32 @@ Visual controls:
 - **`,`** (comma) — decrease simulation speed
 - **Space / P** — pause/unpause
 - **N** — advance exactly one tick (while paused)
-- **1** — toggle water overlay
-- **2** — toggle nutrient overlay
+- **1** — water overlay: off → stock → supply → off
+- **2** — nutrient overlay: off → stock → supply → off
+- **5** — light overlay on/off
+- **3** — toggle fire, **4** — toggle plants
 - **M** — toggle brain memory hex dump (selected plant)
 - **F** — toggle fullscreen
 - **Escape** — deselect plant
+
+One resource overlay is shown at a time, under the plants, with a fixed colour
+scale and a legend (bottom left); values past the top of a scale are drawn in
+its top colour:
+
+| Overlay | Shows | Scale |
+|---|---|---|
+| Water / nutrient **stock** | What a tile holds now (roots draw it down, the soil step refills and spreads it) | 0 – 100 units (`soil_capacity`) |
+| Water / nutrient **supply** | The tile's fixed refill rate, before the season multiplier (shown in the legend) | 0 – 0.25 units/tick at the default terrain |
+| **Light** | What a new plant's SmallLeaf would get on the tile: `1 − shade/20` (clamped) × the season's light. Leaf tiles count their own leaf's 10 points too | 0 – the brightest season's light (1.2) |
+
+While an overlay is on, a box above the legend reads out the tile under the
+cursor: coordinates, owner, water and nutrient stock and supply, and the
+tile's shade points with the efficiency a SmallLeaf and a BigLeaf would have
+there.
+The season box shows the light and the water/nutrient *supply* multipliers.
+The selected plant's panel adds its mean leaf light (and how many leaves are
+shaded), its leaves' mean and largest shade points from other plants, and its
+water-upkeep multiplier from open sides.
 
 #### Visual with auto-spawn
 
@@ -176,7 +326,11 @@ Species are the same as in `generate_overview.py` (both use
 seeded sample is clustered and the rest join the species they are closest to.
 
 It also renders bodies to PNG (needs matplotlib): `body` draws one plant's
-layout, cell counts and income and upkeep, plus its growth with `--ticks N`;
+layout, cell counts and this tick's income and upkeep (root draw from the
+current soil under each root, with the tiles' stock and supply listed;
+shaded leaves dimmed and labelled with their light efficiency, and their
+shade points printed; water upkeep by
+exposed sides), plus its growth with `--ticks N`;
 `species --render` draws each species' representative; `probe --render`
 draws how the body changed while it was traced.
 
@@ -225,7 +379,8 @@ See `examples/` for complete working examples:
 |------|----------|
 | `simple_leaf_grower.asm` | Grow three leaves and a root, one per tick, when energy allows |
 | `root_farmer.asm` | Grow an 11-cell root-heavy body outward from the primary |
-| `reproducer.asm` | Build a small body, then launch a seed once per ~1000-tick pass through memory |
+| `reproducer.asm` | The default founder, with no decision logic: root first, then two SmallLeaves and an Anther, one every 25 ticks; wait 100 ticks, launch a seed, wait 50, repeat (a 250-tick cycle). Needs no nutrients |
+| `bigleaf_reproducer.asm` | `reproducer.asm` with one byte changed: its first leaf is a BigLeaf. Lives only where the soil has nutrients |
 | `fire_starter.asm` | Shield one side with Bark, burn plants that come close, seed westward |
 | `single_reproducer.py` | Python script — auto-spawn random plants and watch them evolve |
 
@@ -258,7 +413,7 @@ python tools/generate_overview.py logs/
 python tools/generate_overview.py logs/ --snapshot save.bin --sim-log sim.log --output report/
 ```
 
-Includes a summary table (population, species count and diversity, birth/death/seed rates, lifespans, cell mix), whole-run and replay population graphs, a relatedness heatmap, a species map, a gallery of each species' commonest bodies, water/nutrient maps, and per-species spatial heatmaps, lifespan histograms, body plans and opcode usage. Species are average-linkage clusters on genome byte differences, defined once in `plantbraingrid/species.py` so the overview and `brain_probe species` agree (rank N there is SN here). The cut is chosen per snapshot (`choose_species_cut`): of the cuts just below the dendrogram's top splits that give at most 10 species holding 80%+ of plants (a species being at least 1% of them), it takes the best-separated one, scored by mean silhouette on log shared bytes less a small penalty per species, and calls the population one species if no split separates it. Log shared bytes keep the score meaningful as genomes drift apart over a run, and the penalty stops sub-families that barely improve it from being split off. `--species-threshold` sets a fixed cut in bytes instead. The relatedness heatmap shows every plant, coloured by bytes shared on a log scale from the chance level. With a snapshot, the analysed plants are those alive in it, with their real bodies. Body plans come from the replay: the sim's cell action log (`Simulation.enable_cell_action_log`) records every cell a brain places, removes or toggles, and the outcome, so a plant's plan is every cell it held or attempted at a valid adjacent spot. Plans are grouped into families by Jaccard distance (`--plan-threshold`), which folds plants that are regrowing lost cells, or still extending open-ended spines, into the plan they are building; each family is shown as a consensus body plus a growth timeline of a typical member. Brain usage comes from the replay too: `Brain.enable_coverage` counts which addresses each brain fetches as code, the report plots the share of plants executing each address, and it repeats the relatedness comparison over only the bytes most plants execute (`--exec-threshold`, `--exec-species-cut`), since the unexecuted rest of the genome drifts freely. A cell actions table shows, for placing, removing and toggling cells, how many plants do it and how often it actually changes anything.
+Includes a summary table (population, species count and diversity, birth/death/seed rates, lifespans, cell mix), whole-run and replay population graphs, a relatedness heatmap, a species map, a gallery of each species' commonest bodies, a resources section (water and nutrient supply and current soil stock maps with stock histograms, totals of supply, inflow and a rough root draw, and the light section: maps of shade points and of what a new SmallLeaf and BigLeaf would get, and histograms of the real leaves' efficiency and shade per leaf type), and per-species spatial heatmaps, lifespan histograms, body plans and opcode usage. Species are average-linkage clusters on genome byte differences, defined once in `plantbraingrid/species.py` so the overview and `brain_probe species` agree (rank N there is SN here). The cut is chosen per snapshot (`choose_species_cut`): of the cuts just below the dendrogram's top splits that give at most 10 species holding 80%+ of plants (a species being at least 1% of them), it takes the best-separated one, scored by mean silhouette on log shared bytes less a small penalty per species, and calls the population one species if no split separates it. Log shared bytes keep the score meaningful as genomes drift apart over a run, and the penalty stops sub-families that barely improve it from being split off. `--species-threshold` sets a fixed cut in bytes instead. The relatedness heatmap shows every plant, coloured by bytes shared on a log scale from the chance level. With a snapshot, the analysed plants are those alive in it, with their real bodies. Body plans come from the replay: the sim's cell action log (`Simulation.enable_cell_action_log`) records every cell a brain places, removes or toggles, and the outcome, so a plant's plan is every cell it held or attempted at a valid adjacent spot. Plans are grouped into families by Jaccard distance (`--plan-threshold`), which folds plants that are regrowing lost cells, or still extending open-ended spines, into the plan they are building; each family is shown as a consensus body plus a growth timeline of a typical member. Brain usage comes from the replay too: `Brain.enable_coverage` counts which addresses each brain fetches as code, the report plots the share of plants executing each address, and it repeats the relatedness comparison over only the bytes most plants execute (`--exec-threshold`, `--exec-species-cut`), since the unexecuted rest of the genome drifts freely. A cell actions table shows, for placing, removing and toggling cells, how many plants do it and how often it actually changes anything.
 
 ## Loading Plants into the Simulation
 
@@ -356,6 +511,9 @@ Plants die when:
 - Their **energy** or **water** reaches 0 after a resource tick
 - They reach `max_plant_age` (default 2500 ticks)
 
+A dead plant's remaining water and nutrients go back into the soil of the
+tiles it occupied (see "Resources").
+
 Cells die of old age after `max_cell_age` (default 1000) ticks, and any cells cut off from the primary cell die with whatever cut them off.
 
 Nutrients reaching 0 does not cause death. Make sure newly placed plants have enough energy and water to survive their first few ticks before their leaves and roots begin producing.
@@ -364,9 +522,9 @@ Nutrients reaching 0 does not cause death. Make sure newly placed plants have en
 
 Each tick runs these phases in order; every phase is parallel and results are identical for any thread count (details in `ARCHITECTURE.md`, "Tick pipeline and threading"):
 
-1. World update — season and light, fire spread
+1. World update — season and light, fire spread; every `soil_update_interval` ticks the soil refill and blur
 2. Fire damage — cells whose fire burned out are destroyed (Bark is immune)
-3. Upkeep — primary check, resource income and maintenance, starvation
+3. Upkeep — primary check, exposure refresh when due (all plants in the same tick), leaf income from the shade map, root draw from the soil, maintenance, starvation
 4. Brains — every brain runs and queues actions
 5. Mate selection — for plants that queued a seed launch
 6. Seed creation — toggles, seeds, ageing
@@ -375,7 +533,7 @@ Each tick runs these phases in order; every phase is parallel and results are id
 9. Thorns — damage adjacent enemy cells
 10. Haustoria — steal resources from adjacent enemy plants
 11. Seeds — flight, then germination
-12. Bookkeeping — remove dead plants, auto-spawn, callbacks
+12. Bookkeeping — remove dead plants (returning their water and nutrients to the soil), auto-spawn, callbacks
 
 ## Architecture
 
@@ -426,6 +584,31 @@ cfg.fire_destroy_ticks = 5        # Ticks before fire destroys a cell
 cfg.season_cycle_length = 1600    # Ticks per year (four seasons)
 cfg.max_instructions_per_tick = 500
 ```
+
+Fields of the soil, shading and exposure rules:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `water_supply_scale` | 0.05 | Water supply per tick = Perlin water terrain × this |
+| `nutrient_supply_scale` | 0.05 | Nutrient supply per tick = Perlin nutrient terrain × this |
+| `soil_capacity` | 100 | The refill alone never takes a tile above this; it stops there |
+| `soil_initial_level` | 100 | Stock of every tile in a new world (and in loaded v1/v2 saves) |
+| `soil_refill_falloff_level` | 75 | Refill is at full speed up to this stock, then slows linearly to 0 at `soil_capacity` |
+| `soil_update_interval` | 8 | Ticks between soil steps (refill × interval, then one blur); 0 = off |
+| `soil_diffusion` | 0.2 | Blur strength per neighbour: `new = own + d × Σ(neighbour − own)` |
+| `soil_draw_falloff_level` | 50 | A root draws its full rate from a tile with at least this stock, proportionally less below |
+| `leaf_shade_radius` | 10 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
+| `small_leaf_shade_full` | 0 | A SmallLeaf has full output up to this many shade points (from other plants)... |
+| `small_leaf_shade_zero` | 20 | ...falling linearly to nothing at this many |
+| `big_leaf_shade_full` | 5 | The same for a BigLeaf |
+| `big_leaf_shade_zero` | 25 | |
+| `water_exposure_base` | 0.75 | Water upkeep multiplier of a cell with no open side |
+| `water_exposure_step` | 0.25 | Added to the multiplier per open side |
+| `env_refresh_interval` | 16 | Ticks between exposure recomputations (every plant in the tick whose world tick is a multiple of this; keep it a multiple of `soil_update_interval`) |
+
+The root and primary rates (`fiber_root_water_rate`, `tap_root_water_rate`,
+`primary_water_rate`, `fiber_root_nutrient_rate`, `tap_root_nutrient_rate`)
+are now the most a cell draws per tick from a tile at 50 or more.
 
 From C++:
 
@@ -483,8 +666,8 @@ Each writes one byte to `dst16`.
 
 | Opcode | Mnemonic | Args | Value |
 |--------|----------|------|-------|
-| 0x40 | SENSE_WATER | dst16, dx8, dy8 | Ground water at the offset (0 off the map) |
-| 0x41 | SENSE_NUTRIENTS | dst16, dx8, dy8 | Ground nutrients at the offset |
+| 0x40 | SENSE_WATER | dst16, dx8, dy8 | Soil water stock at the offset (0 off the map) |
+| 0x41 | SENSE_NUTRIENTS | dst16, dx8, dy8 | Soil nutrient stock at the offset |
 | 0x42 | SENSE_LIGHT | dst16 | Current light multiplier × 255 |
 | 0x43 | SENSE_CELL | dst16, dx8, dy8 | Cell type at the offset (any plant's; 0 = empty) |
 | 0x44 | SENSE_FIRE | dst16, dx8, dy8 | 255 if the tile is burning, else 0 |
@@ -529,4 +712,33 @@ sim.save_state("checkpoint.bin")
 sim.load_state("checkpoint.bin")
 ```
 
-Save files are binary (magic `PBGS`, version 2) and hold the complete state: tick, world size and seed, burning tiles, every plant (cells, resources, age, both genomes, brain IP and last register) and every seed. A loaded simulation continues exactly as the original would have. Config is not saved.
+Save files are binary (magic `PBGS`, version 4) and hold the complete state: tick, world size and seed, burning tiles, every plant (cells with their cached shade points and exposed sides, resources, age, both genomes, brain IP and last register, and whether its exposure and own-shade share need recomputing), every seed, and the water and nutrient stock of every tile. A loaded simulation continues exactly as the original would have. Config is not saved; the supply maps are regenerated from the seed and the shade map from the plants' cells.
+
+Version 3 files (written under the earlier nearest-leaf shading rule) load with their soil and exposure; the old shade distance is ignored and every plant recomputes its caches in the first upkeep. Version 1 and 2 files still load, with every tile's stock at `soil_initial_level` and every plant's caches recomputed in the first upkeep, so an old run continues under the new rules from full soil, not from where it was.
+
+## Python API for soil and light
+
+```python
+world = sim.world()
+v = world.view(x, y, w, h)         # dict of NumPy arrays for a rectangle:
+v["water"], v["nutrients"]          #   current stock
+v["water_supply"], v["nutrient_supply"]  # fixed supply per tick, before the season multiplier
+v["shade"]                          #   uint16 shade points (every leaf's, any plant)
+v["light"]                          #   0..1: a new plant's SmallLeaf there (multiply by world.current_light_multiplier())
+world.water_supply_at(x, y), world.nutrient_supply_at(x, y), world.shade_at(x, y)
+world.cell_at(x, y).water_level     # current stock of one tile
+cell.shade                          # PlantCell: shade points from other plants' leaves (as of the last upkeep)
+cell.light_efficiency, cell.exposed_sides
+leaf_shade_efficiency(CellType.BigLeaf, 12)   # efficiency at 12 points with the configured thresholds
+ResourceSystem.current_leaf_shade(plant, world)  # per cell, the shade the next upkeep will charge (-1: not a leaf)
+sim.leaf_table()                    # every living leaf: plant_id, x, y, cell_type, enabled, shade, efficiency
+plant.env_dirty()                   # True if exposure / own shade share will be recomputed before the next upkeep
+world.shade_mismatches()            # 0 when the shade map equals a from-scratch rebuild (debugging)
+ResourceSystem.soil_draw(level, max_rate)   # what one root draws from a tile holding `level`
+```
+
+`shade` and `light` are plain copies of the always-current shade map. On a
+leaf tile the points include that leaf's own 10 (a leaf's own shade, from
+other plants only, is `cell.shade`). The stock and shade change every tick: while a
+`SimRunner` is ticking, read them from its published frames, not
+`world.view()`; only the supply arrays are safe to read then.

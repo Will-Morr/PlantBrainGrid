@@ -235,6 +235,9 @@ def test_fire_destroys_plant_cell():
         genome = make_genome()
         plant = sim.add_plant(pbg.GridCoord(50, 50), genome)
         plant.resources().energy = 10000.0
+        # Water too: the leaf and the primary cost more water than the
+        # primary draws, and a plant at 0 water dies
+        plant.resources().water = 100.0
 
         # Add a leaf
         plant.place_cell(

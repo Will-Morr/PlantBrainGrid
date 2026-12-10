@@ -12,92 +12,210 @@
 #include "core/sim_runner.hpp"
 #include "core/reproduction.hpp"
 #include "core/resources.hpp"
+#include "core/thread_pool.hpp"
+#include <mutex>
+#include <thread>
 
 namespace py = pybind11;
 using namespace pbg;
 
 namespace {
 
+// Threads for the grid copies below. A pool of its own, not a Simulation's:
+// supply_view may be called while a SimRunner is ticking on the
+// simulation's pool, and a ThreadPool runs one loop at a time (the mutex
+// serialises callers from several Python threads).
+ThreadPool& view_pool(std::unique_lock<std::mutex>& lock) {
+    static std::mutex mutex;
+    // Never destroyed: joining worker threads during interpreter shutdown is
+    // not worth the risk
+    static ThreadPool* pool = new ThreadPool(std::max(1u, std::thread::hardware_concurrency()));
+    lock = std::unique_lock<std::mutex>(mutex);
+    return *pool;
+}
+
+// Rows per chunk of a grid copy
+constexpr size_t kViewRowGrain = 8;
+
+struct ViewRect {
+    int32_t x0, y0, x1, y1;
+    py::ssize_t rows() const { return y1 - y0; }
+    py::ssize_t cols() const { return x1 - x0; }
+};
+
+ViewRect clip_rect(const World& world, int32_t x, int32_t y, int32_t w, int32_t h) {
+    ViewRect r;
+    r.x0 = std::clamp(x, 0, static_cast<int32_t>(world.width()));
+    r.y0 = std::clamp(y, 0, static_cast<int32_t>(world.height()));
+    r.x1 = std::clamp(x + std::max(w, 0), r.x0, static_cast<int32_t>(world.width()));
+    r.y1 = std::clamp(y + std::max(h, 0), r.y0, static_cast<int32_t>(world.height()));
+    return r;
+}
+
+// Soil arrays of a rectangle, plus the shade map (raw points and light); with grid != nullptr also
+// plant_id, cell_type and fire_ticks. Parallel over row chunks, no GIL.
+struct GridArrays {
+    uint64_t* plant_id = nullptr;
+    uint8_t* cell_type = nullptr;
+    uint16_t* fire = nullptr;
+    float* water;
+    float* nutrients;
+    float* water_supply;
+    float* nutrient_supply;
+    uint16_t* shade;
+    float* light;
+};
+
+void copy_grid(const World& world, const ViewRect& r, const GridArrays& out) {
+    const size_t cols = static_cast<size_t>(r.cols());
+    const size_t rows = static_cast<size_t>(r.rows());
+    if (rows == 0 || cols == 0) return;
+    const size_t w = world.width();
+    const WorldCell* cells = world.cells_data();
+    const float* wl = world.water_levels();
+    const float* nl = world.nutrient_levels();
+    const float* ws = world.water_supply();
+    const float* ns = world.nutrient_supply();
+    std::unique_lock<std::mutex> lock;
+    ThreadPool& pool = view_pool(lock);
+    pool.parallel_for(rows, kViewRowGrain, [&](size_t begin, size_t end) {
+        for (size_t row = begin; row < end; ++row) {
+            const size_t src = (static_cast<size_t>(r.y0) + row) * w + static_cast<size_t>(r.x0);
+            const size_t dst = row * cols;
+            if (out.plant_id) {
+                for (size_t c = 0; c < cols; ++c) {
+                    const WorldCell& cell = cells[src + c];
+                    out.plant_id[dst + c] = cell.plant_id;
+                    out.cell_type[dst + c] = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
+                    out.fire[dst + c] = cell.fire_ticks;
+                }
+            }
+            std::copy_n(wl + src, cols, out.water + dst);
+            std::copy_n(nl + src, cols, out.nutrients + dst);
+            std::copy_n(ws + src, cols, out.water_supply + dst);
+            std::copy_n(ns + src, cols, out.nutrient_supply + dst);
+        }
+    });
+    world.copy_shade_view(r.x0, r.y0, r.x1, r.y1, 1, out.shade, out.light, &pool);
+}
+
 // Copy a rectangle of the grid into NumPy arrays, one per field, shaped
 // (rows, columns). The rectangle is clipped to the world; "x" and "y" give
 // the clipped origin. cell_type is 0 (Empty) on unoccupied tiles.
 py::dict world_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t h) {
-    const int32_t x0 = std::clamp(x, 0, static_cast<int32_t>(world.width()));
-    const int32_t y0 = std::clamp(y, 0, static_cast<int32_t>(world.height()));
-    const int32_t x1 = std::clamp(x + std::max(w, 0), x0, static_cast<int32_t>(world.width()));
-    const int32_t y1 = std::clamp(y + std::max(h, 0), y0, static_cast<int32_t>(world.height()));
-    const py::ssize_t cols = x1 - x0, rows = y1 - y0;
-
+    const ViewRect r = clip_rect(world, x, y, w, h);
+    const py::ssize_t rows = r.rows(), cols = r.cols();
     py::array_t<uint64_t> plant_id({rows, cols});
     py::array_t<uint8_t> cell_type({rows, cols});
     py::array_t<float> water({rows, cols});
     py::array_t<float> nutrients({rows, cols});
+    py::array_t<float> water_supply({rows, cols});
+    py::array_t<float> nutrient_supply({rows, cols});
+    py::array_t<uint16_t> shade({rows, cols});
+    py::array_t<float> light({rows, cols});
     py::array_t<uint16_t> fire({rows, cols});
-    auto pid = plant_id.mutable_unchecked<2>();
-    auto ct = cell_type.mutable_unchecked<2>();
-    auto wa = water.mutable_unchecked<2>();
-    auto nu = nutrients.mutable_unchecked<2>();
-    auto fi = fire.mutable_unchecked<2>();
+    GridArrays out{plant_id.mutable_data(), cell_type.mutable_data(), fire.mutable_data(),
+                   water.mutable_data(), nutrients.mutable_data(), water_supply.mutable_data(),
+                   nutrient_supply.mutable_data(), shade.mutable_data(), light.mutable_data()};
     {
         py::gil_scoped_release release;
-        for (py::ssize_t r = 0; r < rows; ++r) {
-            for (py::ssize_t c = 0; c < cols; ++c) {
-                const WorldCell& cell = world.cell_at(x0 + static_cast<int32_t>(c),
-                                                      y0 + static_cast<int32_t>(r));
-                pid(r, c) = cell.plant_id;
-                ct(r, c) = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
-                wa(r, c) = cell.water_level;
-                nu(r, c) = cell.nutrient_level;
-                fi(r, c) = cell.fire_ticks;
-            }
-        }
+        copy_grid(world, r, out);
     }
-    py::dict out;
-    out["x"] = x0;
-    out["y"] = y0;
-    out["plant_id"] = plant_id;
-    out["cell_type"] = cell_type;
-    out["water"] = water;
-    out["nutrients"] = nutrients;
-    out["fire_ticks"] = fire;
-    return out;
+    py::dict d;
+    d["x"] = r.x0;
+    d["y"] = r.y0;
+    d["plant_id"] = plant_id;
+    d["cell_type"] = cell_type;
+    d["water"] = water;
+    d["nutrients"] = nutrients;
+    d["water_supply"] = water_supply;
+    d["nutrient_supply"] = nutrient_supply;
+    d["shade"] = shade;
+    d["light"] = light;
+    d["fire_ticks"] = fire;
+    return d;
 }
 
-// Water and nutrients in a rectangle (static terrain: safe to read while a
-// SimRunner is ticking the simulation on another thread).
+// Soil in a rectangle: water and nutrients (current stock), water_supply
+// and nutrient_supply (static per-tick supply before the season multiplier)
+// and the shade map (shade, light). The supply arrays are safe to read while a
+// SimRunner is ticking the simulation on another thread; the stock and shade
+// change every tick and are not.
 py::dict terrain_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t h) {
-    const int32_t x0 = std::clamp(x, 0, static_cast<int32_t>(world.width()));
-    const int32_t y0 = std::clamp(y, 0, static_cast<int32_t>(world.height()));
-    const int32_t x1 = std::clamp(x + std::max(w, 0), x0, static_cast<int32_t>(world.width()));
-    const int32_t y1 = std::clamp(y + std::max(h, 0), y0, static_cast<int32_t>(world.height()));
-    const py::ssize_t cols = x1 - x0, rows = y1 - y0;
+    const ViewRect r = clip_rect(world, x, y, w, h);
+    const py::ssize_t rows = r.rows(), cols = r.cols();
     py::array_t<float> water({rows, cols});
     py::array_t<float> nutrients({rows, cols});
-    auto wa = water.mutable_unchecked<2>();
-    auto nu = nutrients.mutable_unchecked<2>();
+    py::array_t<float> water_supply({rows, cols});
+    py::array_t<float> nutrient_supply({rows, cols});
+    py::array_t<uint16_t> shade({rows, cols});
+    py::array_t<float> light({rows, cols});
+    GridArrays out;
+    out.water = water.mutable_data();
+    out.nutrients = nutrients.mutable_data();
+    out.water_supply = water_supply.mutable_data();
+    out.nutrient_supply = nutrient_supply.mutable_data();
+    out.shade = shade.mutable_data();
+    out.light = light.mutable_data();
     {
         py::gil_scoped_release release;
-        for (py::ssize_t r = 0; r < rows; ++r) {
-            for (py::ssize_t c = 0; c < cols; ++c) {
-                const WorldCell& cell = world.cell_at(x0 + static_cast<int32_t>(c),
-                                                      y0 + static_cast<int32_t>(r));
-                wa(r, c) = cell.water_level;
-                nu(r, c) = cell.nutrient_level;
-            }
-        }
+        copy_grid(world, r, out);
     }
-    py::dict out;
-    out["x"] = x0;
-    out["y"] = y0;
-    out["water"] = water;
-    out["nutrients"] = nutrients;
-    return out;
+    py::dict d;
+    d["x"] = r.x0;
+    d["y"] = r.y0;
+    d["water"] = water;
+    d["nutrients"] = nutrients;
+    d["water_supply"] = water_supply;
+    d["nutrient_supply"] = nutrient_supply;
+    d["shade"] = shade;
+    d["light"] = light;
+    return d;
+}
+
+// The static supply maps of every stride-th tile of a rectangle (clipped to
+// the world), shaped (ceil(h/stride), ceil(w/stride)). Reads nothing that a
+// tick writes, so it is safe while a SimRunner is ticking the simulation.
+py::dict supply_view(const World& world, int32_t x, int32_t y, int32_t w, int32_t h,
+                     int32_t stride) {
+    stride = std::max(1, stride);
+    const ViewRect r = clip_rect(world, x, y, w, h);
+    const py::ssize_t rows = (r.rows() + stride - 1) / stride;
+    const py::ssize_t cols = (r.cols() + stride - 1) / stride;
+    py::array_t<float> water_supply({rows, cols});
+    py::array_t<float> nutrient_supply({rows, cols});
+    float* wo = water_supply.mutable_data();
+    float* no = nutrient_supply.mutable_data();
+    {
+        py::gil_scoped_release release;
+        const float* ws = world.water_supply();
+        const float* ns = world.nutrient_supply();
+        const size_t step = static_cast<size_t>(stride);
+        std::unique_lock<std::mutex> lock;
+        ThreadPool& pool = view_pool(lock);
+        pool.parallel_for(static_cast<size_t>(rows), kViewRowGrain, [&](size_t begin, size_t end) {
+            for (size_t row = begin; row < end; ++row) {
+                const size_t src = world.index(r.x0, r.y0 + static_cast<int32_t>(row) * stride);
+                const size_t dst = row * static_cast<size_t>(cols);
+                for (py::ssize_t c = 0; c < cols; ++c) {
+                    wo[dst + c] = ws[src + c * step];
+                    no[dst + c] = ns[src + c * step];
+                }
+            }
+        });
+    }
+    py::dict d;
+    d["x"] = r.x0;
+    d["y"] = r.y0;
+    d["water_supply"] = water_supply;
+    d["nutrient_supply"] = nutrient_supply;
+    return d;
 }
 
 // A read-only (rows, cols) NumPy view of one of a frame's arrays; the array
 // keeps the frame alive, so no copy is made.
 template <typename T>
-py::array frame_array(const std::shared_ptr<const Frame>& f, const std::vector<T>& v) {
+py::array frame_array(const std::shared_ptr<const Frame>& f, const TileArray<T>& v) {
     auto* keep = new std::shared_ptr<const Frame>(f);
     py::capsule owner(keep, [](void* p) { delete static_cast<std::shared_ptr<const Frame>*>(p); });
     py::array_t<T> arr({static_cast<py::ssize_t>(f->rows), static_cast<py::ssize_t>(f->cols)},
@@ -160,6 +278,20 @@ py::dict trace_dict(const ExecutionTrace& t) {
     return d;
 }
 
+// What World.cell_at returns in Python: one tile, read and written through
+// to the World (the soil stock is not in WorldCell any more). Keeps the
+// World alive.
+struct TileRef {
+    World* world;
+    int32_t x, y;
+    const WorldCell& cell() const { return world->cell_at(x, y); }
+};
+
+TileRef tile_ref(World& world, int32_t x, int32_t y) {
+    world.cell_at(x, y);  // throws IndexError when out of bounds
+    return TileRef{&world, x, y};
+}
+
 py::object plant_snapshot(const PlantSnapshot& s) {
     py::dict d;
     d["id"] = s.id;
@@ -169,11 +301,19 @@ py::object plant_snapshot(const PlantSnapshot& s) {
     d["energy"] = s.resources.energy;
     d["water"] = s.resources.water;
     d["nutrients"] = s.resources.nutrients;
-    py::list cells;
+    py::list cells, cell_light, cell_shade, cell_exposed, cell_water_factor;
     for (const auto& c : s.cells) {
         cells.append(py::make_tuple(static_cast<int>(c.type), c.position.x, c.position.y, c.enabled));
+        cell_light.append(c.is_leaf() ? py::object(py::float_(c.light_efficiency())) : py::object(py::none()));
+        cell_shade.append(c.is_leaf() ? py::object(py::int_(c.shade)) : py::object(py::none()));
+        cell_exposed.append(static_cast<int>(c.exposed_sides));
+        cell_water_factor.append(c.water_exposure_factor());
     }
     d["cells"] = cells;
+    d["cell_light"] = cell_light;
+    d["cell_shade"] = cell_shade;
+    d["cell_exposed"] = cell_exposed;
+    d["cell_water_factor"] = cell_water_factor;
     d["memory"] = py::bytes(reinterpret_cast<const char*>(s.memory.data()), s.memory.size());
     d["ip"] = s.ip;
     d["halted"] = s.halted;
@@ -254,6 +394,22 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("water_min", &Config::water_min)
         .def_readwrite("nutrient_base", &Config::nutrient_base)
         .def_readwrite("nutrient_amplitude", &Config::nutrient_amplitude)
+        .def_readwrite("water_supply_scale", &Config::water_supply_scale)
+        .def_readwrite("nutrient_supply_scale", &Config::nutrient_supply_scale)
+        .def_readwrite("soil_capacity", &Config::soil_capacity)
+        .def_readwrite("soil_refill_falloff_level", &Config::soil_refill_falloff_level)
+        .def_readwrite("soil_initial_level", &Config::soil_initial_level)
+        .def_readwrite("soil_update_interval", &Config::soil_update_interval)
+        .def_readwrite("soil_diffusion", &Config::soil_diffusion)
+        .def_readwrite("soil_draw_falloff_level", &Config::soil_draw_falloff_level)
+        .def_readwrite("leaf_shade_radius", &Config::leaf_shade_radius)
+        .def_readwrite("small_leaf_shade_full", &Config::small_leaf_shade_full)
+        .def_readwrite("small_leaf_shade_zero", &Config::small_leaf_shade_zero)
+        .def_readwrite("big_leaf_shade_full", &Config::big_leaf_shade_full)
+        .def_readwrite("big_leaf_shade_zero", &Config::big_leaf_shade_zero)
+        .def_readwrite("water_exposure_base", &Config::water_exposure_base)
+        .def_readwrite("water_exposure_step", &Config::water_exposure_step)
+        .def_readwrite("env_refresh_interval", &Config::env_refresh_interval)
         .def_readwrite("small_leaf_energy_rate", &Config::small_leaf_energy_rate)
         .def_readwrite("fiber_root_water_rate", &Config::fiber_root_water_rate)
         .def_readwrite("fiber_root_nutrient_rate", &Config::fiber_root_nutrient_rate)
@@ -298,6 +454,11 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("max_plant_age", &Config::max_plant_age);
 
     m.def("get_config", &get_config, py::return_value_policy::reference);
+    m.def("leaf_shade_efficiency", &leaf_shade_efficiency, py::arg("cell_type"), py::arg("shade"),
+          "Light efficiency (0..1) of a leaf of this type at `shade` points of other "
+          "plants' shade, with the configured thresholds; 1 for other cell types and "
+          "while leaf_shade_radius is 0");
+    m.attr("MAX_SHADE_RADIUS") = kMaxShadeRadius;
     m.def("prune_checkpoints", &prune_checkpoints, py::arg("directory"),
           py::arg("keep_recent") = kCheckpointKeepRecent,
           py::arg("keep_every") = kCheckpointKeepEvery,
@@ -307,15 +468,25 @@ PYBIND11_MODULE(_plantbraingrid, m) {
     // Brains place cells at most this many tiles from the primary on each axis
     m.attr("MAX_CELL_OFFSET") = 31;
 
-    // WorldCell
-    py::class_<WorldCell>(m, "WorldCell")
-        .def_readwrite("water_level", &WorldCell::water_level)
-        .def_readwrite("nutrient_level", &WorldCell::nutrient_level)
-        .def_readonly("fire_ticks", &WorldCell::fire_ticks)
-        .def_readonly("plant_id", &WorldCell::plant_id)
-        .def_readonly("cell_type", &WorldCell::cell_type)
-        .def("is_on_fire", &WorldCell::is_on_fire)
-        .def("is_occupied", &WorldCell::is_occupied);
+    // WorldCell: a live view of one tile (see TileRef)
+    py::class_<TileRef>(m, "WorldCell",
+                        "One tile of a World, as returned by World.cell_at. Reads and "
+                        "writes go to the World, so it always shows the current state.")
+        .def_property("water_level",
+                      [](const TileRef& t) { return t.world->water_level(t.x, t.y); },
+                      [](TileRef& t, float v) { t.world->water_level(t.x, t.y) = v; },
+                      "Water currently stored in the tile (soil stock)")
+        .def_property("nutrient_level",
+                      [](const TileRef& t) { return t.world->nutrient_level(t.x, t.y); },
+                      [](TileRef& t, float v) { t.world->nutrient_level(t.x, t.y) = v; },
+                      "Nutrients currently stored in the tile (soil stock)")
+        .def_property_readonly("fire_ticks", [](const TileRef& t) { return t.cell().fire_ticks; })
+        .def_property_readonly("plant_id", [](const TileRef& t) { return t.cell().plant_id; })
+        .def_property_readonly("cell_type", [](const TileRef& t) { return t.cell().cell_type; })
+        .def_property_readonly("x", [](const TileRef& t) { return t.x; })
+        .def_property_readonly("y", [](const TileRef& t) { return t.y; })
+        .def("is_on_fire", [](const TileRef& t) { return t.cell().is_on_fire(); })
+        .def("is_occupied", [](const TileRef& t) { return t.cell().is_occupied(); });
 
     // World
     py::class_<World>(m, "World")
@@ -326,23 +497,65 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("tick", &World::tick)
         .def("in_bounds", py::overload_cast<int32_t, int32_t>(&World::in_bounds, py::const_))
         .def("in_bounds", py::overload_cast<const GridCoord&>(&World::in_bounds, py::const_))
-        .def("cell_at", py::overload_cast<int32_t, int32_t>(&World::cell_at),
-             py::return_value_policy::reference)
-        .def("cell_at", py::overload_cast<const GridCoord&>(&World::cell_at),
-             py::return_value_policy::reference)
+        .def("cell_at", [](World& w, int32_t x, int32_t y) { return tile_ref(w, x, y); },
+             py::arg("x"), py::arg("y"), py::keep_alive<0, 1>())
+        .def("cell_at", [](World& w, const GridCoord& c) { return tile_ref(w, c.x, c.y); },
+             py::arg("coord"), py::keep_alive<0, 1>())
+        .def("water_level_at", [](const World& w, int32_t x, int32_t y) { return w.water_level(x, y); },
+             py::arg("x"), py::arg("y"), "Water stock of a tile")
+        .def("nutrient_level_at", [](const World& w, int32_t x, int32_t y) { return w.nutrient_level(x, y); },
+             py::arg("x"), py::arg("y"), "Nutrient stock of a tile")
+        .def("set_water_level", [](World& w, int32_t x, int32_t y, float v) { w.water_level(x, y) = v; },
+             py::arg("x"), py::arg("y"), py::arg("value"), "Set the water stock of a tile")
+        .def("set_nutrient_level", [](World& w, int32_t x, int32_t y, float v) { w.nutrient_level(x, y) = v; },
+             py::arg("x"), py::arg("y"), py::arg("value"), "Set the nutrient stock of a tile")
         .def("view", &world_view, py::arg("x"), py::arg("y"), py::arg("w"), py::arg("h"),
              "Copy a rectangle of the grid into NumPy arrays (dict of plant_id, "
-             "cell_type, water, nutrients, fire_ticks, plus the clipped origin x, y)")
+             "cell_type, water, nutrients (current soil stock), water_supply, "
+             "nutrient_supply (per-tick supply before the season multiplier), "
+             "shade (uint16 shade points: every leaf's, of any plant), light "
+             "(0..1 before the season multiplier: what a new SmallLeaf of a new "
+             "plant would get at that shade), fire_ticks, plus the clipped "
+             "origin x, y)")
         .def("terrain_view", &terrain_view, py::arg("x"), py::arg("y"), py::arg("w"), py::arg("h"),
-             "Water and nutrients in a rectangle as NumPy arrays. Terrain never "
-             "changes, so this is safe while a SimRunner is running.")
+             "Soil in a rectangle as NumPy arrays: water and nutrients (current "
+             "stock), water_supply, nutrient_supply (static per-tick supply), "
+             "shade and light (as in view). Not safe while a SimRunner is running "
+             "(the stock and shade change every tick): use supply_view and the "
+             "runner's frame layers instead.")
+        .def("supply_view", &supply_view, py::arg("x"), py::arg("y"), py::arg("w"),
+             py::arg("h"), py::arg("stride") = 1,
+             "Static supply maps (water_supply, nutrient_supply: per tick, before the "
+             "season multiplier) of every stride-th tile of a rectangle. Safe to call "
+             "while a SimRunner is running.")
+        .def("water_supply_at", &World::water_supply_at, py::arg("x"), py::arg("y"),
+             "Per-tick water supply of a tile, before the season multiplier")
+        .def("nutrient_supply_at", &World::nutrient_supply_at, py::arg("x"), py::arg("y"),
+             "Per-tick nutrient supply of a tile, before the season multiplier")
+        .def("soil_step_due", &World::soil_step_due)
+        .def("step_soil", [](World& w) { w.step_soil(nullptr); },
+             "Run one soil step (inflow slowed as tiles fill, then diffusion) now, on this thread")
+        .def("shade_at", &World::shade_at, py::arg("x"), py::arg("y"),
+             "Shade points on a tile (every leaf's within leaf_shade_radius, any plant)")
+        .def("shade_radius", &World::shade_radius,
+             "Radius the shade map was built with (the effective leaf_shade_radius)")
+        .def("shade_mismatches", [](const World& w) {
+                 py::gil_scoped_release release;
+                 std::unique_lock<std::mutex> lock;
+                 return w.shade_mismatches(&view_pool(lock)); },
+             "Tiles where the shade map differs from a from-scratch rebuild (0 = exact)")
+        .def("rebuild_shade", [](World& w) {
+                 py::gil_scoped_release release;
+                 std::unique_lock<std::mutex> lock;
+                 w.rebuild_shade(&view_pool(lock)); },
+             "Recompute the shade map from the grid with the configured radius")
         .def("current_light_multiplier", &World::current_light_multiplier)
         .def("current_water_multiplier", &World::current_water_multiplier)
         .def("current_nutrient_multiplier", &World::current_nutrient_multiplier)
         .def("current_season_index", &World::current_season_index)
         .def("ignite", &World::ignite)
         .def("advance_tick", &World::advance_tick)
-        .def("regenerate_terrain", &World::regenerate_terrain);
+        .def("regenerate_terrain", [](World& w) { w.regenerate_terrain(nullptr); });
 
     // Resources
     py::class_<Resources>(m, "Resources")
@@ -358,6 +571,18 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readonly("position", &PlantCell::position)
         .def_readonly("enabled", &PlantCell::enabled)
         .def_readonly("plant_id", &PlantCell::plant_id)
+        .def_readonly("shade", &PlantCell::shade,
+                      "Leaves: shade points on the tile from other plants' leaves (the "
+                      "shade map minus this plant's own leaves' points), as of the last "
+                      "upkeep or refresh_environment; 0 on other cells and on a leaf "
+                      "placed since.")
+        .def_property_readonly("light_efficiency", &PlantCell::light_efficiency,
+                               "Fraction of full leaf output at the cached shade (1 on "
+                               "cells that are not leaves)")
+        .def_readonly("exposed_sides", &PlantCell::exposed_sides,
+                      "Cached count of neighbouring tiles (of 4) holding no plant cell; "
+                      "off the map counts. Water upkeep x (water_exposure_base + "
+                      "water_exposure_step * exposed_sides).")
         .def("is_anther", &PlantCell::is_anther)
         .def("is_leaf", &PlantCell::is_leaf);
 
@@ -412,6 +637,10 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("place_cell", &Plant::place_cell)
         .def("remove_cell", &Plant::remove_cell)
         .def("toggle_cell", &Plant::toggle_cell)
+        .def("env_dirty", &Plant::env_dirty,
+             "True when the cell list changed since the cells' exposure and the "
+             "plant's own shade share were last computed (refreshed before the next "
+             "resource tick)")
         .def("kill", &Plant::kill);
 
     // Seed
@@ -466,6 +695,54 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("advance_tick", &Simulation::advance_tick, py::call_guard<py::gil_scoped_release>())
         .def("run", &Simulation::run, py::call_guard<py::gil_scoped_release>())
         .def("plant_count", [](const Simulation& sim) { return sim.plants().size(); })
+        .def("leaf_table", [](const Simulation& sim) {
+            // Every living plant's leaves with their cached shade (as charged
+            // in the last upkeep), as NumPy arrays
+            size_t n = 0;
+            for (const Plant& p : sim.plants()) {
+                if (!p.is_alive()) continue;
+                for (const PlantCell& c : p.cells()) n += c.is_leaf() ? 1 : 0;
+            }
+            const std::vector<py::ssize_t> shape{static_cast<py::ssize_t>(n)};
+            py::array_t<uint64_t> plant_id(shape);
+            py::array_t<int32_t> x(shape), y(shape);
+            py::array_t<uint8_t> cell_type(shape), enabled(shape);
+            py::array_t<uint16_t> shade(shape);
+            py::array_t<float> efficiency(shape);
+            uint64_t* o_id = plant_id.mutable_data();
+            int32_t* o_x = x.mutable_data();
+            int32_t* o_y = y.mutable_data();
+            uint8_t* o_type = cell_type.mutable_data();
+            uint8_t* o_on = enabled.mutable_data();
+            uint16_t* o_shade = shade.mutable_data();
+            float* o_eff = efficiency.mutable_data();
+            size_t k = 0;
+            for (const Plant& p : sim.plants()) {
+                if (!p.is_alive()) continue;
+                for (const PlantCell& c : p.cells()) {
+                    if (!c.is_leaf()) continue;
+                    o_id[k] = p.id();
+                    o_x[k] = c.position.x;
+                    o_y[k] = c.position.y;
+                    o_type[k] = static_cast<uint8_t>(c.type);
+                    o_on[k] = c.enabled ? 1 : 0;
+                    o_shade[k] = c.shade;
+                    o_eff[k] = c.light_efficiency();
+                    ++k;
+                }
+            }
+            py::dict d;
+            d["plant_id"] = plant_id;
+            d["x"] = x;
+            d["y"] = y;
+            d["cell_type"] = cell_type;
+            d["enabled"] = enabled;
+            d["shade"] = shade;
+            d["efficiency"] = efficiency;
+            return d;
+        }, "Every living plant's leaves (dict of NumPy arrays plant_id, x, y, cell_type, "
+           "enabled, shade = cached shade points from other plants, efficiency = "
+           "light efficiency at that shade). Not while a SimRunner is running.")
         .def("seed_count", [](const Simulation& sim) { return sim.seeds().size(); })
         .def("plants_in_rect",
              [](const Simulation& sim, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
@@ -597,16 +874,59 @@ PYBIND11_MODULE(_plantbraingrid, m) {
             return frame_array<uint8_t>(f, f->cell_type); })
         .def_property_readonly("fire_ticks", [](const std::shared_ptr<Frame>& f) {
             return frame_array<uint16_t>(f, f->fire_ticks); })
+        .def_property_readonly("water", [](const std::shared_ptr<Frame>& f) -> py::object {
+            if (!(f->layers & kFrameWater)) return py::none();
+            return frame_array<float>(f, f->water); },
+            "Soil water stock of the frame's tiles, or None unless requested with "
+            "SimRunner.set_layers(water=True)")
+        .def_property_readonly("nutrients", [](const std::shared_ptr<Frame>& f) -> py::object {
+            if (!(f->layers & kFrameNutrients)) return py::none();
+            return frame_array<float>(f, f->nutrients); },
+            "Soil nutrient stock, or None unless requested (set_layers(nutrients=True))")
+        .def_property_readonly("light", [](const std::shared_ptr<Frame>& f) -> py::object {
+            if (!(f->layers & kFrameLight)) return py::none();
+            return frame_array<float>(f, f->light); },
+            "Light map: what a new SmallLeaf of a new plant would get, 0..1 before the "
+            "season multiplier (see World.view), or None unless requested "
+            "(set_layers(light=True))")
+        .def_property_readonly("shade", [](const std::shared_ptr<Frame>& f) -> py::object {
+            if (!(f->layers & kFrameLight)) return py::none();
+            return frame_array<uint16_t>(f, f->shade); },
+            "Shade points per tile (see World.view), or None unless requested "
+            "(set_layers(light=True))")
+        .def_property_readonly("probe", [](const Frame& f) -> py::object {
+            if (!f.probe.valid) return py::none();
+            const TileProbe& p = f.probe;
+            py::dict d;
+            d["x"] = p.x;
+            d["y"] = p.y;
+            d["plant_id"] = p.plant_id;
+            d["cell_type"] = p.cell_type;
+            d["water"] = p.water;
+            d["nutrients"] = p.nutrients;
+            d["water_supply"] = p.water_supply;
+            d["nutrient_supply"] = p.nutrient_supply;
+            d["shade"] = p.shade;
+            d["light"] = p.light;
+            d["big_leaf_light"] = p.big_leaf_light;
+            return std::move(d); },
+            "Soil and shade of the tile set with SimRunner.set_probe (x, y, plant_id, "
+            "cell_type, water, nutrients, water_supply, nutrient_supply, shade (points), "
+            "light (SmallLeaf efficiency there), big_leaf_light), or None")
         .def_property_readonly("selected", [](const Frame& f) -> py::object {
             return f.selected ? plant_snapshot(*f.selected) : py::none(); },
             "Dict describing the selected plant (id, alive, primary, age, energy, water, "
-            "nutrients, cells [(type, x, y, enabled)], memory, ip, halted, trace "
+            "nutrients, cells [(type, x, y, enabled)], per cell: cell_light (leaf "
+            "efficiency 0..1, None on other cells), cell_shade (leaf shade points from "
+            "other plants, None on other cells), cell_exposed (open sides) and "
+            "cell_water_factor (water upkeep multiplier); memory, ip, halted, trace "
             "[(ip, opcode)]), or None");
 
     // SimRunner: ticks a Simulation on its own C++ thread
     py::class_<SimRunner>(m, "SimRunner",
         "Runs a Simulation on its own thread, with no GIL. While it is started, "
-        "read the simulation only through latest_frame() (and World.terrain_view).")
+        "read the simulation only through latest_frame() (and World.supply_view: "
+        "soil stock and light change every tick; ask for them with set_layers).")
         .def(py::init<Simulation&>(), py::keep_alive<1, 2>())
         .def("start", &SimRunner::start)
         .def("stop", &SimRunner::stop, py::call_guard<py::gil_scoped_release>())
@@ -619,6 +939,14 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("set_viewport", &SimRunner::set_viewport, py::arg("x"), py::arg("y"),
              py::arg("width"), py::arg("height"), py::arg("stride") = 1)
         .def("set_selected", &SimRunner::set_selected)
+        .def("set_layers", [](SimRunner& r, bool water, bool nutrients, bool light) {
+                 r.set_layers((water ? kFrameWater : 0u) | (nutrients ? kFrameNutrients : 0u) |
+                              (light ? kFrameLight : 0u)); },
+             py::arg("water") = false, py::arg("nutrients") = false, py::arg("light") = false,
+             "Choose the optional layers (Frame.water, .nutrients, .light) copied into "
+             "every frame; each costs the sim thread a parallel copy per frame while on")
+        .def("set_probe", &SimRunner::set_probe, py::arg("x"), py::arg("y"),
+             "Report tile (x, y)'s soil and shade in every frame (Frame.probe); -1 = off")
         .def("set_autosave", &SimRunner::set_autosave)
         .def("latest_frame", [](SimRunner& r) {
             return std::const_pointer_cast<Frame>(r.latest_frame()); })
@@ -627,7 +955,16 @@ PYBIND11_MODULE(_plantbraingrid, m) {
 
     // ResourceSystem (static methods)
     py::class_<ResourceSystem>(m, "ResourceSystem")
-        .def_static("process_tick", &ResourceSystem::process_tick)
+        .def_static("process_tick", &ResourceSystem::process_tick, py::arg("plant"), py::arg("world"),
+                    py::arg("refresh_due") = false)
+        .def_static("refresh_environment", &ResourceSystem::refresh_environment,
+                    py::arg("plant"), py::arg("world"))
+        .def_static("current_leaf_shade", &ResourceSystem::current_leaf_shade,
+                    py::arg("plant"), py::arg("world"),
+                    "Per cell, the shade points the next upkeep would charge a leaf (shade "
+                    "map minus the plant's own leaves' points, computed now); -1 on "
+                    "cells that are not leaves. Changes nothing.")
+        .def_static("soil_draw", &ResourceSystem::soil_draw, py::arg("level"), py::arg("max_rate"))
         .def_static("calculate_leaf_energy", &ResourceSystem::calculate_leaf_energy)
         .def_static("calculate_root_water", &ResourceSystem::calculate_root_water)
         .def_static("calculate_root_nutrients", &ResourceSystem::calculate_root_nutrients)

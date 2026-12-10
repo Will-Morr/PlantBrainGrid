@@ -37,6 +37,29 @@ struct Config {
     float nutrient_base = 0.0f;
     float nutrient_amplitude = 3.0f;
 
+    // Soil. The Perlin terrain above gives each tile a static supply rate
+    // (terrain value * *_supply_scale, units per tick); World::water_level /
+    // nutrient_level are the stock currently in the tile (>= 0, no upper
+    // bound). Every soil_update_interval ticks each tile gains
+    //   min(supply * season multiplier * interval * factor,
+    //       max(0, soil_capacity - level)),
+    // factor = 1 up to soil_refill_falloff_level, falling linearly to 0 at
+    // soil_capacity (0 above), and then diffuses once with its 4 neighbours
+    // (soil_diffusion per neighbour). Inflow alone never fills a tile past
+    // soil_capacity; deposits from dead plants and diffusion may. 0 disables
+    // the soil step (no inflow, no diffusion). Supply scales 0.05 (owner's
+    // decision, halved from 0.1).
+    float water_supply_scale = 0.05f;
+    float nutrient_supply_scale = 0.05f;
+    float soil_capacity = 100.0f;
+    float soil_refill_falloff_level = 75.0f;
+    float soil_initial_level = 100.0f;
+    uint32_t soil_update_interval = 8;
+    float soil_diffusion = 0.2f;
+    // A root draws its full rate from a tile holding at least this much and
+    // proportionally less below it.
+    float soil_draw_falloff_level = 50.0f;
+
     // Plants
     uint16_t brain_size = 1024;
     uint8_t vision_radius = 16;
@@ -46,16 +69,22 @@ struct Config {
     float oob_memory_penalty = 0.5f;
     float instruction_limit_penalty = 5.0f;
 
-    // Resources (income rates)
-    // SmallLeaf at 0.75 (was 1.0) keeps energy scarce enough that BigLeaf's
-    // 5x output pays: with 1.0 SmallLeaf plants out-competed BigLeaf everywhere,
-    // at 0.5 BigLeaf took most of the map. At 0.75 BigLeaf + FiberRoot holds
-    // the nutrient patches and SmallLeaf + TapRoot the bare soil (13 mixed
-    // founder bodies, 350x350 seed 64, both present through 500k ticks).
-    float small_leaf_energy_rate = 0.75f;
+    // Resources (income rates). Root and primary water/nutrient rates are
+    // the most a cell draws from its own tile per tick, reached when the tile
+    // holds at least soil_draw_falloff_level; the season acts on the soil's
+    // inflow, not on the draw.
+    // SmallLeaf at 1.5 (1.25 before; 0.75 before that) so that SmallLeaf and
+    // BigLeaf both stay viable: the default founder (examples/reproducer.asm,
+    // two SmallLeaves) holds the land with no nutrient supply, BigLeaf plants
+    // the nutrient patches. Every tile starts with 100 nutrients, so BigLeaf
+    // mutants (or bigleaf_reproducer founders) first spread over the whole
+    // map, nutrient-free land included, and only retreat once its starting
+    // stock is used up (~20-30k ticks); the SmallLeaf lineage must outlast
+    // that in BigLeaf shade. On 350x350 maps with 40 founders: at 0.75 and
+    // 1.0 it all but died out and the nutrient-free land stayed empty; at
+    // 1.25 it came back on 6 of 7 world seeds; at 1.5 on all 8 tried.
+    float small_leaf_energy_rate = 1.5f;
     float big_leaf_energy_rate = 5.0f;
-    float big_leaf_water_cost = 2.0f;
-    float big_leaf_nutrient_cost = 1.5f;
     float primary_water_rate = 0.2f;       // small water draw from primary cell
     float fiber_root_water_rate = 1.2f;
     float fiber_root_nutrient_rate = 2.5f;
@@ -65,22 +94,54 @@ struct Config {
     // about 35-40% of a default map; two tap roots need ~0.15 (~42%).
     float tap_root_nutrient_rate = 0.12f;
 
-    // Cell costs (build and maintenance per cell type)
+    // Leaf shading. Every leaf (SmallLeaf or BigLeaf, enabled or not, any
+    // plant) adds leaf_shade_radius - d "shade points" to every tile at
+    // Manhattan distance d < leaf_shade_radius (10 on its own tile, 9 one
+    // tile away, ... 1 at 9 tiles); points from all leaves add up. A leaf's
+    // shade is the points on its tile minus those cast there by its own
+    // plant's leaves (itself included): a plant never shades itself. Its
+    // energy is rate * season light * efficiency, where efficiency falls
+    // linearly from 1 at <leaf>_shade_full points to 0 at <leaf>_shade_zero
+    // points (clamped to 0..1). 0 disables shading; values above 40 act as 40
+    // (the per-tile sum must fit 16 bits).
+    uint32_t leaf_shade_radius = 10;
+    float small_leaf_shade_full = 0.0f;
+    float small_leaf_shade_zero = 20.0f;
+    float big_leaf_shade_full = 5.0f;
+    float big_leaf_shade_zero = 25.0f;
+
+    // Water upkeep by exposure: a cell's water maintenance is maintain_water *
+    // (water_exposure_base + water_exposure_step * exposed), where exposed is
+    // the number of its 4 neighbouring tiles holding no plant cell (tiles off
+    // the map count as exposed).
+    float water_exposure_base = 0.75f;
+    float water_exposure_step = 0.25f;
+
+    // Exposed sides are cached per cell and recomputed by every plant in
+    // the same tick, the one whose world tick is a multiple of
+    // env_refresh_interval (the world tick the soil step uses), and on the
+    // next upkeep after the plant's cell list changed. Values below 1 act as
+    // 1. Keep it a multiple of soil_update_interval, so the refresh tick is
+    // always also a soil-step tick and the periodic work peaks together.
+    uint32_t env_refresh_interval = 16;
+
+    // Cell costs (build and maintenance per cell type). Water maintenance is
+    // scaled by the cell's exposed sides (see water_exposure_base).
     //                                    build                  maintain
     //                              energy  water  nutrients  energy  water  nutrients
-    CellCosts primary_costs         = { 10,  0,   0,   0.1,   0,    0   };
+    CellCosts primary_costs         = { 10,  0,   0,   0.1,   0.05, 0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
     CellCosts big_leaf_costs        = { 25,  0,   10,  0,     0.2,  0.3 };  // water 0.2 (was 0.4)
-    CellCosts fiber_root_costs      = { 8,   0,   0,   0.2,   0,    0   };
-    CellCosts tap_root_costs        = { 12,  0,   0,   0.1,   0,    0   };
-    CellCosts anther_costs          = { 10,  0,   0,   0.2,   0,    0   };
-    CellCosts bark_costs            = { 0,   1,   1,   0,     0.01, 0.01};
+    CellCosts fiber_root_costs      = { 8,   0,   0,   0.2,   0.05, 0   };
+    CellCosts tap_root_costs        = { 12,  0,   0,   0.1,   0.05, 0   };
+    CellCosts anther_costs          = { 10,  0,   0,   0.2,   0.05, 0   };
+    CellCosts bark_costs            = { 0,   1,   0,   0,     0.01, 0   };  // no nutrients
     CellCosts thorn_costs           = { 5,   0,   0,   0,     0.01, 0.05};
-    CellCosts fire_starter_costs    = { 30,  0,   0,   0,     0,    0   };
+    CellCosts fire_starter_costs    = { 30,  0,   0,   0,     0.05, 0   };
     CellCosts store_energy_costs   = { 10,  0,   0,   0,     0.02, 0   };
     CellCosts store_water_costs    = { 10,  0,   0,   0,     0.02, 0   };
     CellCosts store_nutrients_costs= { 10,  0,   0,   0,     0.02, 0   };
-    CellCosts haustorium_costs     = { 10,  0,   0,   0.1,  0,    0   };
+    CellCosts haustorium_costs     = { 10,  0,   0,   0.1,  0.05, 0   };
 
     // Resource storage caps
     float base_resource_cap = 300.0f;         // Base max for each resource

@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "core/world.hpp"
+#include "core/config.hpp"
 
 using namespace pbg;
 using Catch::Matchers::WithinAbs;
@@ -19,8 +20,8 @@ TEST_CASE("World construction", "[world]") {
         for (int32_t y = 0; y < 50; ++y) {
             for (int32_t x = 0; x < 50; ++x) {
                 const WorldCell& cell = world.cell_at(x, y);
-                REQUIRE(cell.water_level >= 0.0f);
-                REQUIRE(cell.nutrient_level >= 0.0f);
+                REQUIRE(world.water_level(x, y) >= 0.0f);
+                REQUIRE(world.nutrient_level(x, y) >= 0.0f);
                 REQUIRE(cell.fire_ticks == 0);
                 REQUIRE_FALSE(cell.is_occupied());
             }
@@ -60,8 +61,8 @@ TEST_CASE("World terrain generation", "[world]") {
 
         for (int32_t y = 0; y < 100; y += 10) {
             for (int32_t x = 0; x < 100; x += 10) {
-                REQUIRE(w1.cell_at(x, y).water_level == w2.cell_at(x, y).water_level);
-                REQUIRE(w1.cell_at(x, y).nutrient_level == w2.cell_at(x, y).nutrient_level);
+                REQUIRE(w1.water_supply_at(x, y) == w2.water_supply_at(x, y));
+                REQUIRE(w1.nutrient_supply_at(x, y) == w2.nutrient_supply_at(x, y));
             }
         }
     }
@@ -73,7 +74,7 @@ TEST_CASE("World terrain generation", "[world]") {
         int differences = 0;
         for (int32_t y = 0; y < 100; y += 5) {
             for (int32_t x = 0; x < 100; x += 5) {
-                if (w1.cell_at(x, y).water_level != w2.cell_at(x, y).water_level) {
+                if (w1.water_supply_at(x, y) != w2.water_supply_at(x, y)) {
                     ++differences;
                 }
             }
@@ -92,17 +93,18 @@ TEST_CASE("World terrain generation", "[world]") {
 
         for (int32_t y = 0; y < kSize; ++y) {
             for (int32_t x = 0; x < kSize; ++x) {
-                const WorldCell& cell = world.cell_at(x, y);
-                min_water = std::min(min_water, cell.water_level);
-                max_water = std::max(max_water, cell.water_level);
-                min_nutrient = std::min(min_nutrient, cell.nutrient_level);
-                max_nutrient = std::max(max_nutrient, cell.nutrient_level);
+                min_water = std::min(min_water, world.water_supply_at(x, y));
+                max_water = std::max(max_water, world.water_supply_at(x, y));
+                min_nutrient = std::min(min_nutrient, world.nutrient_supply_at(x, y));
+                max_nutrient = std::max(max_nutrient, world.nutrient_supply_at(x, y));
             }
         }
 
-        // water = base + amplitude * perlin[-1,1], rescaled below water_min
-        REQUIRE(max_water - min_water > 1.5f);
-        REQUIRE(max_nutrient - min_nutrient > 1.0f);
+        // supply = scale * (base + amplitude * perlin[-1,1]), water rescaled
+        // below water_min
+        const auto& cfg = get_config();
+        REQUIRE(max_water - min_water > 1.5f * cfg.water_supply_scale);
+        REQUIRE(max_nutrient - min_nutrient > 1.0f * cfg.nutrient_supply_scale);
     }
 
     SECTION("Water below water_min is rescaled so the driest tile is dry") {
@@ -110,7 +112,7 @@ TEST_CASE("World terrain generation", "[world]") {
         float min_water = 1e9f;
         for (int32_t y = 0; y < 100; ++y)
             for (int32_t x = 0; x < 100; ++x)
-                min_water = std::min(min_water, world.cell_at(x, y).water_level);
+                min_water = std::min(min_water, world.water_supply_at(x, y));
         REQUIRE(min_water == 0.0f);
     }
 
@@ -118,18 +120,20 @@ TEST_CASE("World terrain generation", "[world]") {
         World world(50, 50, 999);
 
         // Store original values
-        float orig_water = world.cell_at(25, 25).water_level;
-        float orig_nutrient = world.cell_at(25, 25).nutrient_level;
+        float orig_supply = world.water_supply_at(25, 25);
+        float orig_water = world.water_level(25, 25);
+        float orig_nutrient = world.nutrient_level(25, 25);
 
         // Modify cell
-        world.cell_at(25, 25).water_level = 999.0f;
-        REQUIRE(world.cell_at(25, 25).water_level == 999.0f);
+        world.water_level(25, 25) = 3.0f;
+        world.nutrient_level(25, 25) = 4.0f;
 
         // Regenerate
         world.regenerate_terrain();
 
-        REQUIRE(world.cell_at(25, 25).water_level == orig_water);
-        REQUIRE(world.cell_at(25, 25).nutrient_level == orig_nutrient);
+        REQUIRE(world.water_supply_at(25, 25) == orig_supply);
+        REQUIRE(world.water_level(25, 25) == orig_water);
+        REQUIRE(world.nutrient_level(25, 25) == orig_nutrient);
     }
 }
 
@@ -196,7 +200,7 @@ TEST_CASE("World fire system", "[world]") {
 
     SECTION("ignite starts fire") {
         GridCoord pos{10, 10};
-        world.cell_at(pos).water_level = 0.0f;  // Ensure it can ignite
+        world.water_level(pos) = 0.0f;  // Ensure it can ignite
         world.cell_at(pos).plant_id = 1;
         world.cell_at(pos).cell_type = CellType::SmallLeaf;
 
@@ -208,7 +212,7 @@ TEST_CASE("World fire system", "[world]") {
 
     SECTION("wet cells don't ignite") {
         GridCoord pos{10, 10};
-        world.cell_at(pos).water_level = 150.0f;  // Above threshold
+        world.water_level(pos) = 150.0f;  // Above threshold
         world.cell_at(pos).plant_id = 1;
         world.cell_at(pos).cell_type = CellType::SmallLeaf;
 
@@ -218,7 +222,7 @@ TEST_CASE("World fire system", "[world]") {
 
     SECTION("fire decrements each tick") {
         GridCoord pos{10, 10};
-        world.cell_at(pos).water_level = 0.0f;
+        world.water_level(pos) = 0.0f;
         world.cell_at(pos).plant_id = 1;
         world.cell_at(pos).cell_type = CellType::SmallLeaf;
         world.ignite(pos);
@@ -240,9 +244,9 @@ TEST_CASE("World fire system", "[world]") {
         world.cell_at(left).plant_id = 1;   world.cell_at(left).cell_type = CellType::SmallLeaf;
 
         // Ensure center and neighbors can burn
-        world.cell_at(center).water_level = 0.0f;
-        world.cell_at(right).water_level = 0.0f;
-        world.cell_at(left).water_level = 0.0f;
+        world.water_level(center) = 0.0f;
+        world.water_level(right) = 0.0f;
+        world.water_level(left) = 0.0f;
 
         world.ignite(center);
 
@@ -265,8 +269,8 @@ TEST_CASE("World fire system", "[world]") {
         // center has an occupant so it can ignite; right is empty
         world.cell_at(center).plant_id = 1;
         world.cell_at(center).cell_type = CellType::SmallLeaf;
-        world.cell_at(center).water_level = 0.0f;
-        world.cell_at(right).water_level = 0.0f;
+        world.water_level(center) = 0.0f;
+        world.water_level(right) = 0.0f;
 
         world.ignite(center);
 
@@ -283,8 +287,8 @@ TEST_CASE("World fire system", "[world]") {
         world.cell_at(center).plant_id = 1; world.cell_at(center).cell_type = CellType::SmallLeaf;
         world.cell_at(right).plant_id = 1;  world.cell_at(right).cell_type = CellType::Bark;
 
-        world.cell_at(center).water_level = 0.0f;
-        world.cell_at(right).water_level = 0.0f;
+        world.water_level(center) = 0.0f;
+        world.water_level(right) = 0.0f;
 
         world.ignite(center);
 
@@ -301,8 +305,8 @@ TEST_CASE("World fire system", "[world]") {
         GridCoord leaf{9, 10};
         world.cell_at(bark).plant_id = 1; world.cell_at(bark).cell_type = CellType::Bark;
         world.cell_at(leaf).plant_id = 1; world.cell_at(leaf).cell_type = CellType::SmallLeaf;
-        world.cell_at(bark).water_level = 0.0f;
-        world.cell_at(leaf).water_level = 0.0f;
+        world.water_level(bark) = 0.0f;
+        world.water_level(leaf) = 0.0f;
 
         world.ignite(bark);
         REQUIRE_FALSE(world.cell_at(bark).is_on_fire());
@@ -314,7 +318,7 @@ TEST_CASE("World fire system", "[world]") {
 
     SECTION("fire burns out after destroy_ticks") {
         GridCoord pos{10, 10};
-        world.cell_at(pos).water_level = 0.0f;
+        world.water_level(pos) = 0.0f;
         world.cell_at(pos).plant_id = 1;
         world.cell_at(pos).cell_type = CellType::SmallLeaf;
 

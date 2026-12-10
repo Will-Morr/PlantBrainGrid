@@ -246,7 +246,7 @@ def read_save_header(path: str) -> dict:
     if len(data) < 40:
         raise ValueError(f"Save file too short: {path}")
     magic, version = struct.unpack_from("<II", data, 0)
-    if magic != 0x50424753 or version not in (1, 2):
+    if magic != 0x50424753 or version not in (1, 2, 3, 4):
         raise ValueError(f"Invalid save file (magic=0x{magic:08X}, version={version}): {path}")
     w, h = struct.unpack_from("<II", data, 24)
     seed, = struct.unpack_from("<Q", data, 32)

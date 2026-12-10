@@ -75,13 +75,7 @@ def body_key(layout: Layout) -> str:
 
 # ─── Economics ──────────────────────────────────────────────────────────────
 
-def economics(layout: Layout, sim=None, plant=None) -> Optional[dict]:
-    """Build cost, income and upkeep per tick, each [energy, water, nutrients],
-    from the live config (None without the bindings).
-
-    With sim and plant, income uses the ground under each root and the current
-    season (what the plant actually earns now); otherwise light 1, ground
-    levels 1 and season multipliers 1 (a per-unit comparison)."""
+def _import_pbg():
     try:
         import _plantbraingrid as pbg
     except ImportError:
@@ -91,52 +85,194 @@ def economics(layout: Layout, sim=None, plant=None) -> Optional[dict]:
             import _plantbraingrid as pbg
         except ImportError:
             return None
+    return pbg
+
+
+_NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def soil_draw(level: float, max_rate: float, falloff: float) -> float:
+    """What one root (or the primary) draws from a tile holding `level`:
+    the full rate at falloff or more, proportionally less below, never more
+    than the tile holds. Mirrors ResourceSystem::soil_draw."""
+    if not level > 0 or not max_rate > 0:
+        return 0.0
+    draw = max_rate * (level / falloff) if 0 < falloff and level < falloff else max_rate
+    return min(draw, level)
+
+
+def _leaf_efficiency(pbg, cfg, name: str, shade: float) -> float:
+    """Light efficiency of a leaf at `shade` points of other plants' shade.
+    Mirrors leaf_shade_efficiency (C++): 1 up to <leaf>_shade_full, linear
+    to 0 at <leaf>_shade_zero."""
+    fn = getattr(pbg, "leaf_shade_efficiency", None)
+    if fn is not None:
+        return float(fn(getattr(pbg.CellType, name), float(shade)))
+    if int(getattr(cfg, "leaf_shade_radius", 0)) <= 0:
+        return 1.0
+    key = "small" if name == "SmallLeaf" else "big"
+    full = float(getattr(cfg, f"{key}_leaf_shade_full", 0.0))
+    zero = float(getattr(cfg, f"{key}_leaf_shade_zero", 20.0))
+    if shade <= full:
+        return 1.0
+    if not zero > full or shade >= zero:
+        return 0.0
+    return 1.0 - (shade - full) / (zero - full)
+
+
+def _exposure_from_grid(world, plant) -> dict:
+    """{(x, y): exposed_sides} for the plant's cells, from the grid as it is
+    now (used when the plant's cached values are pending a refresh). Same
+    rule as ResourceSystem::refresh_exposure."""
+    import numpy as np
+    cells = list(plant.cells())
+    xs = [c.position.x for c in cells]
+    ys = [c.position.y for c in cells]
+    W, H = world.width(), world.height()
+    x0, y0 = max(0, min(xs) - 1), max(0, min(ys) - 1)
+    x1, y1 = min(W, max(xs) + 2), min(H, max(ys) + 2)
+    owner = np.asarray(world.view(x0, y0, x1 - x0, y1 - y0)["plant_id"])
+    out = {}
+    for c in cells:
+        x, y = c.position.x, c.position.y
+        exposed = 0
+        for ddx, ddy in _NEIGHBOURS:
+            nx, ny = x + ddx, y + ddy
+            if not (0 <= nx < W and 0 <= ny < H) or owner[ny - y0, nx - x0] == 0:
+                exposed += 1
+        out[(x, y)] = exposed
+    return out
+
+
+def economics(layout: Layout, sim=None, plant=None) -> Optional[dict]:
+    """Build cost, income and upkeep per tick, each [energy, water, nutrients],
+    from the live config (None without the bindings).
+
+    With sim and plant: this tick's numbers. Leaves earn rate x season light x
+    their light efficiency at their shade (shade-map points on the leaf's
+    tile minus the plant's own leaves' points, as the next upkeep will
+    compute them from the map now); each enabled
+    root (and the primary, water only) draws rate x min(1, stock / falloff)
+    from the current stock of its own tile, scaled down if the plant's
+    storage cannot take it all; water upkeep is scaled by each cell's exposed
+    sides. The draw depends on the soil now, so it is not a sustainable
+    income: a tile drawn faster than its supply runs down. Exposure is the
+    plant's cached value (what the sim charges), or recomputed from the grid
+    if a refresh is pending.
+
+    Without them, a per-unit comparison: light 1, no shade, every root at its
+    full rate (soil at or above the falloff level), exposure from the layout
+    alone (no other plants around).
+
+    Also returns 'leaf_efficiency' {(dx, dy): efficiency} for shaded leaves,
+    'leaf_shade' {(dx, dy): shade points} for every leaf, and 'roots'
+    [(name, dx, dy, enabled, water stock, water supply, water draw, nutrient
+    stock, nutrient supply, nutrient draw)]."""
+    pbg = _import_pbg()
+    if pbg is None:
+        return None
     cfg = pbg.get_config()
     cells = _cells(layout)
-    build, upkeep, income = [0.0] * 3, [0.0] * 3, [0.0] * 3
-    if sim is not None and plant is not None:
+    falloff = float(getattr(cfg, "soil_draw_falloff_level", 0.0))
+    exp_base = float(getattr(cfg, "water_exposure_base", 1.0))
+    exp_step = float(getattr(cfg, "water_exposure_step", 0.0))
+    rates = {"FiberRoot": (cfg.fiber_root_water_rate, cfg.fiber_root_nutrient_rate),
+             "TapRoot": (cfg.tap_root_water_rate, cfg.tap_root_nutrient_rate),
+             "Primary": (cfg.primary_water_rate, 0.0)}
+    live = sim is not None and plant is not None
+    env, cached = {}, True
+    if live:
         world = sim.world()
-        light, wm, nm = (world.current_light_multiplier(), world.current_water_multiplier(),
-                         world.current_nutrient_multiplier())
+        light = world.current_light_multiplier()
         px, py = plant.primary_position().x, plant.primary_position().y
+        dirty = plant.env_dirty() if hasattr(plant, "env_dirty") else False
+        if dirty:
+            cached = False
+            grid_exposure = _exposure_from_grid(world, plant)
+        rs = getattr(pbg, "ResourceSystem", None)
+        now = (list(rs.current_leaf_shade(plant, world))
+               if rs is not None and hasattr(rs, "current_leaf_shade") else None)
+        for k, c in enumerate(plant.cells()):
+            key = (c.position.x - px, c.position.y - py)
+            shade = now[k] if now is not None else int(getattr(c, "shade", 0))
+            exposed = (grid_exposure[(c.position.x, c.position.y)] if dirty
+                       else int(getattr(c, "exposed_sides", 1)))
+            env[key] = (max(0, shade), exposed)
 
-        def ground(dx, dy):
-            wc = world.cell_at(px + dx, py + dy)
-            return wc.water_level, wc.nutrient_level
+        def soil(dx, dy):
+            x, y = px + dx, py + dy
+            if not world.in_bounds(x, y):
+                return 0.0, 0.0, 0.0, 0.0
+            wc = world.cell_at(x, y)
+            ws = world.water_supply_at(x, y) if hasattr(world, "water_supply_at") else 0.0
+            ns = world.nutrient_supply_at(x, y) if hasattr(world, "nutrient_supply_at") else 0.0
+            return wc.water_level, ws, wc.nutrient_level, ns
     else:
-        light = wm = nm = 1.0
+        light = 1.0
+        for (dx, dy) in cells:
+            exposed = sum((dx + a, dy + b) not in cells for a, b in _NEIGHBOURS)
+            env[(dx, dy)] = (0, exposed)
 
-        def ground(dx, dy):
-            return 1.0, 1.0
+        def soil(dx, dy):
+            return None
 
+    build, upkeep, income = [0.0] * 3, [0.0] * 3, [0.0] * 3
+    leaf_eff, leaf_shade, roots = {}, {}, []
     for (dx, dy), (name, enabled) in cells.items():
+        shade, exposed = env.get((dx, dy), (0, 1))
         c = getattr(cfg, _COST_FIELDS.get(name, ""), None)
         if c is not None:
             if name != "Primary":
                 build = [build[0] + c.build_energy, build[1] + c.build_water,
                          build[2] + c.build_nutrients]
-            upkeep = [upkeep[0] + c.maintain_energy, upkeep[1] + c.maintain_water,
+            upkeep = [upkeep[0] + c.maintain_energy,
+                      upkeep[1] + c.maintain_water * (exp_base + exp_step * exposed),
                       upkeep[2] + c.maintain_nutrients]
-        if not enabled:
-            continue
-        if name == "SmallLeaf":
-            income[0] += cfg.small_leaf_energy_rate * light
-        elif name == "BigLeaf":
-            income[0] += cfg.big_leaf_energy_rate * light
-        elif name in ("FiberRoot", "TapRoot", "Primary"):
-            water, nutrients = ground(dx, dy)
-            if name == "FiberRoot":
-                income[1] += water * cfg.fiber_root_water_rate * wm
-                income[2] += nutrients * cfg.fiber_root_nutrient_rate * nm
-            elif name == "TapRoot":
-                income[1] += water * cfg.tap_root_water_rate * wm
-                income[2] += nutrients * cfg.tap_root_nutrient_rate * nm
-            else:
-                income[1] += water * cfg.primary_water_rate * wm
+        if name in ("SmallLeaf", "BigLeaf"):
+            eff = _leaf_efficiency(pbg, cfg, name, shade)
+            leaf_shade[(dx, dy)] = shade
+            if eff < 1.0:
+                leaf_eff[(dx, dy)] = eff
+            if enabled:
+                rate = cfg.small_leaf_energy_rate if name == "SmallLeaf" else cfg.big_leaf_energy_rate
+                income[0] += rate * light * eff
+        elif name in rates and (enabled or name == "Primary"):
+            wr, nr = rates[name]
+            s = soil(dx, dy)
+            if s is None:  # per-unit comparison: full rate
+                income[1] += wr
+                income[2] += nr
+                continue
+            wl, ws, nl, ns = s
+            wd, nd = soil_draw(wl, wr, falloff), soil_draw(nl, nr, falloff)
+            roots.append([name, dx, dy, enabled, wl, ws, wd, nl, ns, nd])
+        elif name in rates:
+            roots.append([name, dx, dy, False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    capped = []
+    if live and roots:
+        # No waste: the plant never draws more than its free storage
+        n_store = Counter(n for n, _ in cells.values())
+        res = plant.resources()
+        for k, (cur, store) in enumerate(((res.water, "StoreWater"),
+                                          (res.nutrients, "StoreNutrients"))):
+            col = 6 if k == 0 else 9
+            want = sum(r[col] for r in roots)
+            free = max(0.0, cfg.base_resource_cap + cfg.store_capacity_bonus * n_store[store] - cur)
+            if want > free:
+                capped.append("water" if k == 0 else "nutrients")
+                for r in roots:
+                    r[col] *= free / want
+            income[1 + k] = sum(r[col] for r in roots)
+    if live:
+        basis = (f"this tick: season light {light:g}, draw at current soil"
+                 + (", exposure recomputed (refresh pending)" if not cached else ""))
+        if capped:
+            basis += f"; {' and '.join(capped)} draw cut to free storage"
+    else:
+        basis = "per unit: light 1, no shade, roots at full rate, exposure of the layout alone"
     return {"build": build, "income": income, "upkeep": upkeep,
-            "net": [i - u for i, u in zip(income, upkeep)],
-            "basis": "this plant's ground and season" if sim is not None else
-                     "light, ground and season at 1"}
+            "net": [i - u for i, u in zip(income, upkeep)], "basis": basis,
+            "leaf_efficiency": leaf_eff, "leaf_shade": leaf_shade, "roots": [tuple(r) for r in roots], "live": live}
 
 
 # ─── Drawing primitives ─────────────────────────────────────────────────────
@@ -156,13 +292,21 @@ def frame(ax, points: Sequence[Tuple[int, int]]) -> None:
 
 
 def draw_body(ax, layout: Layout, frame_points: Optional[Sequence] = None,
-              labels: Optional[dict] = None) -> set:
+              labels: Optional[dict] = None, shade: Optional[dict] = None) -> set:
     """Draw a body on ax: cells in the viewer's colours, disabled cells hatched.
-    labels maps (dx, dy) to text drawn on the cell. Returns the names used."""
+    labels maps (dx, dy) to text drawn on the cell. shade maps (dx, dy) of
+    shaded leaves to their light efficiency (0..1): those leaves are dimmed
+    towards black and labelled with it. Returns the names used."""
     from matplotlib.patches import Rectangle
     cells = _cells(layout)
+    labels = dict(labels or {})
     for (dx, dy), (name, enabled) in cells.items():
-        ax.add_patch(Rectangle((dx - 0.45, dy - 0.45), 0.9, 0.9, facecolor=cell_rgb(name),
+        rgb = cell_rgb(name)
+        if shade and (dx, dy) in shade:
+            k = 0.25 + 0.75 * shade[(dx, dy)]
+            rgb = tuple(v * k for v in rgb)
+            labels.setdefault((dx, dy), f"{shade[(dx, dy)]:.1f}")
+        ax.add_patch(Rectangle((dx - 0.45, dy - 0.45), 0.9, 0.9, facecolor=rgb,
                                edgecolor="white" if not enabled else (0.3, 0.3, 0.3),
                                linewidth=0.8 if not enabled else 0.5,
                                hatch=None if enabled else "xx"))
@@ -197,7 +341,9 @@ def _save(fig, path: str) -> str:
 def render_card(layout: Layout, path: str, title: str = "", header: str = "",
                 sim=None, plant=None, econ: Optional[dict] = None) -> str:
     """One body with its cell counts and a build / income / upkeep table.
-    Pass sim and plant for income from the plant's real ground and season."""
+    Pass sim and plant (or their econ) for this tick's numbers: draw from the
+    current soil under each root, shaded leaves dimmed and labelled with their
+    light efficiency, water upkeep by exposed sides."""
     import matplotlib.gridspec as gridspec
     from matplotlib.patches import Rectangle
     plt = _plt()
@@ -206,9 +352,12 @@ def render_card(layout: Layout, path: str, title: str = "", header: str = "",
     fig = plt.figure(figsize=(10, max(3.5, (max(ys) - min(ys) + 3) * 0.4 + 1.5)))
     gs = gridspec.GridSpec(1, 3, width_ratios=[3, 2, 2.5], wspace=0.3)
 
+    econ = econ if econ is not None else economics(layout, sim, plant)
+    shade = (econ or {}).get("leaf_efficiency") or {}
     ax = fig.add_subplot(gs[0])
-    draw_body(ax, layout)
-    ax.set_title("Body (x right, y down)", fontsize=9)
+    draw_body(ax, layout, shade=shade)
+    ax.set_title("Body (x right, y down)" + ("\nshaded leaves dimmed, labelled with light "
+                                             "efficiency" if shade else ""), fontsize=9)
 
     ax_l = fig.add_subplot(gs[1])
     ax_l.axis("off")
@@ -226,15 +375,19 @@ def render_card(layout: Layout, path: str, title: str = "", header: str = "",
                   fontsize=8, color="white", va="center", transform=ax_l.transAxes)
         y -= 0.07
 
-    econ = econ if econ is not None else economics(layout, sim, plant)
     ax_t = fig.add_subplot(gs[2])
     ax_t.axis("off")
     if econ:
         def fmt(v):
-            return f"{v:.2f}" if abs(v) > 1e-9 else "—"
+            if abs(v) <= 1e-9:
+                return "—"
+            return f"{v:.2f}" if abs(v) >= 0.005 else "0.00"
+        live = econ.get("live", False)
         rows = [[r, fmt(econ["build"][i]), fmt(econ["income"][i]), fmt(econ["upkeep"][i]),
                  fmt(econ["net"][i])] for i, r in enumerate(["Energy", "Water", "Nutrients"])]
-        tbl = ax_t.table(cellText=rows, colLabels=["", "Build", "Income/t", "Upkeep/t", "Net/t"],
+        tbl = ax_t.table(cellText=rows,
+                         colLabels=["", "Build", "Income/t" if not live else "This tick",
+                                    "Upkeep/t", "Net/t"],
                          loc="upper center", cellLoc="center",
                          colWidths=[0.26, 0.18, 0.2, 0.2, 0.18])
         tbl.auto_set_font_size(False)
@@ -244,7 +397,27 @@ def render_card(layout: Layout, path: str, title: str = "", header: str = "",
             cell.set_edgecolor("gray")
             cell.set_text_props(color="white")
             cell.set_facecolor("#333333" if row == 0 else "#1a1a1a")
-        ax_t.set_title(f"Resources ({econ['basis']})", fontsize=8, pad=8)
+        import textwrap
+        ax_t.set_title("Resources", fontsize=8, pad=8)
+        notes = [f"Basis: {econ['basis']}."]
+        if live:
+            notes.append("Root income is this tick's draw from the current soil, not a "
+                         "guaranteed rate: a tile drawn faster than its supply runs down.")
+        roots = econ.get("roots") or []
+        if roots:
+            notes.append("Root tiles: stock (supply/t) -> draw/t")
+            for name, dx, dy, en, wl, ws, wd, nl, ns, nd in roots[:8]:
+                txt = (f"{name} ({dx:+d},{dy:+d}): W {wl:.0f} ({ws:.3g}) -> {wd:.2f}")
+                if name != "Primary":
+                    txt += f", N {nl:.0f} ({ns:.3g}) -> {nd:.2f}"
+                notes.append(txt + ("" if en else " [off]"))
+            if len(roots) > 8:
+                notes.append(f"... and {len(roots) - 8} more")
+        if notes:
+            ax_t.text(0.0, 0.42, "\n".join(textwrap.fill(n, 62, subsequent_indent="  ")
+                                           for n in notes),
+                      fontsize=6.5, color="#cccccc", va="top", transform=ax_t.transAxes,
+                      family="monospace" if roots else None)
     fig.suptitle(title or body_key(layout), fontsize=9, y=0.98)
     return _save(fig, path)
 

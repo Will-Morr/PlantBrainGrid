@@ -31,7 +31,7 @@ target_link_libraries(plantbraingrid_core PUBLIC Threads::Threads)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(EXAMPLE_BIN_DIR "${CMAKE_BINARY_DIR}/examples")
 set(EXAMPLE_BINS "")
-foreach(_name reproducer)
+foreach(_name reproducer bigleaf_reproducer)
     set(_bin "${EXAMPLE_BIN_DIR}/${_name}.bin")
     add_custom_command(
         OUTPUT "${_bin}"

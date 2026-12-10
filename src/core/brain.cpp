@@ -528,7 +528,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             uint8_t value = 0;
             if (world.in_bounds(pos)) {
                 value = static_cast<uint8_t>(std::min(255.0f,
-                    world.cell_at(pos).water_level * cfg.resource_sense_scale));
+                    world.water_level(pos) * cfg.resource_sense_scale));
             }
             safe_write(dest, value);
             break;
@@ -543,7 +543,7 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             uint8_t value = 0;
             if (world.in_bounds(pos)) {
                 value = static_cast<uint8_t>(std::min(255.0f,
-                    world.cell_at(pos).nutrient_level * cfg.resource_sense_scale));
+                    world.nutrient_level(pos) * cfg.resource_sense_scale));
             }
             safe_write(dest, value);
             break;

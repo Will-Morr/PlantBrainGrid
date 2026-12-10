@@ -55,12 +55,10 @@ def test_same_seed_same_world():
 
     # Check a sample of cells
     for x, y in [(0, 0), (10, 20), (50, 50), (99, 99)]:
-        c1 = w1.cell_at(x, y)
-        c2 = w2.cell_at(x, y)
-        assert c1.water_level == pytest.approx(c2.water_level), \
-            f"Water differs at ({x},{y})"
-        assert c1.nutrient_level == pytest.approx(c2.nutrient_level), \
-            f"Nutrients differ at ({x},{y})"
+        assert w1.water_supply_at(x, y) == pytest.approx(w2.water_supply_at(x, y)), \
+            f"Water supply differs at ({x},{y})"
+        assert w1.nutrient_supply_at(x, y) == pytest.approx(w2.nutrient_supply_at(x, y)), \
+            f"Nutrient supply differs at ({x},{y})"
 
 
 def test_different_seeds_different_world():
@@ -70,7 +68,7 @@ def test_different_seeds_different_world():
 
     differences = sum(
         1 for x, y in [(i, j) for i in range(0, 100, 10) for j in range(0, 100, 10)]
-        if abs(w1.cell_at(x, y).water_level - w2.cell_at(x, y).water_level) > 0.01
+        if abs(w1.water_supply_at(x, y) - w2.water_supply_at(x, y)) > 0.001
     )
     assert differences > 0, "Different seeds should produce different terrain"
 

@@ -38,6 +38,7 @@ const Brain& Plant::brain() const {
 void Plant::add_cell_internal(const PlantCell& cell) {
     cells_.push_back(cell);
     cells_.back().plant_id = id_;
+    env_dirty_ = true;
     if (cell.type == CellType::Anther && cell.enabled) ++enabled_anther_count_;
 }
 
@@ -48,6 +49,7 @@ void Plant::remove_cell_internal(const GridCoord& pos) {
     if (it != cells_.end()) {
         if (it->type == CellType::Anther && it->enabled) --enabled_anther_count_;
         cells_.erase(it);
+        env_dirty_ = true;
     }
 }
 
@@ -109,6 +111,7 @@ bool Plant::placement_shape_ok(CellType type, const GridCoord& pos, const World&
 void Plant::restore_cells(std::vector<PlantCell> cells) {
     cells_ = std::move(cells);
     enabled_anther_count_ = 0;
+    env_dirty_ = true;
     for (auto& cell : cells_) {
         cell.plant_id = id_;
         if (cell.type == CellType::Anther && cell.enabled) ++enabled_anther_count_;
@@ -131,9 +134,7 @@ void Plant::do_place_cell_internal(CellType type, const GridCoord& pos, World& w
     PlantCell cell(type, pos);
     cell.plant_id = id_;
     add_cell_internal(cell);
-    WorldCell& placed_wc = world.cell_at(pos);
-    placed_wc.plant_id = id_;
-    placed_wc.cell_type = type;
+    world.set_occupant(pos, id_, type);
 
     if (type == CellType::FireStarter) {
         static const GridCoord offsets[] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
@@ -186,7 +187,7 @@ bool Plant::remove_cell(const GridCoord& pos, World& world) {
     if (world.in_bounds(pos)) {
         WorldCell& wc = world.cell_at(pos);
         if (wc.plant_id == id_ || wc.plant_id == 0) {
-            wc.plant_id = 0;
+            world.clear_occupant(pos);
             wc.fire_ticks = 0;
         }
     }

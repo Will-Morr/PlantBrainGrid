@@ -258,13 +258,14 @@ TEST_CASE("Placement resource requirements", "[plant]") {
         REQUIRE(plant.can_place_cell(CellType::BigLeaf, {51, 50}, world));
     }
 
-    SECTION("Bark: requires water and nutrients to build") {
+    SECTION("Bark: requires water but no nutrients to build or keep") {
         World world(100, 100, 42);
         const CellCosts& cost = get_cell_costs(CellType::Bark);
         REQUIRE(cost.build_water > 0.0f);
-        REQUIRE(cost.build_nutrients > 0.0f);
-        // Sufficient resources
-        auto plant = setup(world, 100.0f, cost.build_water, cost.build_nutrients);
+        REQUIRE(cost.build_nutrients == 0.0f);
+        REQUIRE(cost.maintain_nutrients == 0.0f);
+        // Sufficient resources, with no nutrients at all
+        auto plant = setup(world, 100.0f, cost.build_water, 0.0f);
         REQUIRE(plant.can_place_cell(CellType::Bark, {51, 50}, world));
         // Insufficient water
         auto plant2 = setup(world, 100.0f, cost.build_water - 0.01f, cost.build_nutrients);

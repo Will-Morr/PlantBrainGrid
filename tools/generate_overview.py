@@ -9,7 +9,8 @@ and generates:
   - Population over the whole run (from big_sim.sh's sim.log) and the log window
   - Species (average-linkage clustering on genome byte differences): sizes,
     relatedness heatmap, species map, gallery of each species' commonest bodies
-  - Water and nutrient distribution maps
+  - Resources: water and nutrient supply and current soil stock maps, stock
+    histograms and totals (supply, inflow, rough root draw), leaf light map
   - Per species: spatial heatmap, lifespan histogram, body plans, opcode usage
 
 With --snapshot (the save file the logs replay from) the analysed plants are
@@ -597,10 +598,13 @@ def plot_relatedness(genomes, labels, leaf_order, palette, img_dir, cond_d=None,
 
 
 def plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water=None) -> str:
+    """water: the water supply map, drawn faintly underneath (brighter =
+    wetter ground), or None."""
     fig, ax = plt.subplots(figsize=(8.5, 8))
     ax.set_facecolor("black")
     if water is not None:
         ax.imshow(water, origin="upper", cmap="Greys_r", alpha=0.35,
+                  vmin=0, vmax=max(float(np.max(water)), 1e-9),
                   extent=[0, world_w, world_h, 0], aspect="equal")
     minor = labels < 0
     if minor.any():
@@ -616,7 +620,8 @@ def plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water=None
     ax.set_aspect("equal")
     ax.set_xlabel("X")
     ax.set_ylabel("Y")
-    ax.set_title(f"Species map — {len(pop):,} {pop.source}", fontsize=10)
+    ax.set_title(f"Species map — {len(pop):,} {pop.source}"
+                 + (" (grey: water supply)" if water is not None else ""), fontsize=10)
     ax.legend(fontsize=7, markerscale=3, loc="center left", bbox_to_anchor=(1.01, 0.5),
               frameon=False)
     plt.tight_layout()
@@ -739,40 +744,338 @@ def plot_species_composition(labels, palette, img_dir, n_species) -> str:
     return "images/species_sizes.png"
 
 
-def terrain_arrays(world_w, world_h, world_seed, sim=None):
-    """(water, nutrients) grids, from a loaded sim when available."""
+# ---------------------------------------------------------------------------
+# Resources: soil supply and stock, light
+# ---------------------------------------------------------------------------
+#
+# Each tile has a static per-tick supply (the Perlin terrain x
+# *_supply_scale, before the season multiplier) and a current stock
+# (WorldCell water_level / nutrient_level, starting at soil_initial_level).
+# Every soil_update_interval ticks the stock gains supply x season x interval
+# (slowing to nothing as it fills from soil_refill_falloff_level to
+# soil_capacity) and diffuses; roots draw rate x min(1, stock / falloff) from
+# their own tile every tick. Shade: every leaf adds radius - d points to the
+# tiles within Manhattan distance d < radius; a leaf's efficiency falls
+# linearly with the points cast by other plants' leaves (small and big
+# leaves have different thresholds), times the season's light.
+
+# Sequential colormaps, dark to light, one hue per resource
+RESOURCE_CMAPS = {
+    "water": LinearSegmentedColormap.from_list("water", ["#000000", "#0d3b75", "#1e88e5", "#bbdefb"]),
+    "nutrients": LinearSegmentedColormap.from_list("nutrients", ["#000000", "#5d2a00", "#ef6c00", "#ffe0b2"]),
+    "light": LinearSegmentedColormap.from_list("light", ["#000000", "#4a3b00", "#c8a200", "#fff59d"]),
+    "shade": LinearSegmentedColormap.from_list("shade", ["#000000", "#1b3a1b", "#43a047", "#c5e1a5"]),
+}
+
+
+def _pbg_module():
+    sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
+    import _plantbraingrid as pbg
+    return pbg
+
+
+def save_file_version(path: str):
+    """Format version of a save file (u32 after the magic), or None."""
     try:
-        if sim is not None:
-            v = sim.world().terrain_view(0, 0, world_w, world_h)
-            return np.asarray(v["water"]), np.asarray(v["nutrients"])
-        sys.path.insert(0, os.path.join(_SCRIPT_DIR, ".."))
-        import _plantbraingrid as pbg
-        v = pbg.World(world_w, world_h, world_seed).terrain_view(0, 0, world_w, world_h)
-        return np.asarray(v["water"]), np.asarray(v["nutrients"])
-    except Exception as e:  # noqa: BLE001 — terrain is optional decoration
-        print(f"[WARN] Could not read terrain: {e}")
-        return None, None
+        with open(path, "rb") as f:
+            head = f.read(8)
+        return struct.unpack_from("<I", head, 4)[0] if len(head) == 8 else None
+    except OSError:
+        return None
 
 
-def save_terrain_maps(water, nutrients, img_dir) -> tuple[str, str]:
-    if water is None:
-        return "", ""
-    out = []
-    for arr, title, stops, fname in (
-        (water, "Water Distribution", ["black", "#1565C0", "#42A5F5"], "water_map.png"),
-        (nutrients, "Nutrient Distribution", ["black", "#E65100", "#FFD54F"], "nutrient_map.png"),
-    ):
-        fig, ax = plt.subplots(figsize=(6, 6))
-        ax.imshow(arr, origin="upper", aspect="equal",
-                  cmap=LinearSegmentedColormap.from_list(fname, stops))
-        ax.set_title(title)
-        ax.set_xlabel("X")
-        ax.set_ylabel("Y")
-        plt.tight_layout()
-        fig.savefig(os.path.join(img_dir, fname), dpi=150, bbox_inches="tight")
-        plt.close(fig)
-        out.append(f"images/{fname}")
-    return out[0], out[1]
+def resource_arrays(world_w, world_h, world_seed, sim=None) -> dict | None:
+    """Whole-map grids of the soil and light, from a loaded sim when available
+    (otherwise a fresh world from the seed: stock at soil_initial_level, no
+    plants). Keys: water, nutrients (current stock), water_supply,
+    nutrient_supply (per tick, before the season multiplier), shade (points
+    per tile, every leaf's), light (0..1: a new plant's SmallLeaf at that
+    shade, before the season's light), cell_type, leaves (the living plants'
+    leaves with their own shade, from a loaded sim), plus the season."""
+    try:
+        pbg = _pbg_module()
+        world = sim.world() if sim is not None else pbg.World(world_w, world_h, world_seed)
+        v = world.view(0, 0, world.width(), world.height())
+        out = {k: np.asarray(v[k], dtype=np.float64)
+               for k in ("water", "nutrients", "water_supply", "nutrient_supply", "light")}
+        out["cell_type"] = np.asarray(v["cell_type"])
+        cfg = pbg.get_config()
+        if "shade" in v:
+            out["shade"] = np.asarray(v["shade"], dtype=np.float64)
+        else:  # older bindings: no shade map
+            out["shade"] = np.zeros_like(out["light"])
+        out["thresholds"] = {
+            "SmallLeaf": (float(getattr(cfg, "small_leaf_shade_full", 0.0)),
+                          float(getattr(cfg, "small_leaf_shade_zero", 20.0))),
+            "BigLeaf": (float(getattr(cfg, "big_leaf_shade_full", 5.0)),
+                        float(getattr(cfg, "big_leaf_shade_zero", 25.0))),
+        }
+        out["leaves"] = ({k: np.asarray(a) for k, a in sim.leaf_table().items()}
+                         if sim is not None and hasattr(sim, "leaf_table") else None)
+        idx = world.current_season_index()
+        seasons = list(cfg.seasons)
+        out["season"] = seasons[idx].name if 0 <= idx < len(seasons) else str(idx)
+        out["light_mult"] = world.current_light_multiplier()
+        out["water_mult"] = world.current_water_multiplier()
+        out["nutrient_mult"] = world.current_nutrient_multiplier()
+        out["tick"] = world.tick()
+        out["live"] = sim is not None
+        return out
+    except Exception as e:  # noqa: BLE001 — resource maps are optional
+        print(f"[WARN] Could not read soil and light maps: {e}")
+        return None
+
+
+def _soil_params():
+    cfg = _pbg_module().get_config()
+    cap = float(getattr(cfg, "soil_capacity", 100.0))
+    return {
+        "capacity": cap,
+        "draw_falloff": float(getattr(cfg, "soil_draw_falloff_level", 50.0)),
+        # Amendment D1: refill slows from this level to 0 at capacity. Builds
+        # without it clamp at capacity instead (the same as falloff == cap).
+        "refill_falloff": float(getattr(cfg, "soil_refill_falloff_level", cap)),
+        "interval": max(1, int(getattr(cfg, "soil_update_interval", 8))),
+        "rates": {  # (water, nutrients) per tick from a tile at >= draw_falloff
+            "FiberRoot": (cfg.fiber_root_water_rate, cfg.fiber_root_nutrient_rate),
+            "TapRoot": (cfg.tap_root_water_rate, cfg.tap_root_nutrient_rate),
+            "Primary": (cfg.primary_water_rate, 0.0),
+        },
+    }
+
+
+def resource_summary(res: dict) -> dict:
+    """Per resource: stock statistics, supply this season, the inflow the
+    current stock would actually take in (refill slows as tiles fill), and a
+    rough estimate of what every root and primary on the map draws per tick
+    from the current stock (an upper bound: disabled roots count and the
+    no-waste cap at full plant storage is ignored). Plus leaf light numbers."""
+    p = _soil_params()
+    ct = res["cell_type"]
+    out = {}
+    for key, supply_key, mult_key, col in (("water", "water_supply", "water_mult", 0),
+                                            ("nutrients", "nutrient_supply", "nutrient_mult", 1)):
+        level, supply, mult = res[key], res[supply_key], res[mult_key]
+        nominal = supply * mult
+        cap, rf = p["capacity"], p["refill_falloff"]
+        if cap > rf:
+            factor = np.clip((cap - level) / (cap - rf), 0.0, 1.0)
+        else:
+            factor = (level < cap).astype(float)
+        batch = np.minimum(nominal * p["interval"] * factor, np.maximum(0.0, cap - level))
+        rate = np.zeros_like(level)
+        for name, rates in p["rates"].items():
+            rate[ct == CELL_NAME_TO_ID[name]] = rates[col]
+        f = p["draw_falloff"]
+        draw = np.minimum(rate * (np.minimum(1.0, level / f) if f > 0 else 1.0), level)
+        out[key] = {
+            "mean": float(level.mean()), "median": float(np.median(level)),
+            "min": float(level.min()), "max": float(level.max()),
+            "below_falloff": float((level < f).mean()), "below_10": float((level < 10).mean()),
+            "full": float((level >= cap).mean()),
+            "supply_mean": float(supply.mean()), "mult": float(mult),
+            "supply_total": float(nominal.sum()), "inflow_total": float(batch.sum() / p["interval"]),
+            "draw_total": float(draw.sum()), "drawing_tiles": int((rate > 0).sum()),
+            "root_tiles_below_falloff": float((level[rate > 0] < f).mean()) if (rate > 0).any() else 0.0,
+        }
+    lv = res.get("leaves")
+    eff = lv["efficiency"] if lv is not None else np.zeros(0)
+    shade = lv["shade"] if lv is not None else np.zeros(0)
+    out["light"] = {
+        "leaves": int(eff.size),
+        "leaf_mean": float(eff.mean()) if eff.size else 1.0,
+        "leaf_shaded": float((eff < 1.0).mean()) if eff.size else 0.0,
+        "leaf_shade_mean": float(shade.mean()) if shade.size else 0.0,
+        "empty_shaded": float((res["shade"][ct == 0] > 0).mean()) if (ct == 0).any() else 0.0,
+        "mult": float(res["light_mult"]),
+    }
+    out["params"] = p
+    return out
+
+
+def _map_panel(ax, fig, arr, cmap, title, label, vmin=0.0, vmax=None):
+    vmax = float(arr.max()) if vmax is None else vmax
+    extend = "max" if float(arr.max()) > vmax * 1.0001 else "neither"
+    im = ax.imshow(arr, origin="upper", aspect="equal", cmap=cmap, vmin=vmin,
+                   vmax=max(vmax, vmin + 1e-9), interpolation="nearest")
+    ax.set_title(title, fontsize=9)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, extend=extend)
+    cb.set_label(label, fontsize=8)
+    cb.ax.tick_params(labelsize=7)
+
+
+def plot_soil_maps(res: dict, summ: dict, img_dir: str) -> str:
+    """Rows water / nutrients; columns supply map, current stock map, stock
+    histogram with the draw falloff and refill falloff levels marked."""
+    p = summ["params"]
+    cap = p["capacity"]
+    fig, axes = plt.subplots(2, 3, figsize=(16, 10.5),
+                             gridspec_kw={"width_ratios": [1, 1, 0.9]})
+    for r, (key, supply_key, label) in enumerate((("water", "water_supply", "Water"),
+                                                  ("nutrients", "nutrient_supply", "Nutrients"))):
+        cmap = RESOURCE_CMAPS[key]
+        s = summ[key]
+        _map_panel(axes[r][0], fig, res[supply_key], cmap,
+                   f"{label} supply (static), x{s['mult']:g} in {res['season']}",
+                   "units / tick, before season")
+        stock_note = "" if res["live"] else " (fresh world)"
+        _map_panel(axes[r][1], fig, res[key], cmap,
+                   f"{label} stock at tick {res['tick']:,}{stock_note}", "units in tile",
+                   vmax=cap)
+        ax = axes[r][2]
+        level = res[key].ravel()
+        top = max(cap, float(level.max()))
+        ax.hist(level, bins=np.linspace(0, top * 1.0001, 51), color=cmap(0.6), edgecolor="black",
+                linewidth=0.3)
+        ax.set_yscale("log")
+        for x, txt, ls in ((10, "10", ":"), (p["draw_falloff"], "draw falloff", "--"),
+                           (p["refill_falloff"], "refill slows", "-.")):
+            if 0 < x < top:
+                ax.axvline(x, color="#dddddd", linestyle=ls, linewidth=0.9)
+                ax.text(x, 1.0, f" {txt}", rotation=90, va="top", ha="right", fontsize=7,
+                        color="#dddddd", transform=ax.get_xaxis_transform())
+        ax.set_xlabel(f"{label.lower()} stock (units)", fontsize=8)
+        ax.set_ylabel("tiles (log)", fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.set_title(f"mean {s['mean']:.1f}, median {s['median']:.1f}; "
+                     f"{s['below_falloff'] * 100:.1f}% < {p['draw_falloff']:g}, "
+                     f"{s['below_10'] * 100:.1f}% < 10", fontsize=9)
+        ax.grid(True, axis="y", alpha=0.2)
+    fig.suptitle("Soil: supply (what flows in) and stock (what is there now)", fontsize=11)
+    plt.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(os.path.join(img_dir, "soil_maps.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return "images/soil_maps.png"
+
+
+def _efficiency_map(shade, full, zero):
+    """leaf_shade_efficiency of every tile's shade with these thresholds."""
+    if zero <= full:
+        return (shade <= full).astype(np.float64)
+    return np.clip(1.0 - (shade - full) / (zero - full), 0.0, 1.0)
+
+
+def plot_light_map(res: dict, summ: dict, img_dir: str) -> str:
+    """Top: shade points per tile, and the efficiency a new plant's SmallLeaf
+    and BigLeaf would get there. Bottom: the real leaves' efficiency per leaf
+    type (their own plant's shade excluded)."""
+    lt = summ["light"]
+    fig = plt.figure(figsize=(17, 10.5))
+    gs = fig.add_gridspec(2, 3, height_ratios=[1, 0.7])
+    shade = res["shade"]
+    th = res["thresholds"]
+    top = max(th["BigLeaf"][1], th["SmallLeaf"][1], 1.0) * 1.5
+    _map_panel(fig.add_subplot(gs[0, 0]), fig, shade, RESOURCE_CMAPS["shade"],
+               f"Shade points at tick {res['tick']:,} (every leaf's, own plant included)",
+               "points", vmax=top)
+    for col, name in ((1, "SmallLeaf"), (2, "BigLeaf")):
+        full, zero = th[name]
+        _map_panel(fig.add_subplot(gs[0, col]), fig, _efficiency_map(shade, full, zero),
+                   RESOURCE_CMAPS["light"],
+                   f"New {name}'s efficiency (1 up to {full:g} pts, 0 at {zero:g}); "
+                   f"x {lt['mult']:g} in {res['season']}", "efficiency, 0..1", vmax=1.0)
+    a2 = fig.add_subplot(gs[1, :2])
+    a3 = fig.add_subplot(gs[1, 2])
+    lv = res.get("leaves")
+    if lv is not None and lv["efficiency"].size:
+        for name, color in (("SmallLeaf", "#9ccc65"), ("BigLeaf", "#26a69a")):
+            m = lv["cell_type"] == CELL_NAME_TO_ID[name]
+            if m.any():
+                a2.hist(lv["efficiency"][m], bins=np.linspace(0, 1.0001, 21), color=color,
+                        alpha=0.75, edgecolor="black", linewidth=0.3,
+                        label=f"{name} ({int(m.sum()):,}, mean {lv['efficiency'][m].mean():.2f})")
+                a3.hist(lv["shade"][m], bins=40, color=color, alpha=0.75, edgecolor="black",
+                        linewidth=0.3, label=name)
+        a2.legend(fontsize=8, frameon=False)
+        a3.legend(fontsize=8, frameon=False)
+        a2.set_title(f"{lt['leaves']:,} leaves: mean efficiency {lt['leaf_mean']:.2f}, "
+                     f"{lt['leaf_shaded'] * 100:.0f}% below 1", fontsize=9)
+        a3.set_title(f"Leaves' shade from other plants (mean {lt['leaf_shade_mean']:.1f} pts)",
+                     fontsize=9)
+    else:
+        a2.set_title("no leaves (or no loaded simulation)", fontsize=9)
+    a2.set_xlabel("leaf light efficiency (energy x this)", fontsize=8)
+    a2.set_ylabel("leaves", fontsize=8)
+    a3.set_xlabel("shade points from other plants", fontsize=8)
+    for ax in (a2, a3):
+        ax.tick_params(labelsize=7)
+        ax.grid(True, axis="y", alpha=0.2)
+    plt.tight_layout()
+    fig.savefig(os.path.join(img_dir, "light_map.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return "images/light_map.png"
+
+
+def resource_section(res: dict, img_dir: str, save_version=None) -> list:
+    """Markdown lines for the Resources section."""
+    summ = resource_summary(res)
+    p = summ["params"]
+    lines = ["## Resources", ""]
+    lines.append(
+        f"Season at tick {res['tick']:,}: **{res['season']}** (light x{res['light_mult']:g}, "
+        f"water inflow x{res['water_mult']:g}, nutrient inflow x{res['nutrient_mult']:g}). "
+        f"*Supply* is each tile's fixed inflow per tick before the season multiplier; *stock* "
+        f"is what the tile holds now. Every {p['interval']} ticks each tile gains supply x "
+        f"season x {p['interval']} "
+        + (f"(slowing to nothing as it fills from {p['refill_falloff']:g} to {p['capacity']:g})"
+           if p["refill_falloff"] < p["capacity"] else f"(up to {p['capacity']:g})")
+        + " and then diffuses with its neighbours. "
+        f"Dead plants return their water and nutrients to their tiles. "
+        f"Each enabled root draws its full rate from a tile holding {p['draw_falloff']:g}+ "
+        f"and proportionally less below that.")
+    lines.append("")
+    if not res["live"]:
+        lines.append("> No snapshot loaded: stock and light are those of a fresh world "
+                     "(every tile at the initial level, no plants).")
+        lines.append("")
+    elif save_version is not None and save_version < 3:
+        lines.append(f"> This save is format version {save_version}, which has no soil: the "
+                     f"stock shown is the initial level on every tile, not the run's real soil.")
+        lines.append("")
+    lines.append("| | Water | Nutrients |")
+    lines.append("|---|---|---|")
+    w, n = summ["water"], summ["nutrients"]
+
+    def row(label, fmt):
+        lines.append(f"| {label} | {fmt(w)} | {fmt(n)} |")
+    row("Stock mean / median", lambda s: f"{s['mean']:.1f} / {s['median']:.1f}")
+    row("Stock min / max", lambda s: f"{s['min']:.1f} / {s['max']:.1f}")
+    row(f"Tiles below {p['draw_falloff']:g} (roots draw less)",
+        lambda s: f"{s['below_falloff'] * 100:.1f}%")
+    row("Tiles below 10", lambda s: f"{s['below_10'] * 100:.1f}%")
+    row(f"Tiles at {p['capacity']:g}+", lambda s: f"{s['full'] * 100:.1f}%")
+    row("Supply per tile (mean, before season)", lambda s: f"{s['supply_mean']:.4f}/tick")
+    row(f"Total supply per tick in {res['season']}",
+        lambda s: f"{s['supply_total']:,.0f} (x{s['mult']:g})")
+    row("Inflow per tick the current stock takes in", lambda s: f"{s['inflow_total']:,.0f}")
+    row("Draw per tick by roots and primaries (rough)",
+        lambda s: f"{s['draw_total']:,.0f} from {s['drawing_tiles']:,} tiles")
+    row(f"Root / primary tiles below {p['draw_falloff']:g}",
+        lambda s: f"{s['root_tiles_below_falloff'] * 100:.0f}%")
+    lines.append("")
+    lines.append("The draw is an upper bound from the grid alone: switched-off roots count, and "
+                 "plants whose storage is full take less (no-waste rule).")
+    lines.append("")
+    lines.append(f"![Soil maps]({plot_soil_maps(res, summ, img_dir)})")
+    lines.append("")
+    lt = summ["light"]
+    th = res["thresholds"]
+    lines.append(
+        f"Light: every leaf adds radius - d shade points to the tiles within Manhattan "
+        f"distance d of it; a leaf's shade is the points on its tile from other plants' "
+        f"leaves. Its energy is rate x season light ({lt['mult']:g} now) x efficiency, "
+        f"which falls linearly from 1 at {th['SmallLeaf'][0]:g} to 0 at {th['SmallLeaf'][1]:g} "
+        f"points for a SmallLeaf, {th['BigLeaf'][0]:g} to {th['BigLeaf'][1]:g} for a BigLeaf. "
+        f"The maps show the summed points and what a new plant's leaf would get there. "
+        + (f"{lt['leaves']:,} leaves, mean efficiency {lt['leaf_mean']:.2f}, "
+           f"{lt['leaf_shaded'] * 100:.0f}% below 1; {lt['empty_shaded'] * 100:.0f}% of empty "
+           f"tiles are in some leaf's shade." if lt["leaves"] else "No leaves on the map."))
+    lines.append("")
+    lines.append(f"![Light map]({plot_light_map(res, summ, img_dir)})")
+    lines.append("")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1205,15 +1508,17 @@ def _runs(mask):
 # ---------------------------------------------------------------------------
 
 def plot_world_map(sim, img_dir: str, zoom: int = 60) -> str:
-    """The whole grid as a picture (plant cells in the legend colours over dim
-    terrain: blue = water, orange = nutrients), plus a close-up of the most
-    crowded zoom x zoom area so individual plants are visible."""
+    """The whole grid as a picture (plant cells in the legend colours over the
+    dim current soil stock: blue = water, orange = nutrients, black = empty),
+    plus a close-up of the most crowded zoom x zoom area so individual plants
+    are visible."""
     from matplotlib.patches import Patch, Rectangle
     w, h = sim.world().width(), sim.world().height()
     v = sim.world().view(0, 0, w, h)
     ct = np.asarray(v["cell_type"])
-    water = np.clip(np.asarray(v["water"]) / 2.0, 0, 1)
-    nut = np.clip(np.asarray(v["nutrients"]) / 2.0, 0, 1)
+    cap = max(float(getattr(_pbg_module().get_config(), "soil_capacity", 100.0)), 1e-9)
+    water = np.clip(np.asarray(v["water"]) / cap, 0, 1)
+    nut = np.clip(np.asarray(v["nutrients"]) / cap, 0, 1)
     img = np.zeros((h, w, 3))
     img[..., 0] = 0.35 * nut
     img[..., 1] = 0.12 * nut + 0.10 * water
@@ -1243,8 +1548,8 @@ def plot_world_map(sim, img_dir: str, zoom: int = 60) -> str:
     a2.set_title(f"Close-up of the most crowded {zoom}x{zoom} area", fontsize=10)
     handles = [Patch(facecolor=np.array(CELL_COLORS_RGB.get(t, (255, 0, 240))) / 255,
                      label=CELL_TYPE_NAMES.get(t, str(t))) for t in present]
-    handles += [Patch(facecolor=(0, 0.1, 0.35), label="water (terrain)"),
-                Patch(facecolor=(0.35, 0.12, 0), label="nutrients (terrain)")]
+    handles += [Patch(facecolor=(0, 0.1, 0.35), label="water stock (full soil)"),
+                Patch(facecolor=(0.35, 0.12, 0), label="nutrient stock (full soil)")]
     fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 8), fontsize=8,
                frameon=False)
     plt.tight_layout(rect=(0, 0.05, 1, 1))
@@ -1636,6 +1941,14 @@ def main():
         md(f"![World map]({plot_world_map(sim, img_dir)})")
         md()
 
+    # ── Resources: soil supply and stock, light ──────────────────────────────
+    print("Drawing soil and light maps...")
+    resources = resource_arrays(world_w, world_h, world_seed, sim)
+    if resources is not None:
+        version = save_file_version(args.snapshot) if args.snapshot and sim is not None else None
+        for line in resource_section(resources, img_dir, version):
+            md(line)
+
     # ── Population history ───────────────────────────────────────────────────
     print("Plotting population...")
     if args.sim_log and os.path.exists(args.sim_log):
@@ -1671,7 +1984,7 @@ def main():
 
     # ── Species overview ─────────────────────────────────────────────────────
     print("Plotting species overview...")
-    water, nutrients = terrain_arrays(world_w, world_h, world_seed, sim)
+    water_supply = resources["water_supply"] if resources is not None else None
     md("## Species")
     md()
     md(f"{len(pop):,} {pop.source}, grouped by average-linkage clustering on genome byte "
@@ -1762,7 +2075,7 @@ def main():
             md()
     md("### Where each species lives")
     md()
-    md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water)})")
+    md(f"![Species map]({plot_species_map(pop, labels, palette, img_dir, world_w, world_h, water_supply)})")
     md()
     shown = min(n_species, args.max_species_sections)
     plans = None
@@ -1795,15 +2108,6 @@ def main():
                f"last quarter of the time the plant was watched.")
             md()
         md(f"![Species body plans]({bodies_img})")
-        md()
-
-    water_img, nutrient_img = save_terrain_maps(water, nutrients, img_dir)
-    if water_img:
-        md("## Terrain Distribution")
-        md()
-        md("| Water | Nutrients |")
-        md("|-------|-----------|")
-        md(f"| ![Water]({water_img}) | ![Nutrients]({nutrient_img}) |")
         md()
 
     # ── Per-species detail ───────────────────────────────────────────────────

@@ -329,7 +329,7 @@ TEST_CASE("Seed germination", "[reproduction]") {
         // Set up an occupied cell so it can be ignited
         world.cell_at(50, 50).plant_id = 1;
         world.cell_at(50, 50).cell_type = CellType::SmallLeaf;
-        world.cell_at(50, 50).water_level = 0.0f;
+        world.water_level(50, 50) = 0.0f;
         world.ignite({50, 50});
 
         // Remove the occupant so the seed could theoretically germinate

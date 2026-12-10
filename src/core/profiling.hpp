@@ -11,6 +11,7 @@ namespace pbg {
 // clock reads per phase per tick, which is negligible next to the phases.
 enum class TickPhase : uint8_t {
     WorldUpdate,      // seasons and fire
+    Soil,             // soil inflow and diffusion (every soil_update_interval ticks)
     FireDamage,
     Upkeep,           // death checks, resources, starvation
     Brains,
@@ -28,6 +29,7 @@ enum class TickPhase : uint8_t {
 inline const char* tick_phase_name(TickPhase phase) {
     switch (phase) {
         case TickPhase::WorldUpdate:   return "world_update";
+        case TickPhase::Soil:          return "soil";
         case TickPhase::FireDamage:    return "fire_damage";
         case TickPhase::Upkeep:        return "upkeep";
         case TickPhase::Brains:        return "brains";

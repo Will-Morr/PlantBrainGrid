@@ -123,8 +123,30 @@ public:
 
     // Restore saved state: age, and the full cell list in its saved order
     // (the first cell must be the primary). Does not touch the world grid.
+    // restore_cells marks the environment cache dirty; a save that holds the
+    // flag sets it back with set_env_dirty.
     void set_age(uint64_t age) { age_ = age; }
     void restore_cells(std::vector<PlantCell> cells);
+
+    // Environment cache: each cell's exposed_sides, and the shade the
+    // plant's own leaves cast on each of its cells (own_shade). Dirty
+    // whenever the cell list changes (any add, remove or restore; a new plant
+    // starts dirty), so upkeep refreshes it before the next resource tick.
+    bool env_dirty() const { return env_dirty_; }
+    void set_env_dirty(bool dirty) { env_dirty_ = dirty; }
+    // Mutable cells for the environment cache only (exposed_sides, shade);
+    // never add or remove through this.
+    std::vector<PlantCell>& cells_for_env_refresh() { return cells_; }
+    // Shade points the plant's own leaves (all of them, enabled or not)
+    // cast on each cell's tile, index-aligned with cells(); valid only while
+    // the plant is not dirty and own_shade_radius() is the world's shade
+    // radius. Derived from the cell list (not saved): a plant restored from
+    // a save has radius kOwnShadeUnset, which forces a recompute.
+    static constexpr uint32_t kOwnShadeUnset = 0xFFFFFFFFu;
+    const std::vector<uint16_t>& own_shade() const { return own_shade_; }
+    std::vector<uint16_t>& own_shade_for_refresh() { return own_shade_; }
+    uint32_t own_shade_radius() const { return own_shade_radius_; }
+    void set_own_shade_radius(uint32_t radius) { own_shade_radius_ = radius; }
 
     // Increment every cell's age_ticks by 1
     void advance_cell_ages() {
@@ -150,6 +172,9 @@ private:
     Resources resources_;
     std::vector<PlantCell> cells_;
     uint32_t enabled_anther_count_ = 0;
+    bool env_dirty_ = true;
+    uint32_t own_shade_radius_ = kOwnShadeUnset;
+    std::vector<uint16_t> own_shade_;
 
     std::unique_ptr<Brain> brain_;
 

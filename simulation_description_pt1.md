@@ -7,3 +7,7 @@ The brain should also support forking decision making and go-to statements so th
 Finally, there should be a cell that starts a fire fire spreads gradually to adjacent tiles over time. Cells are destroyed after a certain number of ticks at which time fire spreads to all adjacent cells. There should be a special type of phloem that takes more nutrients to place but is immune to fire
 
 Please write comprehensive tests for each individual part of the system run them for attempting to launch the whole project
+
+---
+
+Note on the current rules (see README.md, "Resources"): the water and nutrient Perlin maps now set how fast each tile's soil refills, not a fixed level; roots use up the soil they sit on. The fire-proof cell (Bark) no longer costs nutrients to place or keep.

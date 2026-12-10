@@ -3,6 +3,7 @@
 #include "core/config.hpp"
 #include "core/rng.hpp"
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -98,9 +99,9 @@ std::vector<size_t> bucket_sort(ThreadPool& pool, std::vector<T>& items, size_t 
 }  // namespace
 
 Simulation::Simulation(uint32_t width, uint32_t height, uint64_t seed)
-    : world_(width, height, seed)
-    , thread_count_(std::max(1u, std::thread::hardware_concurrency()))
+    : thread_count_(std::max(1u, std::thread::hardware_concurrency()))
     , pool_(std::make_unique<ThreadPool>(thread_count_))
+    , world_(width, height, seed, pool_.get())
 {
 }
 
@@ -142,8 +143,7 @@ Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& g
     Plant& plant = plants_.back();
 
     // Register primary cell with world
-    world_.cell_at(pos).plant_id = plant.id();
-    world_.cell_at(pos).cell_type = CellType::Primary;
+    world_.set_occupant(pos, plant.id(), CellType::Primary);
 
     if (on_plant_birth_) {
         on_plant_birth_(plant);
@@ -152,27 +152,58 @@ Plant* Simulation::add_plant(const GridCoord& pos, const std::vector<uint8_t>& g
     return &plant;
 }
 
+void Simulation::deposit_remains(const Plant& plant) {
+    const Resources& r = plant.resources();
+    const bool water = r.water > 0.0f;
+    const bool nutrients = r.nutrients > 0.0f;
+    if (!water && !nutrients) return;
+    float* soil_water = world_.water_levels();
+    float* soil_nutrients = world_.nutrient_levels();
+    auto deposit = [&](const GridCoord& p, float w, float n) {
+        if (!world_.in_bounds(p)) return;  // this share is lost
+        const size_t i = world_.index(p.x, p.y);
+        if (water) soil_water[i] += w;
+        if (nutrients) soil_nutrients[i] += n;
+    };
+    const auto& cells = plant.cells();
+    if (cells.empty()) {
+        deposit(plant.primary_position(), r.water, r.nutrients);
+        return;
+    }
+    const float count = static_cast<float>(cells.size());
+    const float w = r.water / count;
+    const float n = r.nutrients / count;
+    for (const auto& cell : cells) deposit(cell.position, w, n);
+}
+
 void Simulation::remove_dead_plants() {
-    // Clear dead plants' tiles and report them while plants_ is intact (a
-    // death callback may look at the simulation)...
-    bool any_dead = false;
-    for (auto& plant : plants_) {
-        if (plant.is_alive()) continue;
-        any_dead = true;
+    std::vector<uint32_t> dead;
+    for (size_t i = 0; i < plants_.size(); ++i) {
+        if (!plants_[i].is_alive()) dead.push_back(static_cast<uint32_t>(i));
+    }
+    if (dead.empty()) return;
+
+    // Clear the tiles the dead plants still own, in parallel (a tile has one
+    // owner, so plants clear disjoint tiles; the shade map takes atomic adds)...
+    pool_->for_each_index(dead.size(), 16, [&](size_t k) {
+        const Plant& plant = plants_[dead[k]];
         for (const auto& cell : plant.cells()) {
-            if (world_.in_bounds(cell.position)) {
-                WorldCell& wc = world_.cell_at(cell.position);
-                if (wc.plant_id == plant.id()) {
-                    wc.plant_id = 0;
-                    wc.fire_ticks = 0;
-                }
+            if (!world_.in_bounds(cell.position)) continue;
+            WorldCell& wc = world_.cell_at(cell.position);
+            if (wc.plant_id == plant.id()) {
+                world_.clear_occupant(cell.position);
+                wc.fire_ticks = 0;
             }
         }
-        if (on_plant_death_) {
-            on_plant_death_(plant);
-        }
+    });
+
+    // ...then return their water and nutrients to the soil and report them,
+    // in id order, while plants_ is intact (a death callback may look at the
+    // simulation)...
+    for (uint32_t i : dead) {
+        deposit_remains(plants_[i]);
+        if (on_plant_death_) on_plant_death_(plants_[i]);
     }
-    if (!any_dead) return;
 
     // ...then compact the living ones forward, keeping id order.
     plants_.erase(
@@ -211,8 +242,7 @@ void Simulation::germinate_seeds() {
         WorldCell& wc = world_.cell_at(s.position);
         if (wc.is_occupied() || wc.is_on_fire()) continue;
         const uint64_t id = next_plant_id_++;
-        wc.plant_id = id;
-        wc.cell_type = CellType::Primary;
+        world_.set_occupant(s.position, id, CellType::Primary);
         births.push_back({i, id});
     }
 
@@ -242,20 +272,36 @@ void Simulation::germinate_seeds() {
 }
 
 void Simulation::copy_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
-                           uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks) const {
+                           uint64_t* plant_id, uint8_t* cell_type, uint16_t* fire_ticks,
+                           float* water, float* nutrients) const {
     stride = std::max(1, stride);
     const size_t cols = static_cast<size_t>(std::max(0, (x1 - x0 + stride - 1) / stride));
     const size_t rows = static_cast<size_t>(std::max(0, (y1 - y0 + stride - 1) / stride));
+    const WorldCell* cells = world_.cells_data();
+    const float* wl = world_.water_levels();
+    const float* nl = world_.nutrient_levels();
+    const size_t step = static_cast<size_t>(stride);
     pool_->for_each_index(rows, 16, [&](size_t r) {
-        const int32_t y = y0 + static_cast<int32_t>(r) * stride;
+        const size_t src = world_.index(x0, y0 + static_cast<int32_t>(r) * stride);
+        const size_t dst = r * cols;
         for (size_t c = 0; c < cols; ++c) {
-            const WorldCell& cell = world_.cell_at(x0 + static_cast<int32_t>(c) * stride, y);
-            const size_t i = r * cols + c;
-            plant_id[i] = cell.plant_id;
-            cell_type[i] = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
-            fire_ticks[i] = cell.fire_ticks;
+            const WorldCell& cell = cells[src + c * step];
+            plant_id[dst + c] = cell.plant_id;
+            cell_type[dst + c] = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
+            fire_ticks[dst + c] = cell.fire_ticks;
+        }
+        if (water) {
+            for (size_t c = 0; c < cols; ++c) water[dst + c] = wl[src + c * step];
+        }
+        if (nutrients) {
+            for (size_t c = 0; c < cols; ++c) nutrients[dst + c] = nl[src + c * step];
         }
     });
+}
+
+void Simulation::copy_shade_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t stride,
+                                 uint16_t* shade, float* light) const {
+    world_.copy_shade_view(x0, y0, x1, y1, stride, shade, light, pool_.get());
 }
 
 // ─── Tick phases ─────────────────────────────────────────────────────────────
@@ -285,7 +331,16 @@ void Simulation::process_fire_damage() {
 }
 
 void Simulation::process_upkeep() {
-    // Each plant touches only its own state and reads the static terrain.
+    // Each plant touches only its own state and the soil of its own tiles (a
+    // tile holds at most one plant cell, so plants write disjoint tiles). The
+    // exposure refresh reads other plants' tiles' plant_id, and leaf income
+    // reads the shade map; nothing writes either during upkeep.
+    // Periodic exposure refresh: every plant in the same tick, when the
+    // world tick (already advanced this tick, as the soil step sees it) is a
+    // multiple of env_refresh_interval; a plant whose cell list changed is
+    // refreshed regardless.
+    const uint64_t interval = std::max<uint32_t>(1, get_config().env_refresh_interval);
+    const bool refresh_due = world_.tick() % interval == 0;
     pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t i) {
         Plant& plant = plants_[i];
         if (!plant.is_alive()) return;
@@ -296,7 +351,7 @@ void Simulation::process_upkeep() {
             return;
         }
 
-        ResourceSystem::process_tick(plant, world_);
+        ResourceSystem::process_tick(plant, world_, refresh_due);
 
         // Kill plants that have exhausted any resource
         const Resources& r = plant.resources();
@@ -688,13 +743,12 @@ TickStats Simulation::apply_actions() {
         ignitions = concat(std::move(f));
     }
 
-    // Commit grid writes; every write targets a different tile.
+    // Commit grid writes; every write targets a different tile (the shade
+    // map takes atomic adds).
     pool_->for_each_index(grid.size(), 1024, [&](size_t i) {
         const GridWrite& w = grid[i];
-        WorldCell& wc = world_.cell_at(w.pos);
-        if (w.clear_fire) wc.fire_ticks = 0;
-        wc.plant_id = w.owner;
-        if (w.owner != 0) wc.cell_type = w.type;
+        if (w.clear_fire) world_.cell_at(w.pos).fire_ticks = 0;
+        world_.set_occupant(w.pos, w.owner, w.type);
     });
 
     // Commit plant effects, grouped by plant, in (tile, kind) order. Effects
@@ -888,7 +942,16 @@ TickStats Simulation::advance_tick() {
     // 1. Update world (seasons, fire spread)
     {
         ScopedPhaseTimer t(timings_, TickPhase::WorldUpdate);
+        // The shade map follows the radius setting (plants recompute their
+        // own share when they see the new radius)
+        if (world_.shade_radius() != effective_shade_radius()) world_.rebuild_shade(pool_.get());
         world_.advance_tick();
+    }
+
+    // 1.5 Soil inflow and diffusion, every soil_update_interval ticks
+    {
+        ScopedPhaseTimer t(timings_, TickPhase::Soil);
+        if (world_.soil_step_due()) world_.step_soil(pool_.get());
     }
 
     // 2. Process fire damage to plants
@@ -1067,6 +1130,18 @@ public:
         value(static_cast<uint64_t>(v.size()));
         bytes(v.data(), v.size());
     }
+    // Faster mixing for bulk data (the soil maps): one multiply per 32-bit
+    // word instead of per byte
+    void words(const float* v, size_t n) {
+        uint64_t h = h_;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &v[i], sizeof(bits));
+            h ^= bits;
+            h *= 1099511628211ull;
+        }
+        h_ = h;
+    }
     uint64_t result() const { return h_; }
 
 private:
@@ -1075,100 +1150,160 @@ private:
 
 }  // namespace
 
+namespace {
+
+// Fixed chunk sizes of the parallel state hash. They are constants (not a
+// function of the thread count), and chunk hashes are combined in chunk
+// order, so the hash is the same for any thread count.
+constexpr size_t kHashPlantChunk = 1024;
+constexpr size_t kHashSeedChunk = 4096;
+constexpr size_t kHashRows = 16;
+
+}  // namespace
+
 uint64_t Simulation::state_hash() const {
+    ThreadPool& pool = *pool_;
     StateHasher h;
     h.value(tick_);
     h.value(next_plant_id_);
 
+    // Hashes fn(begin, end, hasher) over fixed chunks of [0, n) in parallel
+    // and mixes the chunk hashes into h in order
+    auto chunked = [&](size_t n, size_t grain, auto&& fn) {
+        const size_t chunks = (n + grain - 1) / grain;
+        std::vector<uint64_t> parts(chunks);
+        pool.parallel_for(n, grain, [&](size_t b, size_t e) {
+            StateHasher part;
+            fn(b, e, part);
+            parts[b / grain] = part.result();
+        });
+        for (uint64_t p : parts) h.value(p);
+    };
+
     h.value(static_cast<uint64_t>(plants_.size()));
-    for (const auto& plant : plants_) {
-        h.value(plant.id());
-        h.value(plant.primary_position().x);
-        h.value(plant.primary_position().y);
-        h.value(plant.is_alive());
-        h.value(plant.age());
-        h.value(plant.resources().energy);
-        h.value(plant.resources().water);
-        h.value(plant.resources().nutrients);
-        h.value(static_cast<uint64_t>(plant.cells().size()));
-        for (const auto& cell : plant.cells()) {
-            h.value(cell.type);
-            h.value(cell.position.x);
-            h.value(cell.position.y);
-            h.value(cell.enabled);
-            h.value(cell.age_ticks);
+    chunked(plants_.size(), kHashPlantChunk, [&](size_t b, size_t e, StateHasher& ph) {
+        for (size_t i = b; i < e; ++i) {
+            const Plant& plant = plants_[i];
+            ph.value(plant.id());
+            ph.value(plant.primary_position().x);
+            ph.value(plant.primary_position().y);
+            ph.value(plant.is_alive());
+            ph.value(plant.age());
+            ph.value(plant.resources().energy);
+            ph.value(plant.resources().water);
+            ph.value(plant.resources().nutrients);
+            ph.value(static_cast<uint64_t>(plant.cells().size()));
+            for (const auto& cell : plant.cells()) {
+                ph.value(cell.type);
+                ph.value(cell.position.x);
+                ph.value(cell.position.y);
+                ph.value(cell.enabled);
+                ph.value(cell.age_ticks);
+                ph.value(cell.shade);
+                ph.value(cell.exposed_sides);
+            }
+            ph.value(plant.env_dirty());
+            ph.vec(plant.brain().memory());
+            ph.vec(plant.brain().inactive_memory());
         }
-        h.vec(plant.brain().memory());
-        h.vec(plant.brain().inactive_memory());
-    }
+    });
 
     h.value(static_cast<uint64_t>(seeds_.size()));
-    for (const auto& seed : seeds_) {
-        h.vec(seed.genome);
-        h.vec(seed.inactive_genome);
-        h.value(seed.energy);
-        h.value(seed.water);
-        h.value(seed.nutrients);
-        h.value(seed.position.x);
-        h.value(seed.position.y);
-        h.value(seed.velocity.x);
-        h.value(seed.velocity.y);
-        h.value(seed.mother_id);
-        h.value(seed.father_id);
-        h.value(seed.in_flight);
-        h.value(seed.flight_ticks_remaining);
-    }
-
-    // Grid: only the parts that change during a run (terrain is a function of
-    // the seed). Hash every non-empty cell with its index.
-    const int32_t w = static_cast<int32_t>(world_.width());
-    const int32_t hgt = static_cast<int32_t>(world_.height());
-    for (int32_t y = 0; y < hgt; ++y) {
-        for (int32_t x = 0; x < w; ++x) {
-            const WorldCell& wc = world_.cell_at(x, y);
-            if (wc.plant_id == 0 && wc.fire_ticks == 0) continue;
-            h.value(x);
-            h.value(y);
-            h.value(wc.plant_id);
-            h.value(wc.cell_type);
-            h.value(wc.fire_ticks);
+    chunked(seeds_.size(), kHashSeedChunk, [&](size_t b, size_t e, StateHasher& sh) {
+        for (size_t i = b; i < e; ++i) {
+            const Seed& seed = seeds_[i];
+            sh.vec(seed.genome);
+            sh.vec(seed.inactive_genome);
+            sh.value(seed.energy);
+            sh.value(seed.water);
+            sh.value(seed.nutrients);
+            sh.value(seed.position.x);
+            sh.value(seed.position.y);
+            sh.value(seed.velocity.x);
+            sh.value(seed.velocity.y);
+            sh.value(seed.mother_id);
+            sh.value(seed.father_id);
+            sh.value(seed.in_flight);
+            sh.value(seed.flight_ticks_remaining);
         }
-    }
+    });
+
+    // Grid, in fixed chunks of kHashRows rows: the parts that change during a
+    // run (terrain is a function of the seed), i.e. every non-empty tile with
+    // its position, then the soil stock of every tile.
+    const size_t w = world_.width();
+    const size_t hgt = world_.height();
+    const WorldCell* cells = world_.cells_data();
+    const float* water = world_.water_levels();
+    const float* nutrients = world_.nutrient_levels();
+    chunked(hgt, kHashRows, [&](size_t b, size_t e, StateHasher& gh) {
+        for (size_t y = b; y < e; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const WorldCell& wc = cells[y * w + x];
+                if (wc.plant_id == 0 && wc.fire_ticks == 0) continue;
+                gh.value(static_cast<int32_t>(x));
+                gh.value(static_cast<int32_t>(y));
+                gh.value(wc.plant_id);
+                gh.value(wc.cell_type);
+                gh.value(wc.fire_ticks);
+            }
+        }
+        gh.words(water + b * w, (e - b) * w);
+        gh.words(nutrients + b * w, (e - b) * w);
+    });
     return h.result();
 }
 
 // ─── Save / load ─────────────────────────────────────────────────────────────
 //
-// Format version 2 holds the complete state, so a loaded simulation continues
+// Format version 4 holds the complete state, so a loaded simulation continues
 // exactly as the original would have (all randomness is keyed by seed and
 // tick). Little-endian, no padding:
 //
-//   u32 magic "PBGS" (0x50424753), u32 version = 2
+//   u32 magic "PBGS" (0x50424753), u32 version = 4
 //   u64 tick, u64 next_plant_id, u32 width, u32 height, u64 seed
 //     (same header layout as version 1, which tools read directly)
 //   u64 world tick
 //   u64 burning tile count, then per tile: i32 x, i32 y, u16 fire_ticks, u8 cell_type
 //   u64 plant count, then per plant:
 //     u64 id, i32 x, i32 y, u8 alive, u64 age, f32 energy, f32 water, f32 nutrients
-//     u32 cell count, then per cell: u8 type, i32 x, i32 y, u8 enabled, u64 age_ticks
-//     u64 size + active genome, u64 size + inactive genome, u16 ip, u8 last_register
+//     u32 cell count, then per cell: u8 type, i32 x, i32 y, u8 enabled, u64 age_ticks,
+//       u16 shade, u8 exposed_sides (version 4; version 3: u8 shade_distance,
+//       u8 exposed_sides)
+//     u64 size + active genome, u64 size + inactive genome, u16 ip, u8 last_register,
+//     u8 env_dirty (versions 3, 4)
 //   u64 seed count, then per seed:
 //     u64 size + genome, u64 size + inactive genome, f32 energy, f32 water,
 //     f32 nutrients, i32 x, i32 y, f32 vx, f32 vy, u64 mother_id, u64 father_id,
 //     u8 in_flight, u16 flight_ticks_remaining
+//   soil (versions 3, 4): u64 tile count (= width * height), then the water
+//     stock of every tile in row-major order (f32 each), then the nutrient
+//     stock of every tile in the same order
 //
-// Version 1 files (primary cells, resources and genomes only) still load.
+// Version 3 (nearest-leaf shading) has a u8 shade_distance per cell instead
+// of the u16 shade: it is ignored, exposed_sides kept, and every plant is
+// loaded dirty so its caches are recomputed before first use. Version 2 is
+// version 3 without the soil section and the environment cache (per-cell
+// shade / exposed_sides, per-plant env_dirty); version 1 files (primary
+// cells, resources and genomes only) still load. Both start with every
+// tile's soil at soil_initial_level and every plant dirty. The shade map
+// and each plant's own-shade cache are derived state: rebuilt on load (the
+// map from the grid, in parallel), never saved.
 
 namespace {
 
 constexpr uint32_t kSaveMagic = 0x50424753;  // "PBGS"
-constexpr uint32_t kSaveVersion = 2;
+constexpr uint32_t kSaveVersion = 4;
 
 class Writer {
 public:
     explicit Writer(std::ofstream& f) : f_(f) {}
     template <typename T>
     void put(const T& v) { f_.write(reinterpret_cast<const char*>(&v), sizeof(T)); }
+    template <typename T>
+    void array(const T* v, size_t n) {
+        f_.write(reinterpret_cast<const char*>(v), static_cast<std::streamsize>(n * sizeof(T)));
+    }
     void bytes(const std::vector<uint8_t>& v) {
         put(static_cast<uint64_t>(v.size()));
         f_.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
@@ -1176,6 +1311,91 @@ public:
 private:
     std::ofstream& f_;
 };
+
+// Same interface as Writer, appending to a memory buffer (to serialise
+// chunks of plants in parallel)
+class BufferWriter {
+public:
+    explicit BufferWriter(std::string& out) : out_(out) {}
+    template <typename T>
+    void put(const T& v) { out_.append(reinterpret_cast<const char*>(&v), sizeof(T)); }
+    void bytes(const std::vector<uint8_t>& v) {
+        put(static_cast<uint64_t>(v.size()));
+        out_.append(reinterpret_cast<const char*>(v.data()), v.size());
+    }
+private:
+    std::string& out_;
+};
+
+// Plants and seeds per chunk when serialising, and chunks per batch (one
+// batch is held in memory at a time)
+constexpr size_t kSavePlantChunk = 256;
+constexpr size_t kSaveSeedChunk = 1024;
+constexpr size_t kSaveBatchChunks = 64;
+
+template <typename W>
+void write_plant(W& w, const Plant& plant) {
+    w.put(plant.id());
+    w.put(plant.primary_position().x);
+    w.put(plant.primary_position().y);
+    w.put(static_cast<uint8_t>(plant.is_alive()));
+    w.put(plant.age());
+    w.put(plant.resources().energy);
+    w.put(plant.resources().water);
+    w.put(plant.resources().nutrients);
+    w.put(static_cast<uint32_t>(plant.cells().size()));
+    for (const auto& cell : plant.cells()) {
+        w.put(static_cast<uint8_t>(cell.type));
+        w.put(cell.position.x);
+        w.put(cell.position.y);
+        w.put(static_cast<uint8_t>(cell.enabled));
+        w.put(cell.age_ticks);
+        w.put(cell.shade);
+        w.put(cell.exposed_sides);
+    }
+    w.bytes(plant.brain().memory());
+    w.bytes(plant.brain().inactive_memory());
+    w.put(plant.brain().ip());
+    w.put(plant.brain().last_register());
+    w.put(static_cast<uint8_t>(plant.env_dirty()));
+}
+
+template <typename W>
+void write_seed(W& w, const Seed& seed) {
+    w.bytes(seed.genome);
+    w.bytes(seed.inactive_genome);
+    w.put(seed.energy);
+    w.put(seed.water);
+    w.put(seed.nutrients);
+    w.put(seed.position.x);
+    w.put(seed.position.y);
+    w.put(seed.velocity.x);
+    w.put(seed.velocity.y);
+    w.put(seed.mother_id);
+    w.put(seed.father_id);
+    w.put(static_cast<uint8_t>(seed.in_flight));
+    w.put(seed.flight_ticks_remaining);
+}
+
+// Serialises items [0, n) with write(writer, i), kSaveBatchChunks chunks
+// of `grain` at a time in parallel, and writes the buffers to f in order
+template <typename WriteFn>
+void write_chunked(ThreadPool& pool, std::ofstream& f, size_t n, size_t grain, WriteFn&& write) {
+    std::vector<std::string> bufs(kSaveBatchChunks);
+    const size_t batch = grain * kSaveBatchChunks;
+    for (size_t start = 0; start < n; start += batch) {
+        const size_t count = std::min(batch, n - start);
+        pool.parallel_for(count, grain, [&](size_t b, size_t e) {
+            std::string& buf = bufs[b / grain];
+            buf.clear();
+            BufferWriter w(buf);
+            for (size_t i = start + b; i < start + e; ++i) write(w, i);
+        });
+        for (size_t c = 0; c * grain < count; ++c) {
+            f.write(bufs[c].data(), static_cast<std::streamsize>(bufs[c].size()));
+        }
+    }
+}
 
 class Reader {
 public:
@@ -1192,6 +1412,10 @@ public:
         std::vector<uint8_t> v(n);
         f_.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n));
         return v;
+    }
+    template <typename T>
+    void array(T* v, size_t n) {
+        f_.read(reinterpret_cast<char*>(v), static_cast<std::streamsize>(n * sizeof(T)));
     }
     bool ok() const { return static_cast<bool>(f_); }
 private:
@@ -1219,62 +1443,31 @@ bool Simulation::save_state(const std::string& filename) const {
     w.put(world_.seed());
     w.put(world_.tick());
 
-    // Burning tiles (occupancy comes from the plants' cells)
-    std::vector<GridCoord> burning;
-    for (int32_t y = 0; y < static_cast<int32_t>(world_.height()); ++y) {
-        for (int32_t x = 0; x < static_cast<int32_t>(world_.width()); ++x) {
-            if (world_.cell_at(x, y).fire_ticks > 0) burning.push_back({x, y});
-        }
-    }
+    // Burning tiles (occupancy comes from the plants' cells), from the
+    // world's burning list rather than a scan of the grid
+    const std::vector<size_t> burning = world_.burning_tiles();
+    const size_t width = world_.width();
     w.put(static_cast<uint64_t>(burning.size()));
-    for (const GridCoord& p : burning) {
-        const WorldCell& wc = world_.cell_at(p);
-        w.put(p.x);
-        w.put(p.y);
+    for (size_t idx : burning) {
+        const WorldCell& wc = world_.cells_data()[idx];
+        w.put(static_cast<int32_t>(idx % width));
+        w.put(static_cast<int32_t>(idx / width));
         w.put(wc.fire_ticks);
         w.put(static_cast<uint8_t>(wc.cell_type));
     }
 
     w.put(static_cast<uint64_t>(plants_.size()));
-    for (const auto& plant : plants_) {
-        w.put(plant.id());
-        w.put(plant.primary_position().x);
-        w.put(plant.primary_position().y);
-        w.put(static_cast<uint8_t>(plant.is_alive()));
-        w.put(plant.age());
-        w.put(plant.resources().energy);
-        w.put(plant.resources().water);
-        w.put(plant.resources().nutrients);
-        w.put(static_cast<uint32_t>(plant.cells().size()));
-        for (const auto& cell : plant.cells()) {
-            w.put(static_cast<uint8_t>(cell.type));
-            w.put(cell.position.x);
-            w.put(cell.position.y);
-            w.put(static_cast<uint8_t>(cell.enabled));
-            w.put(cell.age_ticks);
-        }
-        w.bytes(plant.brain().memory());
-        w.bytes(plant.brain().inactive_memory());
-        w.put(plant.brain().ip());
-        w.put(plant.brain().last_register());
-    }
+    write_chunked(*pool_, file, plants_.size(), kSavePlantChunk,
+                  [&](BufferWriter& bw, size_t i) { write_plant(bw, plants_[i]); });
 
     w.put(static_cast<uint64_t>(seeds_.size()));
-    for (const auto& seed : seeds_) {
-        w.bytes(seed.genome);
-        w.bytes(seed.inactive_genome);
-        w.put(seed.energy);
-        w.put(seed.water);
-        w.put(seed.nutrients);
-        w.put(seed.position.x);
-        w.put(seed.position.y);
-        w.put(seed.velocity.x);
-        w.put(seed.velocity.y);
-        w.put(seed.mother_id);
-        w.put(seed.father_id);
-        w.put(static_cast<uint8_t>(seed.in_flight));
-        w.put(seed.flight_ticks_remaining);
-    }
+    write_chunked(*pool_, file, seeds_.size(), kSaveSeedChunk,
+                  [&](BufferWriter& bw, size_t i) { write_seed(bw, seeds_[i]); });
+
+    // Soil: the two stock arrays as they are in memory
+    w.put(static_cast<uint64_t>(world_.tile_count()));
+    w.array(world_.water_levels(), world_.tile_count());
+    w.array(world_.nutrient_levels(), world_.tile_count());
 
     file.close();
     std::error_code ec;
@@ -1294,7 +1487,7 @@ void Simulation::load_state(const std::string& filename) {
 
     const uint32_t magic = r.get<uint32_t>();
     const uint32_t version = r.get<uint32_t>();
-    if (!r.ok() || magic != kSaveMagic || (version != 1 && version != 2)) {
+    if (!r.ok() || magic != kSaveMagic || version < 1 || version > kSaveVersion) {
         return;  // Invalid file
     }
 
@@ -1307,7 +1500,7 @@ void Simulation::load_state(const std::string& filename) {
 
     // Start from a fresh world with the saved dimensions and seed (terrain is
     // a function of the seed)
-    world_ = World(w, h, seed);
+    world_ = World(w, h, seed, pool_.get());
     world_.set_tick(tick);
     plants_.clear();
     seeds_.clear();
@@ -1361,11 +1554,22 @@ void Simulation::load_state(const std::string& filename) {
                 c.position.y = r.get<int32_t>();
                 c.enabled = r.get<uint8_t>() != 0;
                 c.age_ticks = r.get<uint64_t>();
+                if (version >= 4) {
+                    c.shade = r.get<uint16_t>();
+                    c.exposed_sides = r.get<uint8_t>();
+                } else if (version == 3) {
+                    r.get<uint8_t>();  // shade_distance of the old rule
+                    c.exposed_sides = r.get<uint8_t>();
+                }
             }
             std::vector<uint8_t> genome = r.bytes();
             std::vector<uint8_t> inactive = r.bytes();
             const uint16_t ip = r.get<uint16_t>();
             const uint8_t last_register = r.get<uint8_t>();
+            // Older saves have no (version 3: an outdated) environment
+            // cache: refresh before first use
+            const bool saved_dirty = version >= 3 ? r.get<uint8_t>() != 0 : true;
+            const bool env_dirty = version >= 4 ? saved_dirty : true;
             if (!r.ok()) break;
 
             plants_.emplace_back(id, GridCoord{px, py}, genome, inactive);
@@ -1373,6 +1577,7 @@ void Simulation::load_state(const std::string& filename) {
             plant.resources() = res;
             plant.set_age(age);
             plant.restore_cells(std::move(cells));
+            plant.set_env_dirty(env_dirty);
             plant.brain().set_ip(ip);
             plant.brain().set_last_register(last_register);
             if (!alive) plant.kill();
@@ -1398,6 +1603,24 @@ void Simulation::load_state(const std::string& filename) {
             seeds_.push_back(std::move(s));
         }
 
+        if (version >= 3) {
+            const uint64_t tiles = r.get<uint64_t>();
+            if (r.ok() && tiles == world_.tile_count()) {
+                r.array(world_.water_levels(), world_.tile_count());
+                r.array(world_.nutrient_levels(), world_.tile_count());
+                if (!r.ok()) {
+                    // Truncated: back to the initial level rather than half a map
+                    const float level = get_config().soil_initial_level;
+                    float* wl = world_.water_levels();
+                    float* nl = world_.nutrient_levels();
+                    pool_->parallel_for(world_.tile_count(), size_t{1} << 16, [&](size_t b, size_t e) {
+                        std::fill(wl + b, wl + e, level);
+                        std::fill(nl + b, nl + e, level);
+                    });
+                }
+            }
+        }
+
         // Burning tiles; cell_type matters for tiles no plant occupies
         for (const auto& f : fires) {
             if (!world_.in_bounds(f.pos)) continue;
@@ -1407,24 +1630,31 @@ void Simulation::load_state(const std::string& filename) {
     }
 
     // Plants are kept in id order; files written by save_state already are.
-    std::stable_sort(plants_.begin(), plants_.end(),
-        [](const Plant& a, const Plant& b) { return a.id() < b.id(); });
+    auto by_id = [](const Plant& a, const Plant& b) { return a.id() < b.id(); };
+    if (!std::is_sorted(plants_.begin(), plants_.end(), by_id)) {
+        std::stable_sort(plants_.begin(), plants_.end(), by_id);
+    }
 
-    // Rebuild grid occupancy from the plants' cells
-    for (const auto& plant : plants_) {
+    // Rebuild grid occupancy from the plants' cells, in parallel over plants
+    // (no two plants' cells share a tile in a valid state), then the shade
+    // map from the grid (parallel over row chunks)
+    pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t i) {
+        const Plant& plant = plants_[i];
         for (const auto& cell : plant.cells()) {
             if (!world_.in_bounds(cell.position)) continue;
-            WorldCell& wc = world_.cell_at(cell.position);
+            WorldCell& wc = world_.cells_data()[world_.index(cell.position.x, cell.position.y)];
             wc.plant_id = plant.id();
             wc.cell_type = cell.type;
         }
-    }
+    });
+    world_.rebuild_shade(pool_.get());
 
     // Saves from before detached cells were pruned can hold cells cut off
-    // from their primary; drop them so the loaded state is valid.
-    for (auto& plant : plants_) {
-        if (plant.is_alive()) plant.prune_detached_cells(world_);
-    }
+    // from their primary; drop them so the loaded state is valid. A plant
+    // only clears its own tiles.
+    pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t i) {
+        if (plants_[i].is_alive()) plants_[i].prune_detached_cells(world_);
+    });
 }
 
 }  // namespace pbg

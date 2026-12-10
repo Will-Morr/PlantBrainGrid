@@ -51,13 +51,20 @@ To watch a simulation, use `plantbraingrid.visualization.run_viewer(sim, ...)`.
 It ticks the sim on a `SimRunner` (its own C++ thread, no GIL) and the window
 draws only the frames the runner publishes, so neither waits for the other.
 While a runner is started, read the sim only through `runner.latest_frame()`
-and `world.terrain_view()`; anything else races with the ticking thread.
+and `world.supply_view()` (the static supply maps); anything else, including
+the soil stock and light, races with the ticking thread. Ask the runner for
+those with `runner.set_layers(water=, nutrients=, light=)` (then
+`frame.water` / `.nutrients` / `.light`) or `runner.set_probe(x, y)` (one
+tile, `frame.probe`).
 
 Without a runner, `Simulation.advance_tick()` and `run()` release the GIL
 (callbacks re-take it). Avoid `sim.plants()` on big populations: it builds a
 Python list of every plant. Use `sim.plant_count()`,
 `sim.plants_in_rect(x0, y0, x1, y1)`, `sim.find_plant(id)` and
-`world.view(x, y, w, h)` (NumPy arrays of a grid rectangle) instead.
+`world.view(x, y, w, h)` (NumPy arrays of a grid rectangle: `water` and
+`nutrients` are the current soil stock, `water_supply` / `nutrient_supply`
+the fixed per-tick supply before the season, `light` the 0..1 leaf
+efficiency before the season's light) instead.
 
 ## Reverse engineering brains
 
@@ -104,7 +111,9 @@ tools/brain_probe.py probe runs/<run> --plant ID --ticks 200 --render body.png  
 ```
 
 In Python, `plantbraingrid.body_render` has `layout_of(plant)`,
-`economics(layout, sim, plant)` (costs and income from the live config),
+`economics(layout, sim, plant)` (costs, this tick's leaf income with shade,
+root draw from the current soil, water upkeep by exposed sides, from the live
+config),
 `render_card`, `render_gallery`, `render_timeline` and `draw_body` (one
 matplotlib axes). `tools/generate_overview.py` draws its body plans with the
 same code, so fix or restyle bodies there.
@@ -127,11 +136,12 @@ See `PERFORMANCE.md`. `plantbraingrid_bench` times each tick phase;
 
 See `ARCHITECTURE.md` for full details. Key components:
 
-- **World Grid** (`src/core/world.*`): 2D grid with water/nutrients (Perlin noise), discrete seasons (global light), fire
+- **World Grid** (`src/core/world.*`): 2D grid; soil water/nutrient stock in per-tile arrays that roots drain and that refill from a static Perlin supply every `soil_update_interval` ticks (then diffuse), discrete seasons (global light), fire
 - **Plant** (`src/core/plant.*`): Entity with a connected body of cells, resources, brain
 - **Plant Cells** (`src/core/plant_cell.*`): SmallLeaf, BigLeaf, FiberRoot, TapRoot, Anther, Bark, Thorn, FireStarter, Store{Energy,Water,Nutrients}, Haustorium
 - **Brain VM** (`src/core/brain.*`): Bytecode interpreter, 1024-byte memory, 54 instructions (reference: README "Brain VM Instructions")
-- **Resources** (`src/core/resources.*`): One pool per plant: income from leaves and roots, maintenance, storage caps
+- **Resources** (`src/core/resources.*`): One pool per plant: leaf income × season light × shade efficiency, root draw from the tile's stock, maintenance (water × exposed-side factor), storage caps; per-cell exposure cache and per-plant own-shade share (rules: README "Resources")
+- **Shade map** (`World::shade_points`): uint16 shade points per tile, every leaf adds `10 − d` within Manhattan distance 10; kept exact by `World::set_occupant` / `clear_occupant`, which every write of a tile's `plant_id` / `cell_type` must go through (`World::shade_mismatches` checks it)
 - **Reproduction** (`src/core/reproduction.*`): Seeds, mate selection, recombination, mutation
 
 ## Brain VM Instruction Categories
@@ -147,8 +157,8 @@ Brain execution: `opcode = memory[ip] % NUM_OPCODES`, then execute with args fro
 ## Key Design Decisions
 
 1. **Determinism**: All randomness comes from streams keyed by (seed, tick, purpose, entity) (`rng.hpp`); same seed = identical simulation, for any thread count
-2. **Resources**: One pool per plant; cells don't move resources between each other
-3. **Plant death**: When primary cell is destroyed, at `max_plant_age`, or when energy or water reaches 0 after a resource tick. Nutrients at 0 do not cause death. Brain errors never cause death. Cells cut off from the primary cell (by fire, age, displacement, REMOVE_CELL or thorns) die.
+2. **Resources**: One pool per plant; cells don't move resources between each other. Roots draw `rate × min(1, stock / 50)` from their own tile's soil stock (never more than the plant can store); the soil refills from a static supply (slowing from 75 to 0 at 100) and diffuses every 8 ticks. Leaves lose output to other plants' shade points (summed shade map minus the plant's own leaves' points; SmallLeaf 1 → 0 over 0–20 points, BigLeaf over 5–25); water upkeep grows with exposed sides, cached per cell and refreshed by every plant in the tick whose world tick is a multiple of `env_refresh_interval` (also a soil-step tick) or after the plant's own cells change
+3. **Plant death**: When primary cell is destroyed, at `max_plant_age`, or when energy or water reaches 0 after a resource tick. A dead plant's water and nutrients are spread over its tiles' soil. Nutrients at 0 do not cause death. Brain errors never cause death. Cells cut off from the primary cell (by fire, age, displacement, REMOVE_CELL or thorns) die.
 4. **Mate selection**: Brain iteratively adds weighted criteria (variable length), then selects best match
 5. **Parallel tick**: Every phase runs on a thread pool. Brains build action queues; placements are judged against the state at the start of the action phase (no chaining within a tick); conflicting placements cancel out. See "Tick pipeline and threading" in `ARCHITECTURE.md`.
 6. **Non-fatal errors**: Out-of-bounds memory and instruction limits incur resource penalties, not death

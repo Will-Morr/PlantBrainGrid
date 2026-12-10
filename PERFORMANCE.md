@@ -63,6 +63,69 @@ ms (46x), random-4k-1k 125 -> 2.8 ms (45x), reproducer-2k-64k 15.9 s ->
 42 ms (375x). reproducer-4k-250k (774k plants, 233k seeds in flight) runs
 at about 2.4 ticks per second.
 
+### Behaviour change: dynamic soil, leaf shading, water upkeep by exposure
+
+The resource rework (rules in `README.md`, "Resources") changes results, so
+hashes from before it do not compare. Where its cost goes:
+
+- **Soil phase** (`soil` in the bench's phase list, `TickPhase::Soil`): runs
+  only every `soil_update_interval` (8) ticks and touches every tile once:
+  refill plus one 5-point blur, over row chunks on the pool. The stock is
+  stored apart from `WorldCell` (two float arrays), so the step reads and
+  writes 8 bytes per tile. Its cost grows with map area, not population.
+- **Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
+  leaves"): one `uint16` of shade points per tile, kept exact by adding or
+  subtracting a leaf's footprint (181 tiles at radius 10, relaxed atomic adds)
+  whenever a leaf appears on or leaves the grid (`World::set_occupant`). The
+  cost is per leaf placed or lost, inside `apply_actions`, `old_age`,
+  `thorns`, `fire_damage` and the dead-plant clearing in `seeds` /
+  `bookkeeping` (now parallel over dead plants); there is no periodic or
+  whole-map shade work in a tick. Each plant caches its own leaves' share per
+  cell, recomputed only when its cell list changed (pairwise up to 32
+  leaves, else stamped on a scratch box); per tick a leaf costs one map read
+  and a subtraction in `upkeep`. A load rebuilds the map in parallel from the
+  grid (about 25 ms for 4096 x 4096 with 262k plants on 12 threads; the
+  whole `load_state` of that state takes 1.2 s on 6 threads).
+- **Exposure cache** (in `upkeep`): each cell's exposed sides, recomputed by
+  every plant in the same tick (world tick a multiple of
+  `env_refresh_interval` = 16, which is also a soil-step tick) or after the
+  plant's own cells changed. Tick times are therefore uneven by design: the
+  periodic work (soil step, exposure refresh) lands in the same tick. Root
+  draw and the no-waste scaling add a little work per root in upkeep.
+- The saved state and `state_hash()` now include the soil (chunked on the
+  pool), so saving and hashing big maps costs more.
+
+Measured with `bench/run_suite.sh --threads 6` (Release, 12-core machine
+shared with another simulation, so +-5% is noise), ms per tick, mean (max):
+
+| scenario | phase | nearest-leaf shade (before) | shade map (after) |
+|---|---|---|---|
+| random-1k-8k | total | 18.6 (21.8) | 19.0 (21.2) |
+| | soil | 0.21 (1.43) | 0.21 (1.53) |
+| | upkeep | 0.49 (0.53) | 0.48 (0.64) |
+| | apply_actions | 0.66 (0.77) | 0.65 (0.77) |
+| random-4k-1k | total | 5.45 (21.8) | 6.09 (23.8) |
+| | soil | 2.80 (19.5) | 3.08 (20.7) |
+| | upkeep | 0.09 (0.13) | 0.11 (0.18) |
+| reproducer-512-4k | total | 1.13 (1.46) | 0.83 (1.29) |
+| | upkeep | 0.36 (0.40) | 0.24 (0.36) |
+| reproducer-2k-64k (32 ticks) | total | 12.7 (18.3) | 12.9 (20.5) |
+| | soil | 0.72 (6.16) | 0.72 (6.0) |
+| | upkeep | 2.98 (3.25) | 2.93 (5.26) |
+| | apply_actions | 0.28 (0.54) | 0.33 (0.48) |
+| | seeds + bookkeeping | 0.49 (0.67) | 0.89 (1.23) |
+
+The rule change also changes the populations (reproducer-512-4k ends with
+4.3k plants instead of 7.0k), so the reproducer rows compare similar, not
+identical, work. On reproducer-2k-64k a normal tick costs about 12 ms; the
+tick that runs the soil step and every plant's exposure refresh costs about
+20 ms (soil 6 ms, upkeep 5.3 ms instead of 2.9). Visiting plants by row on
+that tick did not help measurably, so they are visited in id order. The
+seeds and bookkeeping phases pay for subtracting dead plants' leaf
+footprints (about +0.2 ms each at 64k plants). The soil step dominates on
+big sparse maps (random-4k-1k: 3 ms mean, 20 ms on a soil tick for 16.8M
+tiles).
+
 ### Behaviour change after `b9e26d0`: local asexual fallback
 
 A plant launching a seed reproduces asexually exactly when no anther-bearing

@@ -15,6 +15,8 @@
 //     --genome PATH     reproducer genome (default: the assembled example)
 //     --ignite N        each tick, set fire to N random plant cells (and let
 //                       any cell burn regardless of water), to exercise fire
+//     --cluster F       reproducer: put the founders' lattice in the central
+//                       F x F fraction of the map (0 < F <= 1, default 1)
 //
 // Scenarios:
 //   random      random genomes, population held at --plants by auto-spawn.
@@ -26,6 +28,7 @@
 #include "core/simulation.hpp"
 #include "core/config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -56,6 +59,7 @@ struct Options {
     bool hash = false;
     std::string genome = PBG_REPRODUCER_BIN;
     int ignite = 0;
+    double cluster = 1.0;
 };
 
 [[noreturn]] void usage(const char* msg) {
@@ -81,9 +85,11 @@ Options parse(int argc, char** argv) {
         else if (a == "--hash") o.hash = true;
         else if (a == "--genome") o.genome = next();
         else if (a == "--ignite") o.ignite = std::atoi(next());
+        else if (a == "--cluster") o.cluster = std::atof(next());
         else usage(("unknown option " + a).c_str());
     }
     if (o.scenario != "random" && o.scenario != "reproducer") usage("unknown scenario");
+    if (!(o.cluster > 0.0 && o.cluster <= 1.0)) usage("--cluster must be in (0, 1]");
     return o;
 }
 
@@ -95,12 +101,15 @@ std::vector<uint8_t> load_genome(const std::string& path) {
 
 void seed_reproducers(Simulation& sim, const Options& o) {
     std::vector<uint8_t> genome = load_genome(o.genome);
-    // Square lattice with o.plants points over the world.
+    // Square lattice with o.plants points over the world (or its central
+    // cluster x cluster part).
+    const double side = o.world * o.cluster;
+    const double lo = (o.world - side) / 2;
     const double spacing = std::max(
-        2.0, std::sqrt(static_cast<double>(o.world) * o.world / static_cast<double>(o.plants)));
+        2.0, std::sqrt(side * side / static_cast<double>(o.plants)));
     size_t placed = 0;
-    for (double y = spacing / 2; y < o.world && placed < o.plants; y += spacing) {
-        for (double x = spacing / 2; x < o.world && placed < o.plants; x += spacing) {
+    for (double y = lo + spacing / 2; y < lo + side && placed < o.plants; y += spacing) {
+        for (double x = lo + spacing / 2; x < lo + side && placed < o.plants; x += spacing) {
             Plant* p = sim.add_plant({static_cast<int32_t>(x), static_cast<int32_t>(y)}, genome);
             if (!p) continue;
             p->resources() = Resources{500.0f, 300.0f, 200.0f};
@@ -144,11 +153,20 @@ int main(int argc, char** argv) {
     sim.reset_phase_timings();
     uint64_t combined = 1469598103934665603ull;
     double hash_ms = 0.0;
+    double max_tick_ms = 0.0;
+    double phase_max[kNumTickPhases] = {};
     size_t plant_sum = 0, seed_sum = 0, cell_sum = 0;
 
     auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < o.ticks; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const PhaseTimings before = sim.phase_timings();
         tick();
+        for (size_t p = 0; p < kNumTickPhases; ++p) {
+            phase_max[p] = std::max(phase_max[p], sim.phase_timings().ms[p] - before.ms[p]);
+        }
+        max_tick_ms = std::max(max_tick_ms, std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count());
         plant_sum += sim.plants().size();
         seed_sum += sim.seeds().size();
         if (o.hash) {
@@ -168,9 +186,10 @@ int main(int argc, char** argv) {
                 o.scenario.c_str(), o.world, sim.thread_count(), o.ticks,
                 static_cast<size_t>(plant_sum / n), static_cast<size_t>(seed_sum / n));
     if (o.hash) std::printf(" cells=%zu", static_cast<size_t>(cell_sum / n));
-    std::printf("\n  %-16s %9.2f ms/tick\n", "total", wall_ms / n);
+    std::printf("\n  %-16s %9.2f ms/tick  (max %.2f)\n", "total", wall_ms / n, max_tick_ms);
     for (size_t p = 0; p < kNumTickPhases; ++p) {
-        std::printf("  %-16s %9.2f\n", tick_phase_name(static_cast<TickPhase>(p)), t.ms[p] / n);
+        std::printf("  %-16s %9.2f          (max %.2f)\n", tick_phase_name(static_cast<TickPhase>(p)),
+                    t.ms[p] / n, phase_max[p]);
     }
     if (o.hash) {
         std::printf("hash=%016llx\n", static_cast<unsigned long long>(combined));

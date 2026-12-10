@@ -16,19 +16,40 @@ PlantBrainGrid is a plant evolution simulation where plants grow, compete for re
 
 ### 1. World Grid (`src/core/world.hpp`)
 
-A flat `width * height` array of 24-byte `WorldCell`s (`index = y * width + x`):
+A flat `width * height` array of 16-byte `WorldCell`s (`index = y * width + x`):
 
 ```
 WorldCell
 ├── plant_id: uint64_t      // owning plant, 0 = empty
-├── water_level: float      // Perlin noise terrain, fixed by the world seed
-├── nutrient_level: float   // separate Perlin noise
 ├── fire_ticks: uint16_t    // ticks of fire left, 0 = not burning
 └── cell_type: CellType     // type of the occupying cell (valid when plant_id != 0)
 ```
 
-The world also holds the tick, the seed and the list of burning tiles. Light
-is global, not per tile: it comes from the current season.
+The soil lives beside the grid in separate per-tile float arrays (same
+index), so the soil step streams 8 bytes per tile:
+
+```
+World
+├── water, nutrients               // current stock, start at soil_initial_level
+├── water_supply, nutrient_supply  // static per-tick supply: Perlin terrain × *_supply_scale
+└── shade                          // uint16 shade points per tile (derived from the grid)
+```
+
+The world also holds the tick, the seed and the list of burning tiles. Season
+light is global; each leaf's share of it depends on shading (below).
+
+**Soil** (rules in `README.md`, "Resources"): every `soil_update_interval`
+ticks `World::step_soil` refills each tile by supply × season multiplier ×
+interval (full speed up to `soil_refill_falloff_level`, linearly slower to
+nothing at `soil_capacity`, never carried past the capacity by the refill
+itself) and then applies one 5-point blur, `new = c + soil_diffusion × Σ(n −
+c)`, from a snapshot, skipping neighbours off the map (mass is conserved).
+It runs over row chunks on the thread pool; each chunk computes its edge
+rows' post-refill values first, so no chunk reads another's tiles while they
+change and the result does not depend on the thread count. Roots draw in
+upkeep (each plant only touches its own tiles: a tile holds one cell), and
+dead plants' water and nutrients are added to their tiles' stock in id order
+during bookkeeping.
 
 **Seasons** are discrete: a cycle of `season_cycle_length` ticks (default 800)
 split into Spring, Summer, Fall and Winter, each with its own light, water and
@@ -58,12 +79,60 @@ Cell types and their costs are in `README.md` ("Cell Types") and
 another plant by displacing its cell), 4-adjacent to the plant, and not next
 to another plant's Thorn.
 
-**Resources** (`src/core/resources.cpp`) are one pool per plant, with no flow
-between cells: each tick enabled leaves add energy (× light), roots add water
-and nutrients from their own tiles (× season multipliers), the primary adds a
-little water, every cell pays maintenance (disabled ones too), and each store
-is capped at `base_resource_cap` plus `store_capacity_bonus` per matching
-Store cell. A plant whose energy or water reaches 0 dies.
+**Resources** (`src/core/resources.cpp`, rules in `README.md` "Resources")
+are one pool per plant, with no flow between cells. `ResourceSystem::process_tick`
+makes one pass over the cells: enabled leaves add rate × season light × light
+efficiency; enabled roots (and the primary, water only) each want
+`rate × min(1, stock / soil_draw_falloff_level)` from their own tile; every
+cell, disabled ones too, pays maintenance, with water maintenance × 
+`(water_exposure_base + water_exposure_step × exposed sides)`. If the summed
+draw exceeds the free storage (cap − current), every draw is scaled by the
+same factor; the draws are then taken from the tiles, the income added and
+clamped to the caps (`base_resource_cap` plus `store_capacity_bonus` per
+matching Store cell), and maintenance paid. A plant whose energy or water
+reaches 0 dies.
+
+**Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
+leaves"): `World` keeps one `uint16` of shade points per tile, the sum over
+every leaf on the grid (SmallLeaf or BigLeaf, enabled or not, any plant) of
+`R − d` at Manhattan distance `d < R` (`R` = `leaf_shade_radius`, at most
+40 so a tile's sum fits 16 bits). It is exact at all times: every change of a
+tile's `plant_id` / `cell_type` goes through `World::set_occupant` /
+`clear_occupant`, which add a leaf's footprint when a leaf appears on a tile
+and subtract it when one disappears (a leaf replaced by a leaf changes
+nothing). The call sites are: placing a cell (`Plant::place_cell*`), removing
+one (`Plant::remove_cell`, which pruning, culling by age, fire and thorns go
+through), the grid commit of `apply_actions` (placements, displacements,
+REMOVE_CELL), new plants (`add_plant`, germination) and clearing dead plants'
+tiles (`remove_dead_plants`). Several of these run in parallel phases, so the
+footprint is added with relaxed atomic adds; integer adds commute, so the
+map does not depend on order or thread count. Only upkeep and the views read
+the map, and no phase writes it while another reads it. `load_state` writes
+occupancy directly and then rebuilds the map from the grid
+(`World::rebuild_shade`: parallel over row chunks, each chunk summing the
+leaves within reach of its own rows); so does the first tick after the
+radius setting changes. `World::shade_mismatches` compares the map with a
+from-scratch rebuild (tests use it after long randomized runs). The map is
+not saved.
+
+**A leaf's shade** is the map's points on its tile minus its own plant's
+share. The share depends only on the plant's cell list, so each plant caches
+it per cell (`Plant::own_shade`: pairwise sums for up to 32 leaves, else
+footprints stamped on a scratch box over the plant's leaves) and recomputes it
+when its cell list changed. Upkeep then does one map read and one subtraction
+per leaf and stores the result in `PlantCell::shade` (`uint16`, in padding)
+for reporting; there is no periodic shade work and no staleness.
+
+**Exposure cache**: each `PlantCell` caches `exposed_sides` (4-neighbours
+holding no plant cell, off-map counts as exposed), a byte in padding. Every
+plant recomputes it in the same tick, the one whose world tick is a multiple
+of `env_refresh_interval` (16; keep it a multiple of `soil_update_interval`
+so that tick is also a soil-step tick), and at the next upkeep after its own
+cell list changed (`Plant::env_dirty`, set on add/remove/restore and for new
+plants), so values about other plants can be up to `env_refresh_interval − 1`
+ticks old but a plant's own changes never use a stale or default value. The
+exposure, the cached shade and the dirty flag are saved and hashed; the own
+shade share is derived (recomputed after a load).
 
 ### 3. Brain VM (`src/core/brain.hpp`)
 
@@ -175,15 +244,22 @@ PlantBrainGrid/
 
 ## State Serialization
 
-`Simulation::save_state` / `load_state` (format version 2, documented in
+`Simulation::save_state` / `load_state` (format version 4, documented in
 `simulation.cpp`) write the complete state: tick, next plant id, world size and
-seed, burning tiles, every plant (cells with age and enabled flag, resources,
-age, both genomes, brain instruction pointer and last register) and every seed.
-Terrain is regenerated from the seed and grid occupancy from the plants' cells.
+seed, burning tiles, every plant (cells with age, enabled flag, cached
+shade (u16) and exposed sides, resources, age, both genomes, brain
+instruction pointer, last register and the environment dirty flag), every
+seed, and the water and nutrient stock of every tile. The supply maps are
+regenerated from the seed, grid occupancy from the plants' cells and the
+shade map from the grid.
 There is no generator state to save: all randomness is keyed by (seed, tick,
 ...), so a loaded simulation continues bit-identically
 (`tests/cpp/test_determinism.cpp`, "Save and load resume a simulation
-exactly"). Version 1 files (primary cells only) still load. The 40-byte header
+exactly"). Version 3 files (the nearest-leaf rule: a u8 shade distance per
+cell where version 4 has the u16 shade) load with the distance ignored, the
+exposed sides kept and every plant marked dirty. Version 2 files (no soil, no environment cache) still load with
+every tile at `soil_initial_level` and every plant marked dirty, so the run
+continues from full soil; version 1 files (primary cells only) load the same way. The 40-byte header
 layout is unchanged, so `tools/` can read width, height, seed and tick directly.
 
 Config and auto-spawn settings are not saved.
@@ -206,8 +282,9 @@ Config and auto-spawn settings are not saved.
 | Phase | Parallel over | Notes |
 |---|---|---|
 | World update | — | Seasons rewrite light only when it changes; fire visits only burning cells |
+| Soil | row chunks | Every `soil_update_interval` ticks: refill and one diffusion pass (`World::step_soil`) |
 | Fire damage | — | Cells whose fire burned out this tick |
-| Upkeep | plants | Primary check, resource income and maintenance, starvation |
+| Upkeep | plants | Primary check, exposure refresh when due (every plant in the same tick), own-shade refresh when the plant changed, leaf income from the shade map, root draw (writes only the plant's own tiles' soil), maintenance, starvation |
 | Brains | plants | Queue actions; `RANDOMIZE` uses the plant's own stream |
 | Mate selection | launching plants | `MateIndex` buckets anther-bearing plants by position (32-cell buckets) with the fields scoring needs; the radius is clamped to [`max_mate_distance`, `max_mate_search_radius`] (default 32–64) |
 | Seed creation | plants | Toggles, seeds, ageing; a mother only reads her mate's genome. With no anther-bearing plant in mate range, the seed is asexual. A seed with less energy than its primary cell's first maintenance is not made (`seeds_discarded`) |
@@ -216,7 +293,7 @@ Config and auto-spawn settings are not saved.
 | Thorns | attackers, then victims | Hits found from current state, applied per victim |
 | Haustoria | thieves, victims, thieves | Victims pay thieves in thief-id order from what they had; thieves then collect |
 | Seeds | seeds | Flight in parallel; germination in launch order (first seed on a free tile wins) |
-| Bookkeeping | — | Remove dead plants, auto-spawn, callbacks |
+| Bookkeeping | dead plants, then — | Clear dead plants' tiles (parallel; a tile has one owner), then in id order deposit their water and nutrients on their tiles and call the death callbacks; auto-spawn |
 
 **Randomness** (`src/core/rng.hpp`): there is no shared generator. Every draw comes from a SplitMix64 stream keyed by `(world seed, tick, purpose, entity...)`: brains by plant id, mate-score noise by (mother, candidate), seed genetics by (mother, launch index), auto-spawn by attempt. Nothing depends on the order entities are visited in.
 
@@ -236,6 +313,16 @@ by one parallel copy of the viewport; with no viewer, nothing is published.
 When a tile is smaller than a pixel the viewer asks for every Nth tile, so a
 frame holds about as many tiles as the screen has pixels. Running on a
 runner gives the same results as calling `advance_tick` directly.
+
+Soil stock and light change every tick, so a viewer gets them through the
+frame too: `set_layers` asks for water stock, nutrient stock and/or the light
+map of the same tiles (each copied in parallel on the sim's pool, only while
+requested), and `set_probe(x, y)` for every value of one tile. The light
+layer is a plain parallel copy of the shade map (raw points, plus the light
+a new SmallLeaf would get). The
+static supply maps are read directly (`World.supply_view`). Frames are
+recycled through a small pool once the viewer drops them, and their arrays
+are never zero-filled, so steady-state publishing allocates no tile arrays.
 
 On a 2048 x 2048 world with about 50k plants (6 cores), the sim keeps about
 91% of its speed with the viewer drawing at 55 fps, at any zoom.

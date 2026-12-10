@@ -11,6 +11,19 @@ namespace pbg {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr size_t kTraceHistory = 200;
+// Recycled frames kept for reuse; a viewer holds one or two at a time
+constexpr size_t kFramePoolSize = 4;
+
+// Size a frame array to n elements without zero-filling or copying it: the
+// threads that fill it touch its pages first. Allocates only when it grows.
+template <typename T>
+void size_uninit(TileArray<T>& v, size_t n) {
+    if (v.capacity() < n) {
+        TileArray<T>().swap(v);
+        v.reserve(n);
+    }
+    v.resize(n);
+}
 }  // namespace
 
 size_t prune_checkpoints(const std::string& directory, size_t keep_recent, uint64_t keep_every) {
@@ -138,6 +151,29 @@ void SimRunner::set_selected(uint64_t plant_id) {
     cv_.notify_all();
 }
 
+void SimRunner::set_layers(uint32_t layers) {
+    layers &= kFrameWater | kFrameNutrients | kFrameLight;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (layers == control_.layers) return;
+        control_.layers = layers;
+        control_.dirty = true;
+    }
+    cv_.notify_all();
+}
+
+void SimRunner::set_probe(int32_t x, int32_t y) {
+    if (x < 0 || y < 0) x = y = -1;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (x == control_.probe_x && y == control_.probe_y) return;
+        control_.probe_x = x;
+        control_.probe_y = y;
+        control_.dirty = true;
+    }
+    cv_.notify_all();
+}
+
 void SimRunner::set_autosave(uint64_t every, const std::string& directory) {
     std::lock_guard<std::mutex> lock(mutex_);
     control_.autosave_every = every;
@@ -186,8 +222,32 @@ void SimRunner::record_trace() {
     }
 }
 
+std::shared_ptr<Frame> SimRunner::acquire_frame() {
+    std::unique_ptr<Frame> f;
+    {
+        std::lock_guard<std::mutex> lock(frame_pool_->mutex);
+        if (!frame_pool_->free.empty()) {
+            f = std::move(frame_pool_->free.back());
+            frame_pool_->free.pop_back();
+        }
+    }
+    if (!f) f = std::make_unique<Frame>();
+    // The last owner (viewer or runner, any thread) hands the frame back
+    std::weak_ptr<FramePool> pool = frame_pool_;
+    return std::shared_ptr<Frame>(f.release(), [pool](Frame* p) {
+        if (auto fp = pool.lock()) {
+            std::lock_guard<std::mutex> lock(fp->mutex);
+            if (fp->free.size() < kFramePoolSize) {
+                fp->free.emplace_back(p);
+                return;
+            }
+        }
+        delete p;
+    });
+}
+
 void SimRunner::publish(const Control& c, const TickStats& last, double tps) {
-    auto f = std::make_shared<Frame>();
+    std::shared_ptr<Frame> f = acquire_frame();
     f->sequence = ++sequence_;
     f->tick = sim_.tick();
     f->plant_count = sim_.plants().size();
@@ -198,8 +258,9 @@ void SimRunner::publish(const Control& c, const TickStats& last, double tps) {
     f->paused = c.paused && c.steps == 0;
     f->error = error_;
 
-    const int32_t w = static_cast<int32_t>(sim_.world().width());
-    const int32_t h = static_cast<int32_t>(sim_.world().height());
+    const World& world = sim_.world();
+    const int32_t w = static_cast<int32_t>(world.width());
+    const int32_t h = static_cast<int32_t>(world.height());
     const int32_t x0 = std::clamp(c.vx, 0, w), y0 = std::clamp(c.vy, 0, h);
     const int32_t x1 = std::clamp(c.vx + std::max(c.vw, 0), x0, w);
     const int32_t y1 = std::clamp(c.vy + std::max(c.vh, 0), y0, h);
@@ -211,12 +272,42 @@ void SimRunner::publish(const Control& c, const TickStats& last, double tps) {
     f->cols = (f->width + f->stride - 1) / f->stride;
     f->rows = (f->height + f->stride - 1) / f->stride;
     const size_t n = static_cast<size_t>(f->rows) * static_cast<size_t>(f->cols);
-    f->plant_id.resize(n);
-    f->cell_type.resize(n);
-    f->fire_ticks.resize(n);
+    f->layers = c.layers;
+    size_uninit(f->plant_id, n);
+    size_uninit(f->cell_type, n);
+    size_uninit(f->fire_ticks, n);
+    // Unrequested layers keep their capacity for when they are asked for again
+    size_uninit(f->water, (c.layers & kFrameWater) ? n : 0);
+    size_uninit(f->nutrients, (c.layers & kFrameNutrients) ? n : 0);
+    size_uninit(f->shade, (c.layers & kFrameLight) ? n : 0);
+    size_uninit(f->light, (c.layers & kFrameLight) ? n : 0);
     sim_.copy_view(x0, y0, x1, y1, f->stride,
-                   f->plant_id.data(), f->cell_type.data(), f->fire_ticks.data());
+                   f->plant_id.data(), f->cell_type.data(), f->fire_ticks.data(),
+                   (c.layers & kFrameWater) ? f->water.data() : nullptr,
+                   (c.layers & kFrameNutrients) ? f->nutrients.data() : nullptr);
+    if (c.layers & kFrameLight) {
+        sim_.copy_shade_view(x0, y0, x1, y1, f->stride, f->shade.data(), f->light.data());
+    }
 
+    f->probe = TileProbe{};
+    if (c.probe_x >= 0 && c.probe_y >= 0 && world.in_bounds(c.probe_x, c.probe_y)) {
+        TileProbe& p = f->probe;
+        p.valid = true;
+        p.x = c.probe_x;
+        p.y = c.probe_y;
+        const WorldCell& cell = world.cell_at(p.x, p.y);
+        p.plant_id = cell.plant_id;
+        p.cell_type = cell.is_occupied() ? static_cast<uint8_t>(cell.cell_type) : 0;
+        p.water = world.water_level(p.x, p.y);
+        p.nutrients = world.nutrient_level(p.x, p.y);
+        p.water_supply = world.water_supply_at(p.x, p.y);
+        p.nutrient_supply = world.nutrient_supply_at(p.x, p.y);
+        p.shade = world.shade_at(p.x, p.y);
+        p.light = leaf_shade_efficiency(CellType::SmallLeaf, p.shade);
+        p.big_leaf_light = leaf_shade_efficiency(CellType::BigLeaf, p.shade);
+    }
+
+    f->selected.reset();
     if (traced_id_ != 0) {
         PlantSnapshot s;
         s.id = traced_id_;
@@ -234,9 +325,13 @@ void SimRunner::publish(const Control& c, const TickStats& last, double tps) {
         f->selected = std::move(s);
     }
 
-    std::lock_guard<std::mutex> lock(frame_mutex_);
-    frame_ = std::move(f);
-    frame_consumed_ = false;
+    std::shared_ptr<const Frame> previous = std::move(f);
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        frame_.swap(previous);
+        frame_consumed_ = false;
+    }
+    // `previous` is released here, outside the lock (possibly into the pool)
 }
 
 void SimRunner::loop() {

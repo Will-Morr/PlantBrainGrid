@@ -47,14 +47,27 @@ float PerlinNoise::grad(int hash, float x, float y) const {
     return 0.0f;
 }
 
+namespace {
+
+// std::floor for the coordinates noise() sees (|v| < 2^31), without a libm
+// call; bit-identical to it
+inline int floor_int(float v) {
+    const int i = static_cast<int>(v);  // truncates towards zero
+    return v < static_cast<float>(i) ? i - 1 : i;
+}
+
+}  // namespace
+
 float PerlinNoise::noise(float x, float y) const {
     // Find unit grid cell containing point
-    int xi = static_cast<int>(std::floor(x)) & 255;
-    int yi = static_cast<int>(std::floor(y)) & 255;
+    const int fx = floor_int(x);
+    const int fy = floor_int(y);
+    int xi = fx & 255;
+    int yi = fy & 255;
 
     // Relative position within cell
-    float xf = x - std::floor(x);
-    float yf = y - std::floor(y);
+    float xf = x - static_cast<float>(fx);
+    float yf = y - static_cast<float>(fy);
 
     // Fade curves
     float u = fade(xf);

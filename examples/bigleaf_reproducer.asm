@@ -1,38 +1,42 @@
-; Big Leaf reproducer (MVP)
+; Big Leaf reproducer — reproducer.asm with ONE byte changed
 ;
-; One BigLeaf, one FiberRoot, one Anther. Seeds and timing are as in
-; reproducer.asm, but the leaf goes down first: a seed's ~39 energy covers the
-; 25-energy BigLeaf, whose 5 energy a tick then pays for the root and anther.
+; Identical to reproducer.asm except that the first leaf (+1,0, placed at
+; tick 26) is a BigLeaf instead of a SmallLeaf: one genome byte (the
+; PLACE_CELL type operand, 2 -> 3). Program, waits and seed are the same, so
+; read reproducer.asm for how it works.
 ;
-; Body: Primary + BigLeaf (+1,0) + FiberRoot (+0,+1) + Anther (+0,-1)
-;   Build: 25 + 8 + 10 = 43 energy, 10 nutrients
-;   Upkeep: BigLeaf 0.4 water + 0.3 nutrients a tick; primary, root and anther
-;   0.5 energy a tick
+; Body: Primary + FiberRoot (0,+1) + BigLeaf (+1,0) + SmallLeaf (-1,0)
+;       + Anther (0,-1)
+;   Build: 8 + 25 + 10 + 10 = 53 energy, and 10 nutrients for the BigLeaf.
+;   Upkeep: as reproducer.asm, plus 0.3 nutrients a tick for the BigLeaf.
+;   Income: (5 + 1.5) × light × shade efficiency, against 0.5 energy upkeep;
+;   a BigLeaf keeps full output up to 5 shade points (a SmallLeaf only at 0).
 ;
-; Only viable in parts of the map: the root's income is the tile's water and
-; nutrient level times its rate, and nutrients come in patches (most tiles
-; have none), so plants live only where the root sits on wet, nutrient-rich
-; ground. With founders spread over the map (single_reproducer.py --spread)
-; the few that land on a patch take hold and spread from there.
+; The seed's 59 energy and 20 nutrients pay for the root (tick 1), 25 ticks
+; of upkeep and the BigLeaf (tick 26); after that the root has to draw the
+; BigLeaf's 0.3 nutrients a tick from the soil. So this plant lives only
+; where the soil has nutrients: on land with no nutrient supply it dies of
+; nutrient shortage once the stock there is used up (a plant whose nutrients
+; drop below 0 dies, and a BigLeaf placement is charged even if it cannot be
+; paid for).
 
-    JUMP main   ; bytes 0-2 (registers; execution starts at byte 8)
-    .db 0x00    ; byte 3: scratch
-    .db 0x00    ; byte 4: scratch
-    .db 0x00    ; byte 5: unused
-    .db 0x00    ; byte 6: unused
+    JUMP main   ; bytes 0-2
+    .fill 4, 0x00   ; bytes 3-6: unused
 
     .fill 50, 0x00
 main:
-    PLACE_CELL BigLeaf,   +1,  0
-    .fill 25, 0x01
     PLACE_CELL FiberRoot, +0, +1
+    .fill 25, 0x01
+    PLACE_CELL BigLeaf,    +1,  0             ; the one change from reproducer.asm
+    .fill 25, 0x01
+    PLACE_CELL SmallLeaf, -1,  0
     .fill 25, 0x01
     PLACE_CELL Anther,    +0, -1
     .fill 25, 0x01
 
-reproduce:
-    .fill 100, 0x01
+    .fill 100, 0x01             ; wait before launching
 
     MATE_BY_SIZE 128, 1
-    LAUNCH_SEED RandomMix, 100, 10, 50, 15, +0, +0, random
-    JUMP 0
+    LAUNCH_SEED RandomMix, 150, 10, 50, 15, +0, +0, random
+    .fill 50, 0x01              ; wait after launching
+    JUMP 0x16

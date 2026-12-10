@@ -810,9 +810,16 @@ def render_body_command(sim, pid: int, ctx: dict, args) -> None:
         print(f"{header}: {len(layout) + 1} cells: {body_key(layout)}")
         if econ:
             names = ("energy", "water", "nutrients")
-            print("income/upkeep/net per tick now: " + "; ".join(
+            print("income/upkeep/net this tick (root draw from the current soil): " + "; ".join(
                 f"{n} {econ['income'][i]:.2f}/{econ['upkeep'][i]:.2f}/{econ['net'][i]:+.2f}"
                 for i, n in enumerate(names)))
+            if econ.get("leaf_efficiency"):
+                effs = sorted(econ["leaf_efficiency"].values())
+                print(f"shaded leaves: {len(effs)}, light efficiency "
+                      + ", ".join(f"{e:.2f}" for e in effs))
+            if econ.get("leaf_shade"):
+                pts = sorted(econ["leaf_shade"].values())
+                print("leaf shade points (other plants' leaves): " + ", ".join(str(v) for v in pts))
         print(f"rendered {out}")
     if len(history) > 1:
         frames = [(f"+{t - start} ticks", lay) for t, lay in sample_frames(history, args.frames)]
