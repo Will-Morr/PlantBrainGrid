@@ -1464,6 +1464,13 @@ def order_tree_leaves(root, block_pos: dict, block_size: dict, max_exhaustive: i
     return leaves(root, flips)
 
 
+# Species-at-a-glance tree: side of an ancestor's body box, width of a join's
+# column and height of its split label (inches)
+ANC_SIDE = 0.72
+TREE_COL_W = ANC_SIDE + 0.42
+TREE_LABEL_H = 0.17
+
+
 def _fmt_tick(t: int) -> str:
     if t >= 1_000_000:
         return f"{t / 1e6:.2f}".rstrip("0").rstrip(".") + "M"
@@ -1474,7 +1481,7 @@ def _fmt_tick(t: int) -> str:
 
 def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, plans, img_dir,
                           cond_d=None, lineage=None, snap_tick=0, xs=None, ys=None,
-                          world_w=None, world_h=None, per_species=5, linear=False,
+                          world_w=None, world_h=None, per_species=5, linear=True,
                           fname="species_overview.png") -> str:
     """One figure per snapshot, left to right: a tree joining the species by
     when their lineages split (species_split_tree), each species' name and
@@ -1535,7 +1542,7 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     H = max(9.0, 1.3 * n + top + bottom)
     rh = (H - top - bottom) / n
     side = min(rh * 0.72, 1.06)
-    tree_x, tree_w = 0.35, 0.6 * max(len(joins), 1) + 0.4
+    tree_x, tree_w = 0.25, TREE_COL_W * max(len(joins), 1) + 0.3
     label_x, label_w = tree_x + tree_w + 0.1, 1.45
     body_x0, cell_w = label_x + label_w, 1.3
     map_x = body_x0 + ncols * cell_w + 0.15
@@ -1577,49 +1584,80 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     def y_of(p):  # strip row -> inches from the bottom of the figure
         return hm_y + hm * (1 - (p + 0.5) / N)
 
-    # Tree: leaves at the right edge, joins in columns by order (oldest left)
-    col_w = (tree_w - 0.4) / max(len(joins), 1)
-    anc_side = min(col_w * 0.85, rh * 0.45)
+    # Tree: leaves at the right edge, joins in columns by order (oldest left).
+    # Each join is a box with its ancestor's body (a dot without one) and its
+    # split tick above; its line leaves the box's right edge for a spine just
+    # right of it, so no line runs through a box or a label. Joins then move
+    # up or down, as little as they can, off any line passing their column.
+    tree_color = (0.75, 0.75, 0.75)
     nonlocal_used = set()
     leaf_x = tree_x + tree_w
-    tree_color = (0.75, 0.75, 0.75)
-
-    def place(node):
-        if "species" in node:
-            return leaf_x, row_y[node["species"]]
-        pts = [place(c) for c in node["children"]]
-        x = tree_x + 0.2 + col_w * (len(joins) - 1 - node["order"])
-        y = float(np.mean([p[1] for p in pts]))
-        for (cx, cy), c in zip(pts, node["children"]):
-            color = palette[c["species"]] if "species" in c else tree_color
-            fig.add_artist(plt.Line2D([x, x, cx], [y, cy, cy], transform=tr, color=color,
-                                      linewidth=1.8))
-        label = None if node["split"] is None else \
-            ("<" if node["before"] else "") + _fmt_tick(node["split"])
+    J = len(joins)
+    halfs, xs_, ys_ = {}, {}, {}
+    for node in joins:
         anc = node.get("ancestor")
+        halfs[id(node)] = ANC_SIDE / 2 if anc and anc.get("cells") else 0.06
+        xs_[id(node)] = tree_x + 0.1 + ANC_SIDE / 2 + TREE_COL_W * (J - 1 - node["order"])
+    yof = lambda c: row_y[c["species"]] if "species" in c else ys_[id(c)]
+    for node in joins:  # joins come most recent first, so children are placed
+        ys_[id(node)] = float(np.mean([yof(c) for c in node["children"]]))
+    spine = lambda n: xs_[id(n)] + halfs[id(n)] + 0.12
+
+    def segments():  # horizontal lines: (x0, x1, y, node they lead to)
+        out = []
+        for n in joins:
+            for c in n["children"]:
+                x1 = leaf_x if "species" in c else xs_[id(c)] - halfs[id(c)]
+                out.append((spine(n), x1, yof(c), c))
+        if "species" not in root:
+            out.append((tree_x, xs_[id(root)] - halfs[id(root)], ys_[id(root)], root))
+        return out
+
+    y_min, y_max = bottom, H - top
+    for _ in range(8):
+        moved = False
+        for n in sorted(joins, key=lambda n: -xs_[id(n)]):
+            h, x = halfs[id(n)], xs_[id(n)]
+            bx0, bx1 = x - max(h, 0.22) - 0.05, x + max(h, 0.22) + 0.05
+            bad = [(y - h - TREE_LABEL_H - 0.06, y + h + 0.06)
+                   for x0, x1, y, c in segments() if c is not n and x0 < bx1 and x1 > bx0]
+            want = float(np.mean([yof(c) for c in n["children"]]))
+            lo, hi = y_min + h, y_max - h - TREE_LABEL_H
+            free = lambda y: lo <= y <= hi and not any(a < y < b for a, b in bad)
+            cands = [want] + [v for a, b in bad for v in (a, b)] + [lo, hi]
+            ok = [y for y in cands if free(y)]
+            y = min(ok, key=lambda y: abs(y - want)) if ok else want
+            if abs(y - ys_[id(n)]) > 1e-6:
+                ys_[id(n)], moved = y, True
+        if not moved:
+            break
+
+    line = lambda xx, yy, color: fig.add_artist(plt.Line2D(xx, yy, transform=tr, color=color,
+                                                          linewidth=1.8))
+    for n in joins:
+        x, y, h = xs_[id(n)], ys_[id(n)], halfs[id(n)]
+        sx = spine(n)
+        cys = [yof(c) for c in n["children"]]
+        line([x + h, sx], [y, y], tree_color)
+        line([sx, sx], [min(cys + [y]), max(cys + [y])], tree_color)
+        label = None if n["split"] is None else \
+            ("<" if n["before"] else "") + _fmt_tick(n["split"])
+        anc = n.get("ancestor")
         if anc and anc.get("cells"):
-            # The ancestor's commonest body plan, centred on the join
-            b = ax_box(x - anc_side / 2, y - anc_side / 2, anc_side, anc_side)
-            b.set_zorder(5)  # over the tree's lines
+            b = ax_box(x - h, y - h, 2 * h, 2 * h)
             b.set_facecolor("black")
             nonlocal_used.update(_draw_consensus(
                 b, {(c[0], c[1]): (c[2], c[3], c[4]) for c in anc["cells"]}))
             for sp_ in b.spines.values():
                 sp_.set_color("#888888")
-            if label:
-                fig.text(x, y + anc_side / 2 + 0.03, label, transform=tr, ha="center",
-                         va="bottom", fontsize=7, color="white")
         else:
-            if label:
-                fig.text(x - 0.04, y + 0.05, label, transform=tr, ha="right", va="bottom",
-                         fontsize=7, color="white")
-            fig.add_artist(plt.Line2D([x], [y], transform=tr, marker="o", markersize=3.5,
+            fig.add_artist(plt.Line2D([x], [y], transform=tr, marker="o", markersize=4,
                                       color="white", linewidth=0))
-        return x, y
-    if "species" not in root:
-        rx, ry = place(root)
-        fig.add_artist(plt.Line2D([tree_x, rx], [ry, ry], transform=tr, color=tree_color,
-                                  linewidth=1.8))
+        if label:
+            fig.text(x, y + h + 0.03, label, transform=tr, ha="center", va="bottom",
+                     fontsize=8, color="white")
+    for x0, x1, y, c in segments():
+        line([x0, x1], [y, y], palette[c["species"]] if "species" in c else tree_color)
 
     used = set(nonlocal_used)
     total = len(labels)
@@ -3039,7 +3077,8 @@ def main():
             md()
             md("Left to right: when the species' lineages split, each species' size, body "
                "plan families and where its plants are (grey: all other plants), and genome "
-               "relatedness (as below, but with the species' blocks in the tree's order), each species joined to its run of the colour strip by "
+               "relatedness (as below, but on a linear scale and with the species' blocks in "
+               "the tree's order), each species joined to its run of the colour strip by "
                "a line in its colour. The tree traces every species back through the tree of "
                "life's checkpoints (its ancestor in each is the species there whose genomes "
                "share the most bytes with it) and joins, again and again, the two groups "
