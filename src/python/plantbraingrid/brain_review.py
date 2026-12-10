@@ -21,7 +21,8 @@ see the same plants born at the same ticks):
    tracing never changes results), and all picked plants are traced side by
    side until they die or the window ends.
 
-Output under <run>/analysis/<tick>/brains/:
+Output under <run>/analysis/<tick>/brains/ (with `checkpoint`, a copy of the
+save, so the review can be replayed after sim_backup/ has thinned it):
 
   S<k>/<plant>_probe.txt   brain_probe's full report of the plant's traced
                            life (live code, branches, memory, actions)
@@ -148,6 +149,19 @@ def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birt
     sim.on_plant_birth(lambda p: pending.append((p.id(), sim.world().tick()))
                        if p.id() in targets else None)
     sim.on_seed_launch(lambda s: seeds.update([s.mother_id]) if s.mother_id in active else None)
+    deaths = {}
+    age_limit = _pbg().get_config().max_plant_age
+
+    def on_death(p):
+        if p.id() in targets:
+            r = p.resources()
+            deaths[p.id()] = {"tick": sim.world().tick(), "age": p.age(),
+                              "cause": death_cause(r.energy, r.water, r.nutrients, p.age(),
+                                                   age_limit),
+                              "resources": [round(r.energy, 2), round(r.water, 2),
+                                            round(r.nutrients, 2)],
+                              "cells": p.cell_count()}
+    sim.on_plant_death(on_death)
     try:
         for _ in range(ticks):
             for pid, rec in list(active.items()):
@@ -173,9 +187,33 @@ def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birt
     finally:
         sim.on_plant_birth(lambda p: None)
         sim.on_seed_launch(lambda s: None)
+        sim.on_plant_death(lambda p: None)
     for pid, rec in active.items():
         reports[pid] = rec.report_now(sim)
+    for pid, d in deaths.items():
+        if pid in reports:
+            reports[pid]["death"] = d
     return reports
+
+
+def _pbg():
+    from plantbraingrid.brain_probe import _pbg as pbg
+    return pbg()
+
+
+def death_cause(energy, water, nutrients, age, age_limit) -> str:
+    """The rule the overview's cause-of-death chart uses: upkeep took a
+    resource below 0 (first of energy, water, nutrients), the age limit, or
+    else the primary cell was lost (fire, thorns, haustoria, displacement)."""
+    if energy < 0:
+        return "ran out of energy"
+    if water < 0:
+        return "ran out of water"
+    if nutrients < 0:
+        return "ran out of nutrients"
+    if age_limit and age >= age_limit:
+        return "old age"
+    return "primary cell destroyed"
 
 
 def _largest_body(r: dict):
@@ -190,7 +228,8 @@ def save_plant(r: dict, rank: int, out: str, survey_row: dict) -> None:
     pid = r["plant_id"]
     born = r.get("born_tick", r["start_tick"])
     end = r.get("died_during_tick") or r.get("died_before_tick")
-    fate = f"died in tick {end} (age {end - born})" if end else \
+    cause = (r.get("death") or {}).get("cause")
+    fate = f"died in tick {end} (age {end - born}{', ' + cause if cause else ''})" if end else \
         f"alive at the end (tick {r['end_tick']}, age {r['end_tick'] - born})"
     header = f"S{rank} plant {pid}, born tick {born} at {tuple(r['primary'])}, {fate}"
     with open(f"{out}_probe.json", "w") as f:
@@ -240,6 +279,7 @@ def digest(r: dict, rank: int) -> dict:
         "carried": sum(1 for m in r.get("memory", []) if m.get("carried_ticks")),
         "seeds": sum(t.get("seeds_launched", 0) for t in traced),
         "first_seed_age": next((t["tick"] - born for t in traced if t.get("seeds_launched")), None),
+        "death_cause": (r.get("death") or {}).get("cause"),
         "actions": {f"{k} {o}": n for (k, o), n in acts.most_common()},
         "top_ops": [o for o, _ in ops.most_common(8)],
     }
@@ -269,7 +309,8 @@ def write_index(path: str, save: str, tick: int, sizes: dict, picks: dict, rows:
             if d is None:
                 L.append(f"| {pid} | trace failed |" + " |" * 11)
                 continue
-            lived = f"{d['lived']}" + ("" if d["died"] else " (alive)")
+            lived = f"{d['lived']}" + (f" ({d['death_cause']})" if d["died"] and d.get("death_cause")
+                                       else "" if d["died"] else " (alive)")
             seeds = f"{d['seeds']}" + (f" ({d['first_seed_age']})" if d["seeds"] else "")
             L.append(f"| [{pid}](S{rank}/{pid}_probe.txt) | {d['born']} | {lived} | "
                      f"{d['max_cells']} | {d['instr_per_tick']} | {d['halts']} | "
@@ -330,6 +371,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     ref, sizes, cut = species_reference(sim)
     del sim
     out_dir = args.out or os.path.join(args.run, "analysis", f"{tick:016d}", "brains")
+    # Keep the checkpoint with the review: sim_backup/ thins it away later, and
+    # replays (deaths, neighbours, a longer trace) need it
+    import shutil
+    os.makedirs(out_dir, exist_ok=True)
+    kept = os.path.join(out_dir, "checkpoint")
+    if not os.path.exists(kept):
+        shutil.copy2(save, kept)
+    save = kept
 
     t0 = time.time()
     print(f"tick {tick:,}: {len(ref)} species; survey run of {args.ticks:,} ticks...")

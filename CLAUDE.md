@@ -155,7 +155,13 @@ tools/brain_review.py ~/PlantBrainGrid/runs/<run> --snapshot-tick <tick>
      - `index.md`: per-species tables with a digest of each brain (lifespan,
        pace, sensors, mate criteria, branches, self-modifying code, seeds and
        the age of the first seed, actions);
-     - `analysis.md`: a template.
+     - `analysis.md`: a template;
+     - `checkpoint`: a copy of the save. `sim_backup/` thins checkpoints
+       away, and this copy keeps the review replayable.
+
+     Each traced plant's cause of death is recorded in the trace run with the
+     overview's rule (energy, water or nutrients below 0, old age, else
+     primary cell lost) and shown in `index.md`.
 2. Read every plant's probe report and body card. For each plant, write in
    `analysis.md`:
    - its body program from birth: which instructions place which cells, in
