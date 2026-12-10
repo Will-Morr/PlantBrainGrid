@@ -1464,10 +1464,10 @@ def order_tree_leaves(root, block_pos: dict, block_size: dict, max_exhaustive: i
     return leaves(root, flips)
 
 
-# Species-at-a-glance tree: side of an ancestor's body box, width of a join's
-# column and height of its split label (inches)
-ANC_SIDE = 0.72
-TREE_COL_W = ANC_SIDE + 0.42
+# Species-at-a-glance tree: gap between a join's body box and the next
+# column, and height of its split label (inches); the box is as big as the
+# species' body boxes
+TREE_COL_GAP = 0.42
 TREE_LABEL_H = 0.17
 
 
@@ -1542,7 +1542,8 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     H = max(9.0, 1.3 * n + top + bottom)
     rh = (H - top - bottom) / n
     side = min(rh * 0.72, 1.06)
-    tree_x, tree_w = 0.25, TREE_COL_W * max(len(joins), 1) + 0.3
+    col_w = side + TREE_COL_GAP
+    tree_x, tree_w = 0.25, col_w * max(len(joins), 1) + 0.3
     label_x, label_w = tree_x + tree_w + 0.1, 1.45
     body_x0, cell_w = label_x + label_w, 1.3
     map_x = body_x0 + ncols * cell_w + 0.15
@@ -1596,8 +1597,8 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     halfs, xs_, ys_ = {}, {}, {}
     for node in joins:
         anc = node.get("ancestor")
-        halfs[id(node)] = ANC_SIDE / 2 if anc and anc.get("cells") else 0.06
-        xs_[id(node)] = tree_x + 0.1 + ANC_SIDE / 2 + TREE_COL_W * (J - 1 - node["order"])
+        halfs[id(node)] = side / 2 if anc and anc.get("cells") else 0.06
+        xs_[id(node)] = tree_x + 0.1 + side / 2 + col_w * (J - 1 - node["order"])
     yof = lambda c: row_y[c["species"]] if "species" in c else ys_[id(c)]
     for node in joins:  # joins come most recent first, so children are placed
         ys_[id(node)] = float(np.mean([yof(c) for c in node["children"]]))
