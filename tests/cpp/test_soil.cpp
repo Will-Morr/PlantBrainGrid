@@ -115,19 +115,48 @@ TEST_CASE("Soil supply is the terrain scaled by the supply scale", "[soil][world
     REQUIRE_THROWS(scaled.water_supply_at(80, 0));
 }
 
-TEST_CASE("Every tile starts at the initial soil level", "[soil][world]") {
+TEST_CASE("Starting stock is the supply scaled so the richest tile holds the initial level", "[soil][world]") {
     ConfigGuard guard;
-    World world(40, 30, 5);
-    for (int32_t y = 0; y < 30; ++y) {
-        for (int32_t x = 0; x < 40; ++x) {
-            REQUIRE(world.water_level(x, y) == 100.0f);
-            REQUIRE(world.nutrient_level(x, y) == 100.0f);
+    World world(80, 60, 5);
+    float max_ws = 0.0f, max_ns = 0.0f;
+    for (int32_t y = 0; y < 60; ++y) {
+        for (int32_t x = 0; x < 80; ++x) {
+            max_ws = std::max(max_ws, world.water_supply_at(x, y));
+            max_ns = std::max(max_ns, world.nutrient_supply_at(x, y));
         }
     }
+    REQUIRE(max_ws > 0.0f);
+    REQUIRE(max_ns > 0.0f);
+    float max_w = 0.0f, max_n = 0.0f, min_w = 1e9f, min_n = 1e9f;
+    for (int32_t y = 0; y < 60; ++y) {
+        for (int32_t x = 0; x < 80; ++x) {
+            const float w = world.water_level(x, y), n = world.nutrient_level(x, y);
+            REQUIRE(w == world.water_supply_at(x, y) * (100.0f / max_ws));
+            REQUIRE(n == world.nutrient_supply_at(x, y) * (100.0f / max_ns));
+            if (world.nutrient_supply_at(x, y) == 0.0f) REQUIRE(n == 0.0f);
+            max_w = std::max(max_w, w); min_w = std::min(min_w, w);
+            max_n = std::max(max_n, n); min_n = std::min(min_n, n);
+        }
+    }
+    REQUIRE_THAT(max_w, WithinAbs(100.0f, 1e-3f));
+    REQUIRE_THAT(max_n, WithinAbs(100.0f, 1e-3f));
+    REQUIRE(min_w == 0.0f);  // the driest tile has no supply (water_min rescale)
+    REQUIRE(min_n == 0.0f);  // nutrient-free land starts empty
+
     get_config().soil_initial_level = 37.0f;
-    World other(8, 8, 5);
-    REQUIRE(other.water_level(3, 3) == 37.0f);
-    REQUIRE(other.nutrient_level(3, 3) == 37.0f);
+    World other(80, 60, 5);
+    float top = 0.0f;
+    for (int32_t y = 0; y < 60; ++y)
+        for (int32_t x = 0; x < 80; ++x) top = std::max(top, other.water_level(x, y));
+    REQUIRE_THAT(top, WithinAbs(37.0f, 1e-3f));
+
+    // reset_soil brings a changed map back to the starting stock, the same
+    // for any number of threads
+    SoilMaps fresh = soil_of(other);
+    set_all_levels(other, 5.0f, 5.0f);
+    ThreadPool pool(4);
+    other.reset_soil(&pool);
+    REQUIRE(soil_of(other) == fresh);
 }
 
 TEST_CASE("Soil step timing", "[soil][world]") {
@@ -445,6 +474,7 @@ TEST_CASE("Roots draw from their own tile and never below zero", "[soil][resourc
     ConfigGuard guard;
     auto& cfg = get_config();
     World world(30, 30, 4);
+    set_all_levels(world, 100.0f, 100.0f);
     Plant plant(1, {10, 10}, halt_genome());
     world.cell_at(10, 10).plant_id = 1;
     world.cell_at(10, 10).cell_type = CellType::Primary;
@@ -479,6 +509,7 @@ TEST_CASE("A plant never draws more than it can store", "[soil][resources]") {
     ConfigGuard guard;
     auto& cfg = get_config();
     World world(30, 30, 4);
+    set_all_levels(world, 100.0f, 100.0f);
     Plant plant(1, {10, 10}, halt_genome());
     world.cell_at(10, 10).plant_id = 1;
     world.cell_at(10, 10).cell_type = CellType::Primary;
@@ -635,7 +666,7 @@ TEST_CASE("Soil in a running simulation", "[soil][determinism]") {
         std::remove(path.c_str());
     }
 
-    SECTION("A version 2 save loads with soil at the initial level") {
+    SECTION("A version 2 save loads with soil at the starting stock") {
         const std::string path = "/tmp/pbg_soil_v2_test.bin";
         Simulation a(40, 30, 14);
         add_rooted_plant(a, {20, 15});
@@ -687,8 +718,10 @@ TEST_CASE("Soil in a running simulation", "[soil][determinism]") {
         b.load_state(path);
         REQUIRE(b.tick() == a.tick());
         REQUIRE(b.plants().size() == a.plants().size());
-        REQUIRE(b.world().water_level(21, 15) == 100.0f);
-        REQUIRE(b.world().nutrient_level(21, 15) == 100.0f);
+        // The starting stock of a new world of that seed and size
+        World fresh(40, 30, 14);
+        REQUIRE(b.world().water_level(21, 15) == fresh.water_level(21, 15));
+        REQUIRE(b.world().nutrient_level(21, 15) == fresh.nutrient_level(21, 15));
         b.run(5);  // and it keeps running
         std::remove(path.c_str());
     }

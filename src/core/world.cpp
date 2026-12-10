@@ -77,7 +77,8 @@ const WorldCell& World::cell_at(const GridCoord& coord) const {
 
 void World::initialize_terrain(ThreadPool* pool) {
     // The Perlin terrain (water rescaled at water_min, nutrients clamped at 0)
-    // gives each tile its supply rate; every tile starts with the same stock.
+    // gives each tile its supply rate; the starting stock follows the supply
+    // (reset_soil).
     // Parallel over row chunks; every tile's value is computed the same way
     // whatever the chunking, and the minimum is exact, so the result does not
     // depend on the thread count.
@@ -129,10 +130,9 @@ void World::initialize_terrain(ThreadPool* pool) {
 
     // water_min is an inflection point: water above it is unchanged, water
     // below it is rescaled linearly so the driest tile on the map becomes 0.
-    // Then both maps are scaled to per-tick supply, and the stock is set.
+    // Then both maps are scaled to per-tick supply; reset_soil sets the stock.
     const bool rescale = raw_water_min < cfg.water_min;
     const float span = cfg.water_min - raw_water_min;
-    const float level = cfg.soil_initial_level;
     run_chunked(pool, n, kTerrainRows * width_, [&](size_t b, size_t e) {
         for (size_t i = b; i < e; ++i) {
             float water = water_supply_[i];
@@ -141,10 +141,44 @@ void World::initialize_terrain(ThreadPool* pool) {
             }
             water_supply_[i] = water * cfg.water_supply_scale;
             nutrient_supply_[i] *= cfg.nutrient_supply_scale;
-            water_[i] = level;
-            nutrients_[i] = level;
             cells_[i] = WorldCell{};
             shade_[i] = 0;
+        }
+    });
+    reset_soil(pool);
+}
+
+void World::reset_soil(ThreadPool* pool) {
+    // Starting stock = soil_initial_level x (tile supply / highest supply on
+    // the map), per resource: the richest tile starts at soil_initial_level
+    // and a tile with no supply starts empty. The maximum is exact whatever
+    // the chunking, so the result does not depend on the thread count.
+    const size_t n = static_cast<size_t>(width_) * height_;
+    if (n == 0) return;
+    const size_t grain = kTerrainRows * width_;
+    const size_t chunks = (n + grain - 1) / grain;
+    std::vector<float> max_water(chunks, 0.0f), max_nutrient(chunks, 0.0f);
+    run_chunked(pool, chunks, 1, [&](size_t cb, size_t ce) {
+        for (size_t c = cb; c < ce; ++c) {
+            const size_t e = std::min(n, (c + 1) * grain);
+            float mw = 0.0f, mn = 0.0f;
+            for (size_t i = c * grain; i < e; ++i) {
+                mw = std::max(mw, water_supply_[i]);
+                mn = std::max(mn, nutrient_supply_[i]);
+            }
+            max_water[c] = mw;
+            max_nutrient[c] = mn;
+        }
+    });
+    const float level = get_config().soil_initial_level;
+    const float mw = *std::max_element(max_water.begin(), max_water.end());
+    const float mn = *std::max_element(max_nutrient.begin(), max_nutrient.end());
+    const float kw = mw > 0.0f ? level / mw : 0.0f;
+    const float kn = mn > 0.0f ? level / mn : 0.0f;
+    run_chunked(pool, n, grain, [&](size_t b, size_t e) {
+        for (size_t i = b; i < e; ++i) {
+            water_[i] = water_supply_[i] * kw;
+            nutrients_[i] = nutrient_supply_[i] * kn;
         }
     });
 }

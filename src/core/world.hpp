@@ -181,9 +181,12 @@ public:
     uint64_t rng_state() const;
     void set_rng_state(uint64_t state);
 
-    // Reset/regenerate terrain (supply maps, soil back to the initial level,
+    // Reset/regenerate terrain (supply maps, soil back to the starting stock,
     // grid cleared)
     void regenerate_terrain(ThreadPool* pool = nullptr);
+    // Set every tile's stock to a new world's starting stock:
+    // soil_initial_level x (tile supply / highest supply on the map)
+    void reset_soil(ThreadPool* pool = nullptr);
 
 private:
     uint32_t width_;

@@ -750,7 +750,8 @@ def plot_species_composition(labels, palette, img_dir, n_species) -> str:
 #
 # Each tile has a static per-tick supply (the Perlin terrain x
 # *_supply_scale, before the season multiplier) and a current stock
-# (WorldCell water_level / nutrient_level, starting at soil_initial_level).
+# (World water_level / nutrient_level, starting at soil_initial_level x
+# supply / highest supply on the map).
 # Every soil_update_interval ticks the stock gains supply x season x interval
 # (slowing to nothing as it fills from soil_refill_falloff_level to
 # soil_capacity) and diffuses; roots draw rate x min(1, stock / falloff) from
@@ -786,7 +787,7 @@ def save_file_version(path: str):
 
 def resource_arrays(world_w, world_h, world_seed, sim=None) -> dict | None:
     """Whole-map grids of the soil and light, from a loaded sim when available
-    (otherwise a fresh world from the seed: stock at soil_initial_level, no
+    (otherwise a fresh world from the seed: starting stock, no
     plants). Keys: water, nutrients (current stock), water_supply,
     nutrient_supply (per tick, before the season multiplier), shade (points
     per tile, every leaf's), light (0..1: a new plant's SmallLeaf at that
@@ -1028,11 +1029,11 @@ def resource_section(res: dict, img_dir: str, save_version=None) -> list:
     lines.append("")
     if not res["live"]:
         lines.append("> No snapshot loaded: stock and light are those of a fresh world "
-                     "(every tile at the initial level, no plants).")
+                     "(the starting stock, scaled to each tile's supply; no plants).")
         lines.append("")
     elif save_version is not None and save_version < 3:
         lines.append(f"> This save is format version {save_version}, which has no soil: the "
-                     f"stock shown is the initial level on every tile, not the run's real soil.")
+                     f"stock shown is a new world's starting stock, not the run's real soil.")
         lines.append("")
     lines.append("| | Water | Nutrients |")
     lines.append("|---|---|---|")

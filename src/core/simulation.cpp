@@ -1285,8 +1285,8 @@ uint64_t Simulation::state_hash() const {
 // loaded dirty so its caches are recomputed before first use. Version 2 is
 // version 3 without the soil section and the environment cache (per-cell
 // shade / exposed_sides, per-plant env_dirty); version 1 files (primary
-// cells, resources and genomes only) still load. Both start with every
-// tile's soil at soil_initial_level and every plant dirty. The shade map
+// cells, resources and genomes only) still load. Both start with the
+// soil at a new world's starting stock and every plant dirty. The shade map
 // and each plant's own-shade cache are derived state: rebuilt on load (the
 // map from the grid, in parallel), never saved.
 
@@ -1609,14 +1609,8 @@ void Simulation::load_state(const std::string& filename) {
                 r.array(world_.water_levels(), world_.tile_count());
                 r.array(world_.nutrient_levels(), world_.tile_count());
                 if (!r.ok()) {
-                    // Truncated: back to the initial level rather than half a map
-                    const float level = get_config().soil_initial_level;
-                    float* wl = world_.water_levels();
-                    float* nl = world_.nutrient_levels();
-                    pool_->parallel_for(world_.tile_count(), size_t{1} << 16, [&](size_t b, size_t e) {
-                        std::fill(wl + b, wl + e, level);
-                        std::fill(nl + b, nl + e, level);
-                    });
+                    // Truncated: back to the starting stock rather than half a map
+                    world_.reset_soil(&*pool_);
                 }
             }
         }

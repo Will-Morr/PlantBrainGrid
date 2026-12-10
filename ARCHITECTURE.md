@@ -30,7 +30,7 @@ index), so the soil step streams 8 bytes per tile:
 
 ```
 World
-├── water, nutrients               // current stock, start at soil_initial_level
+├── water, nutrients               // current stock, start scaled to supply (World::reset_soil)
 ├── water_supply, nutrient_supply  // static per-tick supply: Perlin terrain × *_supply_scale
 └── shade                          // uint16 shade points per tile (derived from the grid)
 ```
@@ -258,8 +258,8 @@ There is no generator state to save: all randomness is keyed by (seed, tick,
 exactly"). Version 3 files (the nearest-leaf rule: a u8 shade distance per
 cell where version 4 has the u16 shade) load with the distance ignored, the
 exposed sides kept and every plant marked dirty. Version 2 files (no soil, no environment cache) still load with
-every tile at `soil_initial_level` and every plant marked dirty, so the run
-continues from full soil; version 1 files (primary cells only) load the same way. The 40-byte header
+the soil at a new world's starting stock and every plant marked dirty, so the run
+continues from fresh soil; version 1 files (primary cells only) load the same way. The 40-byte header
 layout is unchanged, so `tools/` can read width, height, seed and tick directly.
 
 Config and auto-spawn settings are not saved.

@@ -53,6 +53,9 @@ struct Config {
     float nutrient_supply_scale = 0.05f;
     float soil_capacity = 100.0f;
     float soil_refill_falloff_level = 75.0f;
+    // A new world's stock follows the supply: soil_initial_level x tile supply
+    // / highest supply on the map (per resource), so land with no supply
+    // starts empty (World::reset_soil).
     float soil_initial_level = 100.0f;
     uint32_t soil_update_interval = 8;
     float soil_diffusion = 0.2f;
@@ -76,13 +79,12 @@ struct Config {
     // SmallLeaf at 1.5 (1.25 before; 0.75 before that) so that SmallLeaf and
     // BigLeaf both stay viable: the default founder (examples/reproducer.asm,
     // two SmallLeaves) holds the land with no nutrient supply, BigLeaf plants
-    // the nutrient patches. Every tile starts with 100 nutrients, so BigLeaf
-    // mutants (or bigleaf_reproducer founders) first spread over the whole
-    // map, nutrient-free land included, and only retreat once its starting
-    // stock is used up (~20-30k ticks); the SmallLeaf lineage must outlast
-    // that in BigLeaf shade. On 350x350 maps with 40 founders: at 0.75 and
-    // 1.0 it all but died out and the nutrient-free land stayed empty; at
-    // 1.25 it came back on 6 of 7 world seeds; at 1.5 on all 8 tried.
+    // the nutrient patches. 1.5 was tuned when every tile started with 100
+    // nutrients, which let BigLeaf plants spread over nutrient-free land for
+    // ~20-30k ticks (on 350x350 maps with 40 founders SmallLeaf came back on
+    // 6 of 7 world seeds at 1.25 and on all 8 at 1.5). The starting stock
+    // now follows the supply, so that phase is gone; the rate has not been
+    // re-tuned since.
     float small_leaf_energy_rate = 1.5f;
     float big_leaf_energy_rate = 5.0f;
     float primary_water_rate = 0.2f;       // small water draw from primary cell

@@ -51,8 +51,10 @@ Every tile has two numbers per resource:
   season. It comes from the Perlin terrain (the old static "water level"
   and "nutrient level") times `water_supply_scale` / `nutrient_supply_scale`
   (0.05 each). A typical tile gets a few hundredths of a unit per tick.
-- **Stock** (changes): how much the tile holds now. Every tile starts at
-  `soil_initial_level` (100), the level unused land settles at.
+- **Stock** (changes): how much the tile holds now. A new world's stock
+  follows the supply: `soil_initial_level` (100) × the tile's supply ÷ the
+  highest supply on the map, for water and nutrients separately. The richest
+  tile starts at 100 and a tile with no supply starts empty.
 
 Every `soil_update_interval` (8) ticks, in the world update, every tile is
 refilled and then blurred:
@@ -592,7 +594,7 @@ Fields of the soil, shading and exposure rules:
 | `water_supply_scale` | 0.05 | Water supply per tick = Perlin water terrain × this |
 | `nutrient_supply_scale` | 0.05 | Nutrient supply per tick = Perlin nutrient terrain × this |
 | `soil_capacity` | 100 | The refill alone never takes a tile above this; it stops there |
-| `soil_initial_level` | 100 | Stock of every tile in a new world (and in loaded v1/v2 saves) |
+| `soil_initial_level` | 100 | Starting stock of the tile with the highest supply; every other tile starts at this × its supply ÷ that highest supply (also used for loaded v1/v2 saves) |
 | `soil_refill_falloff_level` | 75 | Refill is at full speed up to this stock, then slows linearly to 0 at `soil_capacity` |
 | `soil_update_interval` | 8 | Ticks between soil steps (refill × interval, then one blur); 0 = off |
 | `soil_diffusion` | 0.2 | Blur strength per neighbour: `new = own + d × Σ(neighbour − own)` |
@@ -714,7 +716,7 @@ sim.load_state("checkpoint.bin")
 
 Save files are binary (magic `PBGS`, version 4) and hold the complete state: tick, world size and seed, burning tiles, every plant (cells with their cached shade points and exposed sides, resources, age, both genomes, brain IP and last register, and whether its exposure and own-shade share need recomputing), every seed, and the water and nutrient stock of every tile. A loaded simulation continues exactly as the original would have. Config is not saved; the supply maps are regenerated from the seed and the shade map from the plants' cells.
 
-Version 3 files (written under the earlier nearest-leaf shading rule) load with their soil and exposure; the old shade distance is ignored and every plant recomputes its caches in the first upkeep. Version 1 and 2 files still load, with every tile's stock at `soil_initial_level` and every plant's caches recomputed in the first upkeep, so an old run continues under the new rules from full soil, not from where it was.
+Version 3 files (written under the earlier nearest-leaf shading rule) load with their soil and exposure; the old shade distance is ignored and every plant recomputes its caches in the first upkeep. Version 1 and 2 files still load, with the soil at a new world's starting stock and every plant's caches recomputed in the first upkeep, so an old run continues under the new rules from fresh soil, not from where it was.
 
 ## Python API for soil and light
 
