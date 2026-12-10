@@ -155,7 +155,9 @@ tools/brain_review.py ~/PlantBrainGrid/runs/<run> --snapshot-tick <tick>
    Finish with a cross-species comparison. Skip the per-tick table at the top
    of each report and read the live code, control flow, memory and actions
    sections. One subagent per species works well; give it the species
-   folder, these requirements and the run's sim build.
+   folder, these requirements and the run's sim build. Subagents may not
+   write report files, so have each return its species section as text
+   and save it to `S<k>/analysis.md` yourself before merging.
 3. Show the user the result with body cards and the overview's species
    figure, then commit nothing from `runs/` (run output stays out of git).
 

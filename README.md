@@ -22,7 +22,7 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | **BigLeaf** | High energy output but consumes water and nutrients. Loses output to other plants' leaves nearby, but tolerates more (full up to 5 shade points, nothing at 25). | energy +5.0/tick × light × shade, costs 25E to build, 0.2W+0.3N/tick upkeep |
 | **FiberRoot** | Draws water and nutrients from the soil of its own tile. | water draw up to 1.2/tick, nutrients up to 2.5/tick, 0.2E + 0.05W/tick upkeep |
 | **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.12/tick, 0.1E + 0.05W/tick upkeep |
-| **Anther** | Required for reproduction. Must be present to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
+| **Anther** | Makes the plant a possible father: a seed's mate is chosen among plants with an enabled Anther. A mother needs none to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
 | **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 5E to build, no upkeep |
 | **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.01W + 0.01N/tick upkeep |
 | **FireStarter** | Sets its four neighbouring tiles alight when placed (Bark excepted). Fire spreads through occupied tiles and destroys what it burns. | costs 30E to build, 0.05W/tick upkeep |
@@ -711,7 +711,7 @@ Each `MATE_BY_*` adds a weighted criterion to this tick's mate search (cleared e
 | 0x88 | MATE_BY_CELL_COUNT | max_dist8, type8, target8, magnitude8 | Peaks when the candidate has `target` cells of that type |
 | 0x89 | LAUNCH_SEED | recomb8, energy8, water8, nutrients8, power8, dx8, dy8, mode8 | Launch a seed (below) |
 
-`LAUNCH_SEED` needs an enabled Anther. The mother pays `power` energy, then gives the seed energy, water and nutrients (byte scale: 255 = 100 units, reduced to what she has). The seed flies up to `power × seed_launch_distance_per_energy` tiles: along (dx, dy) when `mode & 1` is 0, or to a random spot in that radius when it is 1. Seeds too poor to survive their first tick are not made. Recombination is `recomb % 4`: RandomMix (0), Alternating (1), Mother75 (2), Father75 (3).
+`LAUNCH_SEED` needs no Anther on the mother (only candidate fathers need an enabled one). The mother pays `power` energy, then gives the seed energy, water and nutrients (byte scale: 255 = 100 units, reduced to what she has). The seed flies up to `power × seed_launch_distance_per_energy` tiles: along (dx, dy) when `mode & 1` is 0, or to a random spot in that radius when it is 1. Seeds too poor to survive their first tick are not made. Recombination is `recomb % 4`: RandomMix (0), Alternating (1), Mother75 (2), Father75 (3).
 
 ## Genetics
 
