@@ -1464,10 +1464,8 @@ def order_tree_leaves(root, block_pos: dict, block_size: dict, max_exhaustive: i
     return leaves(root, flips)
 
 
-# Species-at-a-glance tree: gap between a join's body box and the next
-# column, and height of its split label (inches); the box is as big as the
-# species' body boxes
-TREE_COL_GAP = 0.42
+# Species-at-a-glance tree: height of a join's split label (inches); its body
+# box is as big as the species' body boxes
 TREE_LABEL_H = 0.17
 
 
@@ -1542,8 +1540,34 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     H = max(9.0, 1.3 * n + top + bottom)
     rh = (H - top - bottom) / n
     side = min(rh * 0.72, 1.06)
-    col_w = side + TREE_COL_GAP
-    tree_x, tree_w = 0.25, col_w * max(len(joins), 1) + 0.3
+    # Tree x: each join as far right as its children allow (box, spine,
+    # clearance), but left of every younger join whose rows overlap its own,
+    # so side-by-side lineages still read in time order. Offsets from the
+    # leaves' end; the tree's width is whatever the deepest chain needs.
+    halfs = {}
+    for node in joins:
+        anc = node.get("ancestor")
+        halfs[id(node)] = side / 2 if anc and anc.get("cells") else 0.06
+    rows_of = lambda nd: [leaves.index(s_) for s_ in nd.get("members", [nd.get("species")])]
+    span = {id(nd): (min(rows_of(nd)), max(rows_of(nd))) for nd in joins}
+    age = lambda nd: -1 if nd["split"] is None else nd["split"] - (1 if nd["before"] else 0)
+    xoff = {}
+    for nd in sorted(joins, key=lambda nd: (-age(nd), nd["order"])):
+        h = halfs[id(nd)]
+        lim = []
+        for c in nd["children"]:
+            if "species" in c:
+                lim.append(-h - 0.27)
+            else:
+                lim.append(xoff[id(c)] - halfs[id(c)] - 0.22 - h)
+        a, b = span[id(nd)]
+        for m in joins:
+            if id(m) in xoff and age(m) > age(nd) and span[id(m)][0] <= b and \
+                    span[id(m)][1] >= a:
+                lim.append(xoff[id(m)] - 0.15)
+        xoff[id(nd)] = min(lim)
+    tree_x = 0.25
+    tree_w = 0.15 + max([-xoff[id(nd)] + halfs[id(nd)] for nd in joins], default=0.2)
     label_x, label_w = tree_x + tree_w + 0.1, 1.45
     body_x0, cell_w = label_x + label_w, 1.3
     map_x = body_x0 + ncols * cell_w + 0.15
@@ -1593,12 +1617,8 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     tree_color = (0.75, 0.75, 0.75)
     nonlocal_used = set()
     leaf_x = tree_x + tree_w
-    J = len(joins)
-    halfs, xs_, ys_ = {}, {}, {}
-    for node in joins:
-        anc = node.get("ancestor")
-        halfs[id(node)] = side / 2 if anc and anc.get("cells") else 0.06
-        xs_[id(node)] = tree_x + 0.1 + side / 2 + col_w * (J - 1 - node["order"])
+    ys_ = {}
+    xs_ = {id(nd): leaf_x + xoff[id(nd)] for nd in joins}
     yof = lambda c: row_y[c["species"]] if "species" in c else ys_[id(c)]
     for node in joins:  # joins come most recent first, so children are placed
         ys_[id(node)] = float(np.mean([yof(c) for c in node["children"]]))
@@ -1622,6 +1642,11 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
             bx0, bx1 = x - max(h, 0.22) - 0.05, x + max(h, 0.22) + 0.05
             bad = [(y - h - TREE_LABEL_H - 0.06, y + h + 0.06)
                    for x0, x1, y, c in segments() if c is not n and x0 < bx1 and x1 > bx0]
+            # Joins whose boxes share some x: boxes and labels must not meet
+            bad += [(ys_[id(m)] - halfs[id(m)] - h - TREE_LABEL_H - 0.08,
+                     ys_[id(m)] + halfs[id(m)] + TREE_LABEL_H + h + 0.08)
+                    for m in joins if m is not n and
+                    abs(xs_[id(m)] - x) < max(halfs[id(m)], 0.22) + max(h, 0.22) + 0.1]
             want = float(np.mean([yof(c) for c in n["children"]]))
             lo, hi = y_min + h, y_max - h - TREE_LABEL_H
             free = lambda y: lo <= y <= hi and not any(a < y < b for a, b in bad)
@@ -3087,7 +3112,9 @@ def main():
                "with the first checkpoint at which the two were separate species, so the "
                "split happened between that and the checkpoint before, and shows the "
                "commonest body plan of the ancestor species in which the two lineages meet. "
-               "Columns follow the order of the joins, not a time scale. Each join's two "
+               "Each join sits as far right as its children allow, but left of any "
+               "younger join in the same rows, so the tree reads in time order without "
+               "a time scale. Each join's two "
                "branches are flipped so the species come as close to the heatmap's "
                "dendrogram order as possible (fewest plant pairs in swapped order); the "
                "heatmap's species blocks then follow the tree, so no lines cross. Bodies are drawn as in Body plans "
