@@ -1353,11 +1353,135 @@ def plot_plan_gallery(species_fams, plans, palette, img_dir, per_species=4) -> s
     return "images/species_bodies.png"
 
 
+def species_split_tree(sp_genomes: dict, lineage, snap_tick: int):
+    """Join the snapshot's species into a tree by when their lineages split.
+
+    Each species is traced back through the tree-of-life checkpoints before
+    snap_tick: its ancestor in a checkpoint is the species there whose genomes
+    share the most bytes with it (as in the tree of life). Then, again and
+    again, the pair of groups whose ancestor chains meet in the latest
+    checkpoint is joined (ties: the pair whose genomes share the most bytes
+    on average), until one group is left. A join's `split` is the tick of the
+    first checkpoint (or the snapshot) at which the two were separate
+    species; `before` marks groups whose chains never meet (separate already
+    at the first checkpoint), and `split` is None without checkpoints.
+
+    sp_genomes: {species: genome sample}. Returns (root, joins in order),
+    nodes being {"species": sp} or {"children": [a, b], "split", "before",
+    "members", "order", "ancestor"} with order 0 for the first (most recent)
+    join and ancestor the commonest body plan (as in the tree of life) of the
+    species in which the two lineages meet, or None."""
+    rows = [cp for cp in (lineage or []) if cp["tick"] < snap_tick and cp["sizes"]]
+    ticks = [cp["tick"] for cp in rows] + [snap_tick]
+    R = len(rows)
+    best = lambda g, gens: int(np.argmax([_mean_shared(g, pg) for pg in gens]))
+    parents = [None] + [[best(g, rows[i - 1]["genomes"]) for g in rows[i]["genomes"]]
+                        for i in range(1, R)]
+    sps = sorted(sp_genomes)
+    shared = {(a, b): _mean_shared(sp_genomes[a], sp_genomes[b]) for a in sps for b in sps}
+    groups = []
+    for sp in sps:
+        chain = [None] * R
+        if R:
+            chain[R - 1] = best(sp_genomes[sp], rows[R - 1]["genomes"])
+            for i in range(R - 1, 0, -1):
+                chain[i - 1] = parents[i][chain[i]]
+        groups.append({"node": {"species": sp}, "members": [sp], "chain": chain})
+
+    def meet(a, b):
+        for i in range(R - 1, -1, -1):
+            if a["chain"][i] is not None and a["chain"][i] == b["chain"][i]:
+                return i
+        return -1
+
+    joins = []
+    while len(groups) > 1:
+        cands = []
+        for x in range(len(groups)):
+            for y in range(x + 1, len(groups)):
+                a, b = groups[x], groups[y]
+                sim = np.mean([shared[(p, q)] for p in a["members"] for q in b["members"]])
+                cands.append((meet(a, b), sim, x, y))
+        r, _, x, y = max(cands)
+        a, b = groups[x], groups[y]
+        node = {"children": [a["node"], b["node"]], "members": a["members"] + b["members"],
+                "split": ticks[r + 1] if R else None, "before": r < 0 and R > 0,
+                "order": len(joins),
+                "ancestor": rows[r]["bodies"][a["chain"][r]] if r >= 0 and
+                rows[r].get("bodies") and a["chain"][r] < len(rows[r]["bodies"]) else None}
+        if node["before"]:
+            node["split"] = ticks[0]
+        joins.append(node)
+        chain = [c if i <= r else None for i, c in enumerate(a["chain"])]
+        groups = [g for k, g in enumerate(groups) if k not in (x, y)]
+        groups.append({"node": node, "members": node["members"], "chain": chain})
+    return groups[0]["node"] if groups else None, joins
+
+
+def order_tree_leaves(root, block_pos: dict, block_size: dict, max_exhaustive: int = 14):
+    """Flip the children of the tree's joins so its leaf order follows the
+    heatmap's dendrogram order as closely as possible: fewest plant pairs
+    whose species come in opposite orders (a weighted Kendall distance between
+    the two block orders). Exact over every combination of flips for up to
+    max_exhaustive joins, otherwise each join's children by mean block
+    position. block_pos: {species: mean dendrogram position}."""
+    import itertools
+    joins = []
+
+    def collect(node):
+        if "children" in node:
+            joins.append(node)
+            for c in node["children"]:
+                collect(c)
+    collect(root)
+
+    def leaves(node, flips):
+        if "species" in node:
+            return [node["species"]]
+        a, b = node["children"]
+        if flips.get(id(node)):
+            a, b = b, a
+        return leaves(a, flips) + leaves(b, flips)
+
+    def cost(seq):
+        c = 0
+        for i in range(len(seq)):
+            for j in range(i + 1, len(seq)):
+                if block_pos[seq[i]] > block_pos[seq[j]]:
+                    c += block_size[seq[i]] * block_size[seq[j]]
+        return c
+
+    if len(joins) <= max_exhaustive:
+        best = None
+        for bits in itertools.product((False, True), repeat=len(joins)):
+            seq = leaves(root, {id(j): f for j, f in zip(joins, bits)})
+            key = (cost(seq), seq != sorted(seq, key=block_pos.get))
+            if best is None or key < best[0]:
+                best = (key, seq)
+        return best[1]
+    mean = lambda n: np.mean([block_pos[s] for s in n.get("members", [n.get("species")])])
+    flips = {id(j): mean(j["children"][0]) > mean(j["children"][1]) for j in joins}
+    return leaves(root, flips)
+
+
+def _fmt_tick(t: int) -> str:
+    if t >= 1_000_000:
+        return f"{t / 1e6:.2f}".rstrip("0").rstrip(".") + "M"
+    if t >= 1000:
+        return f"{t / 1e3:.0f}k"
+    return str(t)
+
+
 def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, plans, img_dir,
-                          cond_d=None, per_species=4) -> str:
-    """Relatedness heatmap (scale on the left, species strip on the right) with
-    each species' body plan families in a row beside it, joined to the
-    species' run of the strip by a line in its colour."""
+                          cond_d=None, lineage=None, snap_tick=0, xs=None, ys=None,
+                          world_w=None, world_h=None, per_species=5, linear=False,
+                          fname="species_overview.png") -> str:
+    """One figure per snapshot, left to right: a tree joining the species by
+    when their lineages split (species_split_tree), each species' name and
+    size, its body plan families (shown_families), where its plants are, and
+    lines in its colour to its run of the species strip beside the
+    relatedness heatmap (scale on the right). species_fams: [(species, tracked
+    pids, families, shown families)] for every species."""
     from matplotlib.colors import ListedColormap, LogNorm
     from matplotlib.patches import PathPatch
     from matplotlib.path import Path
@@ -1365,46 +1489,84 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     order = np.asarray(leaf_order)
     lab = labels[order]
     N = len(order)
-    rows = []
-    for sp, pids, fams, shown in species_fams:
+    fam_of = {sp: (pids, fams, shown) for sp, pids, fams, shown in species_fams}
+    pos_of = {}
+    for sp in fam_of:
         pos = np.flatnonzero(lab == sp)
-        if shown and len(pos):
-            rows.append((pos.mean(), pos.min(), pos.max(), sp, pids, fams, shown))
-    if not rows:
+        if len(pos):
+            pos_of[sp] = pos
+    if not pos_of:
         return ""
-    rows.sort()
-    n = len(rows)
-    ncols = max(1, min(per_species, max(len(r[6]) for r in rows)))
 
-    # Layout in inches
+    # Tree, with each join's children ordered by where they sit in the strip
+    rng = np.random.default_rng(0)
+    sample = {}
+    for sp in pos_of:
+        idx = np.flatnonzero(labels == sp)
+        if len(idx) > LINEAGE_COMPARE:
+            idx = rng.choice(idx, LINEAGE_COMPARE, replace=False)
+        sample[sp] = genomes[idx]
+    root, joins = species_split_tree(sample, lineage, snap_tick)
+    if "species" in root:
+        leaves = [root["species"]]
+    else:
+        leaves = order_tree_leaves(root, {sp: float(p.mean()) for sp, p in pos_of.items()},
+                                   {sp: len(p) for sp, p in pos_of.items()})
+
+    def child_order(node):  # children as the leaf order has them
+        if "children" in node:
+            first = lambda c: min(leaves.index(s) for s in c.get("members", [c.get("species")]))
+            node["children"].sort(key=first)
+            for c in node["children"]:
+                child_order(c)
+    child_order(root)
+    n = len(leaves)
+    # Heatmap blocks in the tree's leaf order (each species keeps its
+    # dendrogram order inside its block; minor plants go last), so no lines
+    # cross; the solver keeps that as close to the dendrogram order as it can
+    rest = ~np.isin(lab, leaves)
+    order = np.concatenate([order[lab == sp] for sp in leaves] + [order[rest]])
+    lab = labels[order]
+    pos_of = {sp: np.flatnonzero(lab == sp) for sp in leaves}
+    ncols = max(1, min(per_species, max((len(fam_of[s][2]) for s in leaves), default=1)))
+
+    # Layout in inches, left to right
     top, bottom = 0.75, 0.75
     H = max(9.0, 1.3 * n + top + bottom)
+    rh = (H - top - bottom) / n
+    side = min(rh * 0.72, 1.06)
+    tree_x, tree_w = 0.35, 0.6 * max(len(joins), 1) + 0.4
+    label_x, label_w = tree_x + tree_w + 0.1, 1.45
+    body_x0, cell_w = label_x + label_w, 1.3
+    map_x = body_x0 + ncols * cell_w + 0.15
+    map_side = min(rh * 0.82, 1.25)
+    strip_x = map_x + map_side + 1.7
+    strip_w = 0.22
     hm = min(H - top - bottom, 9.0)
-    cbar_x, cbar_w = 1.0, 0.22
-    hm_x = cbar_x + cbar_w + 0.15
-    strip_x, strip_w = hm_x + hm + 0.06, 0.22
-    body_x0 = strip_x + strip_w + 1.7
-    label_w, cell_w = 1.35, 1.3
-    W = body_x0 + label_w + ncols * cell_w + 0.2
+    hm_x = strip_x + strip_w + 0.06
+    cbar_x, cbar_w = hm_x + hm + 0.15, 0.22
+    W = cbar_x + cbar_w + 1.0
     hm_y = bottom + (H - top - bottom - hm) / 2
 
     fig = plt.figure(figsize=(W, H))
+    tr = fig.dpi_scale_trans
     ax_box = lambda x, y, w, h: fig.add_axes([x / W, y / H, w / W, h / H])
-    ax = ax_box(hm_x, hm_y, hm, hm)
-    cax = ax_box(cbar_x, hm_y, cbar_w, hm)
-    strip = ax_box(strip_x, hm_y, strip_w, hm)
+    row_y = {sp: H - top - rh * (r + 0.5) for r, sp in enumerate(leaves)}
 
+    # Heatmap, strip on its left, scale on its right
+    ax = ax_box(hm_x, hm_y, hm, hm)
+    strip = ax_box(strip_x, hm_y, strip_w, hm)
+    cax = ax_box(cbar_x, hm_y, cbar_w, hm)
     shared, L, chance = _shared_matrix(genomes, order, cond_d)
-    im = ax.imshow(shared, cmap="inferno", norm=LogNorm(vmin=chance, vmax=L),
-                   interpolation="antialiased", aspect="auto")
+    norm = None if linear else LogNorm(vmin=chance, vmax=L)
+    im = ax.imshow(shared, cmap="inferno", norm=norm, vmin=0 if linear else None,
+                   vmax=L if linear else None, interpolation="antialiased", aspect="auto")
     del shared
     ax.set_xticks([])
     ax.set_yticks([])
     fig.colorbar(im, cax=cax)
-    cax.yaxis.set_ticks_position("left")
-    cax.yaxis.set_label_position("left")
-    cax.set_ylabel(f"bytes shared, of {L} (log scale; bottom = chance)")
-
+    cax.set_ylabel(f"bytes shared, of {L}" + (" (linear scale)" if linear else
+                                              " (log scale; bottom = chance)"))
     uniq = sorted(set(lab.tolist()))
     idx = np.array([uniq.index(v) for v in lab])
     strip.imshow(idx[:, None], cmap=ListedColormap([species_color(u, palette) for u in uniq]),
@@ -1415,49 +1577,105 @@ def plot_species_overview(genomes, labels, leaf_order, palette, species_fams, pl
     def y_of(p):  # strip row -> inches from the bottom of the figure
         return hm_y + hm * (1 - (p + 0.5) / N)
 
-    rh = (H - top - bottom) / n
-    side = min(rh * 0.72, cell_w * 0.82)
-    used = set()
-    br_x = strip_x + strip_w + 0.08
-    for r, (mid, lo, hi, sp, pids, fams, shown) in enumerate(rows):
-        color = palette[sp]
-        yc = H - top - rh * (r + 0.5)
-        # Bracket along the species' run of the strip, then a curve to its row
-        y_lo, y_hi = y_of(hi), y_of(lo)
-        if y_hi - y_lo < 0.04:
-            y_lo, y_hi = y_of(mid) - 0.02, y_of(mid) + 0.02
-        tr = fig.dpi_scale_trans
-        fig.add_artist(plt.Line2D([br_x, br_x], [y_lo, y_hi], transform=tr, color=color,
-                                  linewidth=3, solid_capstyle="butt"))
-        y0, x1 = y_of(mid), body_x0 - 0.08
-        dx = (x1 - br_x) / 2
-        path = Path([(br_x, y0), (br_x + dx, y0), (x1 - dx, yc), (x1, yc)],
-                    [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4])
-        fig.add_artist(PathPatch(path, transform=tr, facecolor="none", edgecolor=color,
-                                 linewidth=2))
+    # Tree: leaves at the right edge, joins in columns by order (oldest left)
+    col_w = (tree_w - 0.4) / max(len(joins), 1)
+    anc_side = min(col_w * 0.85, rh * 0.45)
+    nonlocal_used = set()
+    leaf_x = tree_x + tree_w
+    tree_color = (0.75, 0.75, 0.75)
 
-        head = ax_box(body_x0, yc - rh / 2, label_w, rh)
-        head.axis("off")
+    def place(node):
+        if "species" in node:
+            return leaf_x, row_y[node["species"]]
+        pts = [place(c) for c in node["children"]]
+        x = tree_x + 0.2 + col_w * (len(joins) - 1 - node["order"])
+        y = float(np.mean([p[1] for p in pts]))
+        for (cx, cy), c in zip(pts, node["children"]):
+            color = palette[c["species"]] if "species" in c else tree_color
+            fig.add_artist(plt.Line2D([x, x, cx], [y, cy, cy], transform=tr, color=color,
+                                      linewidth=1.8))
+        label = None if node["split"] is None else \
+            ("<" if node["before"] else "") + _fmt_tick(node["split"])
+        anc = node.get("ancestor")
+        if anc and anc.get("cells"):
+            # The ancestor's commonest body plan, centred on the join
+            b = ax_box(x - anc_side / 2, y - anc_side / 2, anc_side, anc_side)
+            b.set_zorder(5)  # over the tree's lines
+            b.set_facecolor("black")
+            nonlocal_used.update(_draw_consensus(
+                b, {(c[0], c[1]): (c[2], c[3], c[4]) for c in anc["cells"]}))
+            for sp_ in b.spines.values():
+                sp_.set_color("#888888")
+            if label:
+                fig.text(x, y + anc_side / 2 + 0.03, label, transform=tr, ha="center",
+                         va="bottom", fontsize=7, color="white")
+        else:
+            if label:
+                fig.text(x - 0.04, y + 0.05, label, transform=tr, ha="right", va="bottom",
+                         fontsize=7, color="white")
+            fig.add_artist(plt.Line2D([x], [y], transform=tr, marker="o", markersize=3.5,
+                                      color="white", linewidth=0))
+        return x, y
+    if "species" not in root:
+        rx, ry = place(root)
+        fig.add_artist(plt.Line2D([tree_x, rx], [ry, ry], transform=tr, color=tree_color,
+                                  linewidth=1.8))
+
+    used = set(nonlocal_used)
+    total = len(labels)
+    for sp in leaves:
+        color = palette[sp]
+        yc = row_y[sp]
+        pids, fams, shown = fam_of[sp]
         size = int((labels == sp).sum())
-        head.text(0.02, 0.62, species_name(sp), fontsize=13, fontweight="bold", color=color,
+        head = ax_box(label_x, yc - rh / 2, label_w, rh)
+        head.axis("off")
+        head.text(0.06, 0.6, species_name(sp), fontsize=13, fontweight="bold", color=color,
                   transform=head.transAxes, va="center")
-        head.text(0.02, 0.42, f"{size:,} plants ({size / len(labels) * 100:.0f}%)\n"
-                  f"{len(shown)} of {len(fams)} plan families", fontsize=7.5, color="white",
-                  va="top", transform=head.transAxes)
+        head.text(0.06, 0.36, f"{size:,} plants ({size / total * 100:.0f}%)", fontsize=8,
+                  color="white", va="center", transform=head.transAxes)
         for c, (members, _, cons) in enumerate(shown[:ncols]):
-            bx = body_x0 + label_w + c * cell_w + (cell_w - side) / 2
+            bx = body_x0 + c * cell_w + (cell_w - side) / 2
             b = ax_box(bx, yc - side / 2 - 0.08, side, side)
             used |= _draw_consensus(b, cons)
             b.set_title(_family_title(members, pids, plans), fontsize=7.5, pad=2)
             for s in b.spines.values():
                 s.set_color(color if c == 0 else "#444444")
+        # Where the species' plants are
+        if xs is not None and world_w:
+            m = ax_box(map_x, yc - map_side / 2, map_side, map_side)
+            m.set_facecolor("black")
+            sel = labels == sp
+            m.scatter(xs[~sel], ys[~sel], s=0.3, color=(0.3, 0.3, 0.3), linewidths=0)
+            m.scatter(xs[sel], ys[sel], s=1.2, color=color, linewidths=0)
+            m.set_xlim(0, world_w)
+            m.set_ylim(world_h, 0)
+            m.set_xticks([])
+            m.set_yticks([])
+            for s in m.spines.values():
+                s.set_color("#666666")
+        # Bracket along the species' run of the strip, and a curve from its row
+        pos = pos_of[sp]
+        br_x = strip_x - 0.08
+        y_lo, y_hi = y_of(pos.max()), y_of(pos.min())
+        if y_hi - y_lo < 0.04:
+            y_lo, y_hi = y_of(pos.mean()) - 0.02, y_of(pos.mean()) + 0.02
+        fig.add_artist(plt.Line2D([br_x, br_x], [y_lo, y_hi], transform=tr, color=color,
+                                  linewidth=3, solid_capstyle="butt"))
+        x0, y1 = map_x + map_side + 0.08, y_of(pos.mean())
+        dx = (br_x - x0) / 2
+        path = Path([(x0, yc), (x0 + dx, yc), (br_x - dx, y1), (br_x, y1)],
+                    [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4])
+        fig.add_artist(PathPatch(path, transform=tr, facecolor="none", edgecolor=color,
+                                 linewidth=2))
     _cell_legend(fig, used, y=0.15 / H)
-    fig.text(0.5, 1 - 0.3 / H, f"Species — genome relatedness of {N:,} plants (dendrogram "
-             f"order) and each species' body plan families (share of its tracked plants)",
-             ha="center", va="center", fontsize=11, color="white")
-    fig.savefig(os.path.join(img_dir, "species_overview.png"), dpi=130)
+    fig.text(0.5, 1 - 0.3 / H, f"Species at tick {snap_tick:,} — when their lineages split, "
+             f"body plan families (share of each species' tracked plants), where they live, "
+             f"and genome relatedness of {N:,} plants", ha="center", va="center", fontsize=11,
+             color="white")
+    fig.savefig(os.path.join(img_dir, fname), dpi=130)
     plt.close(fig)
-    return "images/species_overview.png"
+    return f"images/{fname}"
 
 
 def plot_growth_timeline(pid, plans: PlantPlans, sp, fam_idx, color, img_dir, max_frames=7) -> str:
@@ -2718,6 +2936,7 @@ def main():
     md()
     md(f"![Population]({pop_img})")
     md()
+    lineage = None
     if run_dir and os.path.isdir(os.path.join(run_dir, "sim_backup")):
         print("Building the tree of life from the checkpoints...")
         lineage = checkpoint_lineage(run_dir, args.species_threshold, args.min_species_size,
@@ -2779,11 +2998,12 @@ def main():
         start_ages = {} if pop.ages is None else \
             {int(pid): float(a) for pid, a in zip(pop.ids, pop.ages)}
         start_tick = sim.tick()
-        for sp in range(shown):
+        for sp in range(n_species):
             pids, fams = species_plan_families(pop, labels, plans, sp, args.plan_threshold,
                                                args.min_observed)
             species_fams.append((sp, pids, fams,
                                  shown_families(pids, fams, plans, start_ages, start_tick)))
+    all_species_fams, species_fams = species_fams, species_fams[:shown]
 
     # ── Species overview ─────────────────────────────────────────────────────
     print("Plotting species overview...")
@@ -2810,15 +3030,30 @@ def main():
     md()
     if plans is not None:
         overview_img = plot_species_overview(pop.genomes, labels, leaf_order, palette,
-                                             species_fams, plans, img_dir, cond_d)
+                                             all_species_fams, plans, img_dir, cond_d,
+                                             lineage=lineage, snap_tick=start_tick,
+                                             xs=pop.xs, ys=pop.ys, world_w=world_w,
+                                             world_h=world_h)
         if overview_img:
             md("### Species at a glance")
             md()
-            md(f"Genome relatedness (as below) beside each species' body plan families. The "
-               f"line in a species' colour runs from its plants in the strip to its row of "
-               f"bodies. Bodies are drawn as in Body plans below, and only for families "
-               f"holding at least {MIN_FAMILY_SHARE:.0%} of the species' tracked plants whose "
-               f"body a plant {ADULT_AGE}+ ticks old was seen holding.")
+            md("Left to right: when the species' lineages split, each species' size, body "
+               "plan families and where its plants are (grey: all other plants), and genome "
+               "relatedness (as below, but with the species' blocks in the tree's order), each species joined to its run of the colour strip by "
+               "a line in its colour. The tree traces every species back through the tree of "
+               "life's checkpoints (its ancestor in each is the species there whose genomes "
+               "share the most bytes with it) and joins, again and again, the two groups "
+               "whose ancestors meet most recently, until one is left; a join is labelled "
+               "with the first checkpoint at which the two were separate species, so the "
+               "split happened between that and the checkpoint before, and shows the "
+               "commonest body plan of the ancestor species in which the two lineages meet. "
+               "Columns follow the order of the joins, not a time scale. Each join's two "
+               "branches are flipped so the species come as close to the heatmap's "
+               "dendrogram order as possible (fewest plant pairs in swapped order); the "
+               "heatmap's species blocks then follow the tree, so no lines cross. Bodies are drawn as in Body plans "
+               f"below, and only for families holding at least {MIN_FAMILY_SHARE:.0%} of the "
+               f"species' tracked plants whose body a plant {ADULT_AGE}+ ticks old was seen "
+               f"holding.")
             md()
             md(f"![Species at a glance]({overview_img})")
             md()
