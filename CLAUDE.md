@@ -200,6 +200,11 @@ tools/brain_probe.py species runs/<run> --top 10 --render species.png   # galler
 tools/brain_probe.py probe runs/<run> --plant ID --ticks 200 --render body.png  # body changes while traced
 ```
 
+When changing cell colours (`plantbraingrid.visualization.CELL_COLORS`, the one
+table every renderer uses; `tools/tree_of_life.py` keeps a copy), show every
+cell type: `tools/cell_palette.py out.png` draws all of them as swatches and
+side by side in one body.
+
 In Python, `plantbraingrid.body_render` has `layout_of(plant)`,
 `economics(layout, sim, plant)` (costs, this tick's leaf income with shade,
 root draw from the current soil, water upkeep by exposed sides, from the live

@@ -34,7 +34,7 @@ CELL_COLORS = {
     9: (110, 55, 90),     # TapRoot (purplish brown)
     10: (238, 130, 238),  # StoreEnergy (pastel violet, apart from the Anther's yellow)
     11: (50, 150, 255),   # StoreWater (blue)
-    12: (180, 120, 60),   # StoreNutrients (tan)
+    12: (255, 135, 95),   # StoreNutrients (pastel orange)
     13: (200, 0, 0),      # Haustorium (red)
 }
 
