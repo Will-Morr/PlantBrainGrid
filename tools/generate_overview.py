@@ -1405,6 +1405,27 @@ def species_split_tree(sp_genomes: dict, lineage, snap_tick: int):
                 return i
         return -1
 
+    def body_at(i, k):
+        bodies = rows[i].get("bodies") or []
+        body = bodies[k] if k is not None and k < len(bodies) else None
+        return body if body and body.get("cells") else None
+
+    def ancestor_body(a, b, r):
+        # The commonest body of the species the two lineages meet in; if it
+        # has none tracked, the nearest earlier ancestor's along the chain.
+        # Lineages that never meet: the earliest ancestor of either.
+        if r >= 0:
+            for i in range(r, -1, -1):
+                body = body_at(i, a["chain"][i])
+                if body:
+                    return body
+        for g in (a, b):
+            for i in range(R):
+                body = body_at(i, g["chain"][i])
+                if body:
+                    return body
+        return None
+
     joins = []
     while len(groups) > 1:
         cands = []
@@ -1417,9 +1438,7 @@ def species_split_tree(sp_genomes: dict, lineage, snap_tick: int):
         a, b = groups[x], groups[y]
         node = {"children": [a["node"], b["node"]], "members": a["members"] + b["members"],
                 "split": ticks[r + 1] if R else None, "before": r < 0 and R > 0,
-                "order": len(joins),
-                "ancestor": rows[r]["bodies"][a["chain"][r]] if r >= 0 and
-                rows[r].get("bodies") and a["chain"][r] < len(rows[r]["bodies"]) else None}
+                "order": len(joins), "ancestor": ancestor_body(a, b, r)}
         if node["before"]:
             node["split"] = ticks[0]
         joins.append(node)
@@ -2378,11 +2397,28 @@ def run_checkpoints(run_dir: str) -> dict:
 
 def founder_node(run_dir: str):
     """The tree's root: the founder genomes big_sim.sh copied into the run
-    (*.asm), as one species at tick 0 with the body each grows alone in 300
-    ticks. None if the run has no founder files."""
+    (*.asm; for older runs, the ones sim.log's Start line names, from
+    examples/), as one species at tick 0 with the body each grows alone in
+    300 ticks. None if no founder genome is found."""
     import re
     from plantbraingrid.brain_probe import load_genome, sandbox
     paths = sorted(os.path.join(run_dir, n) for n in os.listdir(run_dir) if n.endswith(".asm"))
+    if not paths:
+        # Runs started before big_sim.sh kept its founders: the genomes named
+        # on sim.log's Start line, from this checkout's examples/ (which may
+        # have changed since the run started)
+        log = os.path.join(run_dir, "sim.log")
+        if os.path.exists(log):
+            with open(log) as f:
+                m = re.search(r"Start:.*\(([^)]*)\)", f.read(2000))
+            if m:
+                ex = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples")
+                for name in m.group(1).split(","):
+                    stem = os.path.splitext(os.path.basename(name.strip()))[0]
+                    hits = [os.path.join(dp, stem + ".asm") for dp, _, fs in os.walk(ex)
+                            if stem + ".asm" in fs]
+                    if hits:
+                        paths.append(hits[0])
     if not paths:
         return None
     genomes, votes = [], {}
@@ -3171,12 +3207,15 @@ def main():
                "relatedness (as below, but on a linear scale and with the species' blocks in "
                "the tree's order), each species joined to its run of the colour strip by "
                "a line in its colour. The tree traces every species back through the tree of "
-               "life's checkpoints (its ancestor in each is the species there whose genomes "
-               "share the most bytes with it) and joins, again and again, the two groups "
+               "life's checkpoints, back to the founders at tick 0 (its ancestor in each is the "
+               "species there whose genomes share the most bytes with it) and joins, again and "
+               "again, the two groups "
                "whose ancestors meet most recently, until one is left; a join is labelled "
                "with the first checkpoint at which the two were separate species, so the "
                "split happened between that and the checkpoint before, and shows the "
-               "commonest body plan of the ancestor species in which the two lineages meet. "
+               "commonest body plan of the ancestor species in which the two lineages meet "
+               "(if none of its plants was tracked long enough, the nearest earlier ancestor's; "
+               "the founders' body for lineages that meet only at tick 0). "
                "Each join sits as far right as its children allow, but left of any "
                "younger join in the same rows, so the tree reads in time order without "
                "a time scale; joins of the same split tick are then lined up in x where "

@@ -131,6 +131,9 @@ BINS=()
 for g in "${GENOMES[@]}"; do
     python3 "$ROOT/tools/brain_assembler.py" "$ROOT/examples/$g.asm"
     BINS+=("$ROOT/examples/$g.bin")
+    # Keep the founders with the run (the overview's tree starts from them);
+    # never overwrite them on a resume, the examples may have changed since
+    [[ -f "$RUN/$(basename "$g").asm" ]] || cp "$ROOT/examples/$g.asm" "$RUN/"
 done
 echo "Output: $RUN"
 cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
