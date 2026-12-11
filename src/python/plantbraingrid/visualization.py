@@ -24,7 +24,7 @@ import numpy as np
 CELL_COLORS = {
     0: (50, 50, 50),      # Empty
     1: (139, 69, 19),     # Primary (brown)
-    2: (80, 175, 50),     # SmallLeaf (light green, apart from the BigLeaf)
+    2: (65, 160, 45),     # SmallLeaf (light green, apart from the BigLeaf)
     3: (0, 100, 0),       # BigLeaf (dark green)
     4: (85, 60, 45),      # FiberRoot (dark grey-brown)
     5: (255, 220, 50),    # Anther (pollen yellow)

@@ -119,7 +119,7 @@ CELL_NAME_TO_ID = {v: k for k, v in CELL_TYPE_NAMES.items()}
 # Same as plantbraingrid.visualization.CELL_COLORS (kept here so this tool
 # runs without the package)
 CELL_COLORS_RGB = {
-    0: (50, 50, 50),       1: (139, 69, 19),     2: (80, 175, 50),
+    0: (50, 50, 50),       1: (139, 69, 19),     2: (65, 160, 45),
     3: (0, 100, 0),        4: (85, 60, 45),       5: (255, 220, 50),
     6: (222, 184, 135),    7: (128, 128, 128),    8: (255, 69, 0),
     9: (110, 55, 90),      10: (238, 130, 238),   11: (50, 150, 255),
