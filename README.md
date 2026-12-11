@@ -386,7 +386,7 @@ See `examples/` for complete working examples:
 |------|----------|
 | `simple_leaf_grower.asm` | Grow three leaves and a root, one per tick, when energy allows |
 | `root_farmer.asm` | Grow an 11-cell root-heavy body outward from the primary |
-| `reproducer.asm` | The default founder, with no decision logic: root first, then two SmallLeaves and an Anther, one every 25 ticks; wait 100 ticks, launch a seed, wait 50, repeat (a 250-tick cycle). Needs no nutrients |
+| `reproducer.asm` | The default founder, with no decision logic: root first, then two SmallLeaves and an Anther, one every 25 ticks, all in one vertical line (a deliberately poor layout); wait 100 ticks, launch a seed, wait 50, repeat (a 250-tick cycle). Needs no nutrients |
 | `bigleaf_reproducer.asm` | `reproducer.asm` with one byte changed: its first leaf is a BigLeaf. Lives only where the soil has nutrients |
 | `fire_starter.asm` | Shield one side with Bark, burn plants that come close, seed westward |
 | `single_reproducer.py` | Python script — auto-spawn random plants and watch them evolve |
