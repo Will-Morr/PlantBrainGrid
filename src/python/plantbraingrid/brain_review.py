@@ -14,8 +14,12 @@ see the same plants born at the same ticks):
    --min-life ticks (or the longest-lived, if too few did) are candidates.
    Each candidate joins the checkpoint species whose genomes it is closest to
    on average, if within the species cut (the rule species_labels uses).
-   Per species, the longest-lived come first, then the most different
-   (farthest-point sampling on genome bytes among the longest-lived).
+   Per species, picks stay typical: candidates are ranked by bytes differing
+   from the species' consensus genome (bytewise mode of its checkpoint
+   plants), the most typical is taken first, then farthest-point sampling
+   on genome bytes within the more typical half. (Taking the longest-lived
+   or the most different picks rare mutants, e.g. ones whose LAUNCH_SEED is
+   broken and that live long because they never pay for seeds.)
 2. Trace. Reload the checkpoint and run the same ticks again. The moment a
    picked plant is born its brain is traced (brain_probe.ProbeRecorder;
    tracing never changes results), and all picked plants are traced side by
@@ -126,9 +130,15 @@ def pick_newborns(born: dict, ref: dict, cut: float, per_species: int, min_life:
         if not members:
             out[r] = []
             continue
-        members.sort(key=lambda i: -born[i]["lived"])
         long = [i for i in members if born[i]["lived"] >= min_life]
-        cands = (long if len(long) >= per_species else members)[:pool]
+        if len(long) < per_species:
+            long = sorted(members, key=lambda i: -born[i]["lived"])[:max(per_species, 1)]
+        # Typical first: distance to the species' consensus genome
+        ref_r = ref[r]
+        consensus = np.array([np.bincount(ref_r[:, b], minlength=256).argmax()
+                              for b in range(ref_r.shape[1])], dtype=ref_r.dtype)
+        long.sort(key=lambda i: int((born[i]["genome"] != consensus).sum()))
+        cands = long[:max(per_species, (len(long) + 1) // 2)][:pool]
         chosen = [cands[0]]
         while len(chosen) < min(per_species, len(cands)):
             far = max((i for i in cands if i not in chosen),
@@ -293,7 +303,8 @@ def write_index(path: str, save: str, tick: int, sizes: dict, picks: dict, rows:
          f"({n_born:,} plants born), then run again with every picked plant's brain traced "
          f"from its birth until it died or the window ended, all in one run. Per species, "
          f"{args.per_species} newborns that lived ≥ {args.min_life} ticks (else the "
-         f"longest-lived), as genetically different as possible. Species ranks match the "
+         f"longest-lived): the one closest to the species' consensus genome, then others "
+         f"spread out among the more typical half. Species ranks match the "
          f"overview's S1, S2, ... Files per plant are in `S<k>/`; the written analysis is "
          f"in `analysis.md`.", ""]
     for rank, plist in picks.items():

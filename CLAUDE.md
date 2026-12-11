@@ -140,8 +140,11 @@ tools/brain_review.py ~/PlantBrainGrid/runs/<run> --snapshot-tick <tick>
    - **Survey run (untraced).** It records every birth and death. Newborns
      that lived at least `--min-life` ticks (default 800) are candidates.
    - **Picking.** Each candidate joins the checkpoint species whose genomes
-     it is closest to. Per species it takes the longest-lived first, then the
-     most genetically different.
+     it is closest to. Per species it takes the candidate closest to the
+     species' consensus genome first, then spreads the rest out among the
+     more typical half. Don't pick by longest life or by most different:
+     both pick rare mutants, such as plants whose LAUNCH_SEED is broken and
+     that live to old age because they never pay for seeds.
    - **Trace run.** The picked plants are traced all together in one run,
      from the tick each is born until it dies or the window ends, with
      `brain_probe.ProbeRecorder`. Tracing never changes results; the tool
