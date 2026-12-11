@@ -181,7 +181,7 @@ TEST_CASE("Soil inflow is supply x season x interval", "[soil][world]") {
     const float interval = static_cast<float>(cfg.soil_update_interval);
 
     SECTION("Spring") {
-        world.set_tick(8);
+        world.set_tick(cfg.seasons[0].start_tick + 7);
         REQUIRE(world.current_season_index() == 0);
         world.step_soil();
         for (int32_t y = 0; y < 64; y += 3) {
@@ -195,7 +195,7 @@ TEST_CASE("Soil inflow is supply x season x interval", "[soil][world]") {
     }
 
     SECTION("Winter has no water inflow") {
-        world.set_tick(600);
+        world.set_tick(cfg.seasons[3].start_tick + 9);
         REQUIRE(world.current_season_index() == 3);
         REQUIRE(cfg.seasons[3].water_mult == 0.0f);
         world.step_soil();

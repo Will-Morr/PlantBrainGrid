@@ -93,7 +93,10 @@ struct Frame {
 // `keep_every` (0 = none), deletes the rest. Also deletes empty files and
 // stale hidden .tmp files left by interrupted saves. Returns the number deleted.
 inline constexpr size_t kCheckpointKeepRecent = 20;
-inline constexpr uint64_t kCheckpointKeepEvery = 500000;
+// Every 250k ticks (owner's decision, was 500k), the interval big_sim.sh
+// saves at, so a big_sim run keeps every checkpoint (one per 250k ticks,
+// each at the end of winter): about 40 MB per million ticks on 350 x 350
+inline constexpr uint64_t kCheckpointKeepEvery = 250000;
 size_t prune_checkpoints(const std::string& directory,
                          size_t keep_recent = kCheckpointKeepRecent,
                          uint64_t keep_every = kCheckpointKeepEvery);

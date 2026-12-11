@@ -140,48 +140,43 @@ TEST_CASE("World terrain generation", "[world]") {
 TEST_CASE("World seasons", "[world]") {
     World world(10, 10, 42);
     const auto& cfg = get_config();
+    const size_t last = cfg.seasons.size() - 1;
+    auto advance_to = [&](uint64_t tick) {
+        while (world.tick() < tick) world.advance_tick();
+    };
 
-    SECTION("Starts in first season (Spring)") {
+    SECTION("Each season starts at its start tick") {
+        for (size_t i = 0; i < cfg.seasons.size(); ++i) {
+            INFO("season " << i);
+            advance_to(cfg.seasons[i].start_tick);
+            REQUIRE(world.current_season_index() == i);
+            REQUIRE(world.current_light_multiplier() == cfg.seasons[i].light_mult);
+            REQUIRE(world.current_water_multiplier() == cfg.seasons[i].water_mult);
+            REQUIRE(world.current_nutrient_multiplier() == cfg.seasons[i].nutrient_mult);
+            if (cfg.seasons[i].start_tick > 0) {
+                World before(10, 10, 42);
+                before.set_tick(cfg.seasons[i].start_tick - 1);
+                REQUIRE(before.current_season_index() == (i == 0 ? last : i - 1));
+            }
+        }
+    }
+
+    SECTION("Year tick 0 ends the year: it is the last season") {
+        REQUIRE(cfg.seasons[0].start_tick == 1);
+        REQUIRE(world.current_season_index() == last);
+        advance_to(cfg.season_cycle_length);
+        REQUIRE(world.current_season_index() == last);
+        world.advance_tick();
         REQUIRE(world.current_season_index() == 0);
-        REQUIRE(world.current_light_multiplier() == cfg.seasons[0].light_mult);
-        REQUIRE(world.current_water_multiplier() == cfg.seasons[0].water_mult);
-        REQUIRE(world.current_nutrient_multiplier() == cfg.seasons[0].nutrient_mult);
     }
 
-    SECTION("Season changes at correct tick boundaries") {
-        // Advance to Summer (tick 200)
-        for (uint32_t i = 0; i < 200; ++i) {
-            world.advance_tick();
+    SECTION("Seasons repeat every cycle") {
+        for (uint64_t t = 0; t < cfg.season_cycle_length; t += 37) {
+            World a(10, 10, 42), b(10, 10, 42);
+            a.set_tick(t);
+            b.set_tick(t + 3 * cfg.season_cycle_length);
+            REQUIRE(a.current_season_index() == b.current_season_index());
         }
-        REQUIRE(world.current_season_index() == 1);
-        REQUIRE(world.current_light_multiplier() == cfg.seasons[1].light_mult);
-
-        // Advance to Winter (tick 400)
-        for (uint32_t i = 0; i < 200; ++i) {
-            world.advance_tick();
-        }
-        REQUIRE(world.current_season_index() == 2);
-        REQUIRE(world.current_light_multiplier() == cfg.seasons[2].light_mult);
-    }
-
-    SECTION("Seasons cycle after full period") {
-        // Advance full cycle (600 ticks) to return to Spring
-        for (uint32_t i = 0; i < cfg.season_cycle_length; ++i) {
-            world.advance_tick();
-        }
-        REQUIRE(world.current_season_index() == 0);
-        REQUIRE(world.current_light_multiplier() == cfg.seasons[0].light_mult);
-    }
-
-    SECTION("light follows the season") {
-        float spring_light = world.current_light_multiplier();
-        // Advance to Summer for a different light value
-        for (uint32_t i = 0; i < 200; ++i) {
-            world.advance_tick();
-        }
-        REQUIRE(world.current_season().name == "Summer");
-        REQUIRE(world.current_light_multiplier() == get_config().seasons[1].light_mult);
-        REQUIRE(world.current_light_multiplier() != spring_light);
     }
 }
 

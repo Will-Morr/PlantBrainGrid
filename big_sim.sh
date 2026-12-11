@@ -135,7 +135,7 @@ done
 echo "Output: $RUN"
 cd "$RUN"   # the sim loads the newest save in ./sim_backup/, if any
 python3 -u "$ROOT/examples/single_reproducer.py" --seed "$SEED" --width "$SIZE" --height "$SIZE" \
-  --ticks-per-frame 500 --backup-every-nth 10000 --genome "$(IFS=,; echo "${BINS[*]}")" \
+  --ticks-per-frame 500 --backup-every-nth 250000 --genome "$(IFS=,; echo "${BINS[*]}")" \
   ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -a sim.log
 status=${PIPESTATUS[0]}
 # A SIGKILL to the whole process group (e.g. an agent's session being torn down)

@@ -54,8 +54,9 @@ upkeep (each plant only touches its own tiles: a tile holds one cell), and
 dead plants' water and nutrients are added to their tiles' stock in id order
 during bookkeeping.
 
-**Seasons** are discrete: a cycle of `season_cycle_length` ticks (default 800)
-split into Spring, Summer, Fall and Winter, each with its own light, water and
+**Seasons** are discrete: a cycle of `season_cycle_length` ticks (default 1000)
+split into Spring, Summer, Fall and Winter (250 ticks each; Spring starts at
+year tick 1, so year tick 0, where every checkpoint is taken, ends Winter), each with its own light, water and
 nutrient multipliers (`Config::seasons`).
 
 **Fire**: a FireStarter sets its four neighbours alight when placed. A burning

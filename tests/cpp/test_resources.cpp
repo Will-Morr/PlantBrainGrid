@@ -358,13 +358,13 @@ TEST_CASE("Seasonal light affects energy", "[resources]") {
 
         plant.place_cell(CellType::SmallLeaf, {51, 50}, world);
 
-        // Spring: light_mult = 1.0
+        // Spring
+        world.set_tick(cfg.seasons[0].start_tick);
+        REQUIRE(world.current_season().name == "Spring");
         float energy_spring = ResourceSystem::calculate_leaf_energy(plant, world);
 
-        // Advance to Summer (tick 200)
-        for (uint32_t i = 0; i < 200; ++i) {
-            world.advance_tick();
-        }
+        // Summer
+        world.set_tick(cfg.seasons[1].start_tick);
         REQUIRE(world.current_season().name == "Summer");
 
         float energy_summer = ResourceSystem::calculate_leaf_energy(plant, world);

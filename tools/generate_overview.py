@@ -235,11 +235,12 @@ def make_palette(n: int) -> list:
 # ---------------------------------------------------------------------------
 
 DEFAULT_SEASON_DEFS = [
-    ("Spring",  0,   "#2e7d32"),  # green
-    ("Summer", 200,  "#f9a825"),  # gold
-    ("Fall",   400,  "#e65100"),  # orange
+    ("Spring",  1,   "#2e7d32"),  # green
+    ("Summer", 251,  "#f9a825"),  # gold
+    ("Fall",   501,  "#e65100"),  # orange
+    ("Winter", 751,  "#5c6bc0"),  # indigo
 ]
-DEFAULT_SEASON_CYCLE_LENGTH = 600
+DEFAULT_SEASON_CYCLE_LENGTH = 1000
 
 SEASON_COLORS = {
     "Spring": "#2e7d32",

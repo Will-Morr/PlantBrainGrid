@@ -261,7 +261,7 @@ its top colour:
 |---|---|---|
 | Water / nutrient **stock** | What a tile holds now (roots draw it down, the soil step refills and spreads it) | 0 – 100 units (`soil_capacity`) |
 | Water / nutrient **supply** | The tile's fixed refill rate, before the season multiplier (shown in the legend) | 0 – 0.25 units/tick at the default terrain |
-| **Light** | What a new plant's SmallLeaf would get on the tile: `1 − shade/20` (clamped) × the season's light. Leaf tiles count their own leaf's 10 points too | 0 – the brightest season's light (1.2) |
+| **Light** | What a new plant's SmallLeaf would get on the tile: `max(0.3, 1 − shade/50)` × the season's light. Leaf tiles count their own leaf's points too | 0 – the brightest season's light (1.2) |
 
 While an overlay is on, a box above the legend reads out the tile under the
 cursor: coordinates, owner, water and nutrient stock and supply, and the
@@ -424,6 +424,8 @@ python tools/generate_overview.py --run runs/<run>
 python tools/generate_overview.py logs/
 python tools/generate_overview.py logs/ --snapshot save.bin --sim-log sim.log --output report/
 ```
+
+A `big_sim.sh` run saves a checkpoint to `sim_backup/` every 250,000 ticks and keeps them all. Every save falls on year tick 0, the last tick of winter, so all of a run's checkpoints, and the overview plots built from them, show the same point of the year. A resumed run restarts from the newest checkpoint, so it can lose up to 250k ticks.
 
 To watch a run from the sim box on another machine, `tools/fetch_sim.sh [run]` pulls the code, copies the newest checkpoint of that run (default: the run whose `sim.log` was written last) from `will@willm-legion` (`PBG_HOST` / `PBG_SRC` to change), and resumes it locally with the viewer (`--no-run` to copy only; `big_sim.sh` flags after `--`). The remote run is only read.
 

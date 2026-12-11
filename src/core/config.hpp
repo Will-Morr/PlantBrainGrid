@@ -197,13 +197,17 @@ struct Config {
     uint32_t max_cell_age = 1000;   // ticks before a cell dies of old age (0 = disabled)
     uint32_t max_plant_age = 2500; // ticks before a plant dies of old age (0 = disabled)
 
-    // Seasons (discrete)
-    uint32_t season_cycle_length = 800;
+    // Seasons (discrete). 250 ticks each, a 1000-tick year (owner's decision,
+    // was 200 / 800). Spring starts at year tick 1, so year tick 0 is the
+    // last tick of winter: a save at a multiple of 1000 ticks (every
+    // checkpoint) is taken at the end of winter. A year tick before the
+    // first season's start belongs to the last season.
+    uint32_t season_cycle_length = 1000;
     std::vector<SeasonDef> seasons = {
-        {"Spring",  0,   1.0f, 1.5f, 2.0f},
-        {"Summer",  200, 1.2f, 1.0f, 1.5f},
-        {"Fall",    400, 0.7f, 1.0f, 1.0f},
-        {"Winter",  600, 0.3f, 0.0f, 1.0f},
+        {"Spring",  1,   1.0f, 1.5f, 2.0f},
+        {"Summer",  251, 1.2f, 1.0f, 1.5f},
+        {"Fall",    501, 0.7f, 1.0f, 1.0f},
+        {"Winter",  751, 0.3f, 0.0f, 1.0f},
     };
 
     // Scaling for brain sensing (convert float resources to 0-255 byte)

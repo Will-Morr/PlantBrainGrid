@@ -198,12 +198,12 @@ size_t World::current_season_index() const {
 
     uint32_t cycle_tick = static_cast<uint32_t>(tick_ % cfg.season_cycle_length);
 
-    // Find the season with the largest start_tick <= cycle_tick
-    size_t idx = 0;
-    for (size_t i = 1; i < cfg.seasons.size(); ++i) {
-        if (cfg.seasons[i].start_tick <= cycle_tick) {
-            idx = i;
-        }
+    // The season with the largest start_tick <= cycle_tick; before the
+    // first season's start, the year wraps: the last season (seasons are in
+    // start order)
+    size_t idx = cfg.seasons.size() - 1;
+    for (size_t i = 0; i < cfg.seasons.size(); ++i) {
+        if (cfg.seasons[i].start_tick <= cycle_tick) idx = i;
     }
     return idx;
 }
