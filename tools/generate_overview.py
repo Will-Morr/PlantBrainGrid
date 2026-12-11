@@ -521,6 +521,9 @@ def parse_sim_log(path: str):
 
 def plot_run_history(sim_log: str, img_dir: str, mark_tick=None) -> str:
     ticks, plants, seeds = parse_sim_log(sim_log)
+    if mark_tick is not None:  # up to the analysed snapshot, like every other plot
+        keep = [i for i, t in enumerate(ticks) if t <= mark_tick]
+        ticks, plants, seeds = ([v[i] for i in keep] for v in (ticks, plants, seeds))
     if not ticks:
         return ""
     fig, ax = plt.subplots(figsize=(10, 3.6))
@@ -3059,6 +3062,8 @@ def main():
     if run_dir and os.path.isdir(os.path.join(run_dir, "sim_backup")):
         print("Reading plant ages from every checkpoint...")
         history = checkpoint_age_history(run_dir)
+        if snap_stats:  # only up to the analysed snapshot, so the report is one moment
+            history = {t: v for t, v in history.items() if t <= snap_stats["tick"]}
         life_img = plot_lifespan_heatmap(history, replay_death_ages(run_dir), img_dir,
                                          mark_tick=snap_stats["tick"] if snap_stats else None)
         if life_img:
@@ -3078,11 +3083,10 @@ def main():
         if cell_img:
             md("## Cells Over the Whole Run")
             md()
-            md("Living cells of each type, from every checkpoint read so far (the dotted line "
-               "is the analysed snapshot), on a linear and a log scale. Checkpoints are pooled "
-               "into 80 time windows. Old checkpoints are far apart and each is one moment of "
-               "the year; recent ones are close together and average over the seasons, with "
-               "the shaded band showing how far all cells swing inside the window.")
+            md("Living cells of each type at every checkpoint up to the analysed snapshot, on "
+               "a linear and a log scale. Checkpoints are pooled into at most 80 time windows; "
+               "where a window holds several, the shaded band shows how far all cells swing "
+               "inside it.")
             md()
             md(f"![Cells by type over the run]({cell_img})")
             md()
@@ -3107,6 +3111,8 @@ def main():
         lineage = checkpoint_lineage(run_dir, args.species_threshold, args.min_species_size,
                                      args.seed, args.replay_ticks, args.plan_threshold,
                                      args.min_observed)
+        if snap_stats:  # only up to the analysed snapshot
+            lineage = [cp for cp in lineage if cp["tick"] <= snap_stats["tick"]]
         tree_img, tree_shared = plot_tree_of_life(lineage, img_dir)
         if tree_img:
             chance = GENOME_LEN / 256.0
