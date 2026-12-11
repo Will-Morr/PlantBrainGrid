@@ -24,11 +24,11 @@ def halting_plant(sim, x, y):
 
 def test_config_fields():
     cfg = pbg.get_config()
-    assert cfg.leaf_shade_radius == 6
-    assert cfg.small_leaf_shade_full == 0.0
-    assert cfg.small_leaf_shade_zero == 20.0
-    assert cfg.big_leaf_shade_full == 5.0
-    assert cfg.big_leaf_shade_zero == 25.0
+    for name in ("leaf_shade_radius", "leaf_shade_near_radius", "small_leaf_shade_near",
+                 "small_leaf_shade_far", "big_leaf_shade_near", "big_leaf_shade_far",
+                 "small_leaf_shade_full", "small_leaf_shade_zero", "big_leaf_shade_full",
+                 "big_leaf_shade_zero", "leaf_min_efficiency"):
+        assert hasattr(cfg, name)
     assert cfg.water_exposure_base == pytest.approx(0.75)
     assert cfg.water_exposure_step == pytest.approx(0.25)
     assert cfg.env_refresh_interval == 16
@@ -37,12 +37,20 @@ def test_config_fields():
     assert pbg.MAX_SHADE_RADIUS == 40
 
 
+def eff(shade, full, zero, floor):
+    return max(floor, min(1.0, max(0.0, 1.0 - (shade - full) / (zero - full))))
+
+
 def test_leaf_shade_efficiency():
+    cfg = pbg.get_config()
     small, big = pbg.CellType.SmallLeaf, pbg.CellType.BigLeaf
-    for shade, s, b in [(0, 1.0, 1.0), (5, 0.75, 1.0), (10, 0.5, 0.75),
-                        (20, 0.0, 0.25), (25, 0.0, 0.0), (30, 0.0, 0.0)]:
-        assert pbg.leaf_shade_efficiency(small, shade) == pytest.approx(s)
-        assert pbg.leaf_shade_efficiency(big, shade) == pytest.approx(b)
+    floor = cfg.leaf_min_efficiency
+    for shade in (0, 5, 10, 25, 40, 60, 200):
+        assert pbg.leaf_shade_efficiency(small, shade) == pytest.approx(
+            eff(shade, cfg.small_leaf_shade_full, cfg.small_leaf_shade_zero, floor))
+        assert pbg.leaf_shade_efficiency(big, shade) == pytest.approx(
+            eff(shade, cfg.big_leaf_shade_full, cfg.big_leaf_shade_zero, floor))
+    assert pbg.leaf_shade_efficiency(small, 1000) == pytest.approx(floor)
     assert pbg.leaf_shade_efficiency(pbg.CellType.FiberRoot, 40) == 1.0
 
 
@@ -51,35 +59,37 @@ def test_cell_cache_and_shade_map():
     a = halting_plant(sim, 10, 10)
     b = halting_plant(sim, 15, 10)
     w = sim.world()
-    # Only BigLeaves cast shade (radius 6: 6 - d points at distance d)
+    cfg = pbg.get_config()
+    near = cfg.big_leaf_shade_near  # two BigLeaves 3 apart, within the near radius
+    assert cfg.leaf_shade_near_radius >= 3
     assert sim.find_plant(a).place_cell(pbg.CellType.BigLeaf, pbg.GridCoord(11, 10), w)
     assert sim.find_plant(b).place_cell(pbg.CellType.BigLeaf, pbg.GridCoord(14, 10), w)
     assert sim.find_plant(a).env_dirty()
     # The map is current at once
-    assert w.shade_at(11, 10) == 6 + 3
-    assert w.shade_radius() == 6
+    assert w.shade_at(11, 10) == 2 * near
+    assert w.shade_radius() == cfg.leaf_shade_radius
     sim.advance_tick()
 
     pa = sim.find_plant(a)
     assert not pa.env_dirty()
     leaf = next(c for c in pa.cells() if c.type == pbg.CellType.BigLeaf)
-    assert leaf.shade == 3                    # B's leaf, 3 away; A's own 6 excluded
-    assert leaf.light_efficiency == 1.0       # a BigLeaf is unshaded up to 5 points
+    assert leaf.shade == near                 # B's leaf; A's own excluded
+    assert leaf.light_efficiency == pytest.approx(pbg.leaf_shade_efficiency(pbg.CellType.BigLeaf, near))
     assert leaf.exposed_sides == 3
     primary = next(c for c in pa.cells() if c.type == pbg.CellType.Primary)
     assert primary.shade == 0
     assert primary.light_efficiency == 1.0
     assert primary.exposed_sides == 3
-    assert list(pbg.ResourceSystem.current_leaf_shade(pa, w)) == [-1, 3]
+    assert list(pbg.ResourceSystem.current_leaf_shade(pa, w)) == [-1, near]
 
     view = w.view(0, 0, 40, 30)
     shade, light = view["shade"], view["light"]
     assert shade.dtype == np.uint16 and shade.shape == (30, 40)
     assert light.dtype == np.float32 and light.shape == (30, 40)
-    assert shade[10, 11] == 9
-    assert shade[10, 12] == 5 + 4
+    assert shade[10, 11] == 2 * near
     assert shade[25, 35] == 0
-    assert np.allclose(light, np.clip(1 - shade / 20.0, 0, 1))
+    expect = np.vectorize(lambda v: pbg.leaf_shade_efficiency(pbg.CellType.SmallLeaf, float(v)))(shade)
+    assert np.allclose(light, expect)
     terrain = w.terrain_view(5, 5, 20, 10)
     assert np.array_equal(terrain["light"], light[5:15, 5:25])
     assert np.array_equal(terrain["shade"], shade[5:15, 5:25])
@@ -87,10 +97,10 @@ def test_cell_cache_and_shade_map():
     assert np.array_equal(terrain["water_supply"], view["water_supply"][5:15, 5:25])
     assert w.shade_mismatches() == 0
     table = sim.leaf_table()
-    assert sorted(table["shade"].tolist()) == [3, 3]
+    assert sorted(table["shade"].tolist()) == [near, near]
     assert sorted(zip(table["x"].tolist(), table["y"].tolist())) == [(11, 10), (14, 10)]
     assert sorted(table["plant_id"].tolist()) == sorted([a, b])
-    assert np.allclose(table["efficiency"], 1.0)
+    assert np.allclose(table["efficiency"], pbg.leaf_shade_efficiency(pbg.CellType.BigLeaf, near))
     # The parallel copy matches per-tile reads
     for (y, x) in [(0, 0), (10, 11), (29, 39), (17, 4)]:
         cell = w.cell_at(x, y)

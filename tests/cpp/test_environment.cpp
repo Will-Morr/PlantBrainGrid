@@ -32,13 +32,6 @@ struct ConfigGuard {
     ~ConfigGuard() { get_config() = saved; }
 };
 
-// Pins leaf_shade_radius to 10 (the default before 6) for tests whose plant
-// layouts and expected points were written for it.
-struct Radius10 {
-    ConfigGuard guard;
-    Radius10() { get_config().leaf_shade_radius = 10; }
-};
-
 // HALT wherever execution starts, so brains cost nothing and do nothing
 std::vector<uint8_t> halt_genome() {
     return std::vector<uint8_t>(256, OP_HALT);
@@ -77,16 +70,17 @@ const PlantCell& cell_at(const Plant& p, GridCoord pos) {
 
 int manhattan(GridCoord a, GridCoord b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }
 
-// The shade map by definition: every leaf tile on the grid adds R - d within
-// distance R (brute force over the whole map)
+// The shade map by definition: every leaf tile on the grid adds its
+// kernel's points at its distance (brute force around the tile)
 uint32_t brute_shade(const World& world, int32_t x, int32_t y) {
-    const int r = static_cast<int>(world.shade_radius());
+    const ShadeKernel& k = world.shade_kernel();
+    const int r = k.radius;
     uint32_t sum = 0;
-    for (int32_t ty = std::max(0, y - r); ty < std::min<int32_t>(world.height(), y + r); ++ty) {
-        for (int32_t tx = std::max(0, x - r); tx < std::min<int32_t>(world.width(), x + r); ++tx) {
-            if (!world.cell_at(tx, ty).casts_shade()) continue;
-            const int d = manhattan({x, y}, {tx, ty});
-            if (d < r) sum += static_cast<uint32_t>(r - d);
+    for (int32_t ty = std::max(0, y - r); ty < std::min<int32_t>(world.height(), y + r + 1); ++ty) {
+        for (int32_t tx = std::max(0, x - r); tx < std::min<int32_t>(world.width(), x + r + 1); ++tx) {
+            const WorldCell& t = world.cell_at(tx, ty);
+            if (!t.casts_shade()) continue;
+            sum += k.at(t.cell_type, manhattan({x, y}, {tx, ty}));
         }
     }
     return sum;
@@ -95,14 +89,14 @@ uint32_t brute_shade(const World& world, int32_t x, int32_t y) {
 // A leaf's shade by definition: the map's points minus those of leaves the
 // same plant owns on the grid
 uint32_t brute_foreign_shade(const World& world, GridCoord pos, uint64_t plant_id) {
-    const int r = static_cast<int>(world.shade_radius());
+    const ShadeKernel& k = world.shade_kernel();
+    const int r = k.radius;
     uint32_t sum = 0;
-    for (int32_t ty = std::max(0, pos.y - r); ty < std::min<int32_t>(world.height(), pos.y + r); ++ty) {
-        for (int32_t tx = std::max(0, pos.x - r); tx < std::min<int32_t>(world.width(), pos.x + r); ++tx) {
+    for (int32_t ty = std::max(0, pos.y - r); ty < std::min<int32_t>(world.height(), pos.y + r + 1); ++ty) {
+        for (int32_t tx = std::max(0, pos.x - r); tx < std::min<int32_t>(world.width(), pos.x + r + 1); ++tx) {
             const WorldCell& t = world.cell_at(tx, ty);
-            if (t.plant_id == 0 || t.cell_type != CellType::BigLeaf || t.plant_id == plant_id) continue;
-            const int d = manhattan(pos, {tx, ty});
-            if (d < r) sum += static_cast<uint32_t>(r - d);
+            if (!t.casts_shade() || t.plant_id == plant_id) continue;
+            sum += k.at(t.cell_type, manhattan(pos, {tx, ty}));
         }
     }
     return sum;
@@ -110,126 +104,104 @@ uint32_t brute_foreign_shade(const World& world, GridCoord pos, uint64_t plant_i
 
 }  // namespace
 
-TEST_CASE("A leaf casts R - d points at Manhattan distance d", "[shade]") {
-    const auto& cfg = get_config();
-    REQUIRE(cfg.leaf_shade_radius == 6);
+TEST_CASE("A leaf casts near points close by and far points out to the radius", "[shade]") {
+    // Every tile within reach gets exactly the kernel's points by distance
     World world(80, 80, 3);
-    REQUIRE(world.shade_radius() == 6);
-    Plant a = make_plant(world, 1, {40, 41});
-    REQUIRE(a.place_cell_free(CellType::BigLeaf, {40, 40}, world));
-    // Along a row and a column
-    REQUIRE(world.shade_at(40, 40) == 6);  // its own tile
-    REQUIRE(world.shade_at(41, 40) == 5);
-    REQUIRE(world.shade_at(43, 40) == 3);
-    REQUIRE(world.shade_at(45, 40) == 1);
-    REQUIRE(world.shade_at(46, 40) == 0);
-    REQUIRE(world.shade_at(40, 35) == 1);
-    REQUIRE(world.shade_at(40, 34) == 0);
-    // Manhattan, not Chebyshev: (2, 2) away is d = 4; (3, 3) is d = 6
-    REQUIRE(world.shade_at(42, 42) == 2);
-    REQUIRE(world.shade_at(38, 43) == 1);
-    REQUIRE(world.shade_at(43, 43) == 0);
-    REQUIRE(world.shade_at(43, 42) == 1);
-    // Exactly the 61 tiles with d < 6 are touched, summing to 146
-    uint32_t touched = 0, total = 0;
-    for (int32_t y = 0; y < 80; ++y) {
-        for (int32_t x = 0; x < 80; ++x) {
-            const uint16_t v = world.shade_at(x, y);
-            const int d = manhattan({x, y}, {40, 40});
-            REQUIRE(v == (d < 6 ? 6 - d : 0));
-            touched += v > 0;
-            total += v;
+    const ShadeKernel& k = world.shade_kernel();
+    REQUIRE(k.radius > k.near_radius);
+    REQUIRE(k.near_radius > 0);
+    for (CellType type : {CellType::SmallLeaf, CellType::BigLeaf}) {
+        INFO("type " << static_cast<int>(type));
+        REQUIRE(k.near_points(type) > k.far_points(type));
+        REQUIRE(k.far_points(type) > 0);
+        Plant a = make_plant(world, 1, {40, 41});
+        REQUIRE(a.place_cell_free(type, {40, 40}, world));
+        REQUIRE(a.place_cell_free(CellType::FiberRoot, {41, 41}, world));  // casts nothing
+        for (int32_t y = 0; y < 80; ++y) {
+            for (int32_t x = 0; x < 80; ++x) {
+                const int d = manhattan({x, y}, {40, 40});
+                const uint16_t want = d <= k.near_radius ? k.near_points(type)
+                                    : d <= k.radius      ? k.far_points(type) : 0;
+                REQUIRE(world.shade_at(x, y) == want);
+            }
         }
-    }
-    REQUIRE(touched == 61);
-    REQUIRE(total == 146);
-    // Only BigLeaves cast: SmallLeaves and other cell types add nothing
-    World world2(80, 80, 3);
-    Plant b = make_plant(world2, 1, {40, 41});
-    REQUIRE(b.place_cell_free(CellType::SmallLeaf, {40, 40}, world2));
-    REQUIRE(b.place_cell_free(CellType::FiberRoot, {41, 41}, world2));
-    REQUIRE(b.place_cell_free(CellType::Thorn, {39, 41}, world2));
-    for (int32_t y = 0; y < 80; ++y) {
-        for (int32_t x = 0; x < 80; ++x) REQUIRE(world2.shade_at(x, y) == 0);
-    }
-    // Removing the BigLeaf takes its points away again
-    REQUIRE(a.remove_cell({40, 40}, world));
-    for (int32_t y = 0; y < 80; ++y) {
-        for (int32_t x = 0; x < 80; ++x) REQUIRE(world.shade_at(x, y) == 0);
+        // Removing the leaf takes its points away again
+        REQUIRE(a.remove_cell({41, 41}, world));
+        REQUIRE(a.remove_cell({40, 40}, world));
+        world.clear_occupant({40, 41});
+        for (int32_t y = 0; y < 80; ++y) {
+            for (int32_t x = 0; x < 80; ++x) REQUIRE(world.shade_at(x, y) == 0);
+        }
     }
 }
 
 TEST_CASE("Points from several leaves add up", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     World world(60, 60, 3);
-    // Three plants' leaves around (30, 30); (30, 30) itself stays empty
-    world.set_occupant({31, 30}, 7, CellType::BigLeaf);    // d 1 -> 9
-    world.set_occupant({30, 27}, 8, CellType::BigLeaf);    // d 3 -> 7
-    world.set_occupant({25, 31}, 9, CellType::BigLeaf);    // d 6 -> 4
-    world.set_occupant({30, 41}, 9, CellType::BigLeaf);    // d 11 -> 0
-    world.set_occupant({29, 30}, 9, CellType::TapRoot);    // not a leaf
-    world.set_occupant({30, 31}, 9, CellType::SmallLeaf);  // casts nothing
-    REQUIRE(world.shade_at(30, 30) == 9 + 7 + 4);
-    for (int32_t y = 15; y < 45; ++y) {
-        for (int32_t x = 15; x < 45; ++x) REQUIRE(world.shade_at(x, y) == brute_shade(world, x, y));
-    }
-    // A leaf replaced by another plant's leaf: unchanged; by a root: gone
+    world.set_occupant({31, 30}, 7, CellType::BigLeaf);
+    world.set_occupant({30, 27}, 8, CellType::SmallLeaf);
+    world.set_occupant({25, 31}, 9, CellType::BigLeaf);
+    world.set_occupant({30, 45}, 9, CellType::BigLeaf);
+    world.set_occupant({29, 30}, 9, CellType::TapRoot);  // not a leaf
+    auto check = [&] {
+        for (int32_t y = 10; y < 50; ++y) {
+            for (int32_t x = 10; x < 50; ++x) REQUIRE(world.shade_at(x, y) == brute_shade(world, x, y));
+        }
+        REQUIRE(world.shade_mismatches(nullptr) == 0);
+    };
+    check();
+    // A leaf replaced by another plant's leaf, by the other leaf type, by a
+    // root, and cleared
     world.set_occupant({31, 30}, 10, CellType::BigLeaf);
-    REQUIRE(world.shade_at(30, 30) == 20);
+    check();
     world.set_occupant({31, 30}, 11, CellType::SmallLeaf);
-    REQUIRE(world.shade_at(30, 30) == 11);
+    check();
+    world.set_occupant({31, 30}, 11, CellType::FiberRoot);
+    check();
     world.clear_occupant({30, 27});
-    REQUIRE(world.shade_at(30, 30) == 4);
-    REQUIRE(world.shade_mismatches(nullptr) == 0);
+    check();
 }
 
-TEST_CASE("Efficiency thresholds of small and big leaves", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
-    const auto& cfg = get_config();
-    REQUIRE(cfg.small_leaf_shade_full == 0.0f);
-    REQUIRE(cfg.small_leaf_shade_zero == 20.0f);
-    REQUIRE(cfg.big_leaf_shade_full == 5.0f);
-    REQUIRE(cfg.big_leaf_shade_zero == 25.0f);
+TEST_CASE("Efficiency falls with shade down to the floor", "[shade]") {
+    ConfigGuard guard;
+    auto& cfg = get_config();
+    cfg.small_leaf_shade_full = 0.0f;
+    cfg.small_leaf_shade_zero = 50.0f;
+    cfg.big_leaf_shade_full = 10.0f;
+    cfg.big_leaf_shade_zero = 50.0f;
+    cfg.leaf_min_efficiency = 0.3f;
     struct Row { uint16_t shade; float small, big; };
-    const Row rows[] = {{0, 1.0f, 1.0f}, {5, 0.75f, 1.0f}, {10, 0.5f, 0.75f},
-                        {20, 0.0f, 0.25f}, {25, 0.0f, 0.0f}, {30, 0.0f, 0.0f}};
+    const Row rows[] = {{0, 1.0f, 1.0f}, {10, 0.8f, 1.0f}, {25, 0.5f, 0.625f},
+                        {40, 0.3f, 0.3f}, {50, 0.3f, 0.3f}, {200, 0.3f, 0.3f}};
     for (const Row& row : rows) {
         INFO("shade " << row.shade);
-        REQUIRE(leaf_shade_efficiency(CellType::SmallLeaf, row.shade) == row.small);
-        REQUIRE(leaf_shade_efficiency(CellType::BigLeaf, row.shade) == row.big);
+        REQUIRE_THAT(leaf_shade_efficiency(CellType::SmallLeaf, row.shade), WithinAbs(row.small, 1e-6f));
+        REQUIRE_THAT(leaf_shade_efficiency(CellType::BigLeaf, row.shade), WithinAbs(row.big, 1e-6f));
         REQUIRE(leaf_shade_efficiency(CellType::FiberRoot, row.shade) == 1.0f);
     }
+    cfg.leaf_min_efficiency = 0.0f;
+    REQUIRE(leaf_shade_efficiency(CellType::SmallLeaf, 60) == 0.0f);
 
-    // The same through a real leaf: foreign BigLeaves (of a plant that
-    // exists only on the grid) placed so their points on A's leaf at
-    // (21, 20) sum to the wanted shade; A's own leaf adds 10 to the map if it
-    // is a BigLeaf, which A ignores.
-    const std::vector<std::pair<uint16_t, std::vector<GridCoord>>> setups = {
-        {0, {}},
-        {5, {{26, 20}}},
-        {10, {{22, 20}, {21, 29}}},
-        {20, {{22, 20}, {21, 21}, {21, 12}}},
-        {25, {{22, 20}, {21, 21}, {21, 17}}},
-        {30, {{22, 20}, {21, 21}, {21, 19}, {28, 20}}},
-    };
+    // The same through a real leaf: its energy uses the efficiency at the
+    // shade from other plants' leaves only
+    cfg.leaf_min_efficiency = 0.3f;
     for (CellType type : {CellType::SmallLeaf, CellType::BigLeaf}) {
-        for (const auto& [want, foreign] : setups) {
-            INFO("type " << static_cast<int>(type) << " shade " << want);
+        for (int crowd = 0; crowd <= 12; crowd += 4) {
+            INFO("type " << static_cast<int>(type) << " foreign leaves " << crowd);
             World world(60, 60, 3);
             Plant a = make_plant(world, 1, {20, 20});
             REQUIRE(a.place_cell_free(type, {21, 20}, world));
-            for (const GridCoord& p : foreign) world.set_occupant(p, 99, CellType::BigLeaf);
-            REQUIRE(world.shade_at(21, 20) == (type == CellType::BigLeaf ? 10 : 0) + want);
+            for (int i = 0; i < crowd; ++i) world.set_occupant({24 + i, 22}, 99, CellType::BigLeaf);
             ResourceSystem::refresh_environment(a, world);
             const PlantCell& leaf = cell_at(a, {21, 20});
+            const uint32_t want = brute_foreign_shade(world, {21, 20}, 1);
             REQUIRE(leaf.shade == want);
-            const float eff = leaf_shade_efficiency(type, want);
+            const float eff = leaf_shade_efficiency(type, static_cast<float>(want));
             REQUIRE(leaf.light_efficiency() == eff);
             const float rate = type == CellType::SmallLeaf ? cfg.small_leaf_energy_rate
                                                            : cfg.big_leaf_energy_rate;
             const ResourceTickResult r = ResourceSystem::process_tick(a, world);
-            REQUIRE(r.energy_generated == rate * world.current_light_multiplier() * eff);
-            REQUIRE(ResourceSystem::current_leaf_shade(a, world)[1] == want);
+            REQUIRE_THAT(r.energy_generated, WithinAbs(rate * world.current_light_multiplier() * eff, 1e-5f));
+            REQUIRE(ResourceSystem::current_leaf_shade(a, world)[1] == static_cast<int32_t>(want));
         }
     }
 }
@@ -278,7 +250,6 @@ TEST_CASE("A plant never shades itself", "[shade]") {
 }
 
 TEST_CASE("Disabled foreign leaves still shade", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     World world(40, 40, 3);
     Plant a = make_plant(world, 1, {10, 10});
     REQUIRE(a.place_cell_free(CellType::SmallLeaf, {11, 10}, world));
@@ -286,7 +257,8 @@ TEST_CASE("Disabled foreign leaves still shade", "[shade]") {
     REQUIRE(b.place_cell_free(CellType::BigLeaf, {14, 10}, world));
     REQUIRE(b.toggle_cell({14, 10}, false));
     ResourceSystem::refresh_environment(a, world);
-    REQUIRE(cell_at(a, {11, 10}).shade == 7);
+    REQUIRE(cell_at(a, {11, 10}).shade > 0);
+    REQUIRE(cell_at(a, {11, 10}).shade == brute_foreign_shade(world, {11, 10}, 1));
 }
 
 TEST_CASE("Shading can be disabled and the radius changed", "[shade]") {
@@ -308,36 +280,46 @@ TEST_CASE("Shading can be disabled and the radius changed", "[shade]") {
     }
 
     cfg.leaf_shade_radius = 4;
+    cfg.leaf_shade_near_radius = 2;
     {
         World world(40, 40, 3);
         REQUIRE(world.shade_radius() == 4);
         world.set_occupant({10, 10}, 9, CellType::BigLeaf);
-        REQUIRE(world.shade_at(10, 10) == 4);
-        REQUIRE(world.shade_at(13, 10) == 1);
-        REQUIRE(world.shade_at(14, 10) == 0);
+        REQUIRE(world.shade_at(12, 10) == cfg.big_leaf_shade_near);
+        REQUIRE(world.shade_at(13, 10) == cfg.big_leaf_shade_far);
+        REQUIRE(world.shade_at(14, 10) == cfg.big_leaf_shade_far);
+        REQUIRE(world.shade_at(15, 10) == 0);
     }
 
     // Values above the cap act as the cap
     cfg.leaf_shade_radius = 1000;
-    REQUIRE(effective_shade_radius() == kMaxShadeRadius);
+    REQUIRE(shade_kernel().radius == static_cast<int32_t>(kMaxShadeRadius));
 }
 
-TEST_CASE("Changing the radius mid-run rebuilds the map", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
+TEST_CASE("Changing the shade settings mid-run rebuilds the map", "[shade]") {
     ConfigGuard guard;
     Simulation sim(60, 60, 5);
     const uint64_t a_id = add(sim, {10, 10});
     const uint64_t b_id = add(sim, {15, 10});
     REQUIRE(sim.find_plant(a_id)->place_cell_free(CellType::SmallLeaf, {11, 10}, sim.world()));
     REQUIRE(sim.find_plant(b_id)->place_cell_free(CellType::BigLeaf, {14, 10}, sim.world()));
+    auto check = [&] {
+        REQUIRE(sim.world().shade_mismatches(nullptr) == 0);
+        REQUIRE(cell_at(*sim.find_plant(a_id), {11, 10}).shade ==
+                brute_foreign_shade(sim.world(), {11, 10}, a_id));
+    };
     sim.advance_tick();
-    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 10}).shade == 7);
-    get_config().leaf_shade_radius = 5;
+    check();
+    const uint16_t before = cell_at(*sim.find_plant(a_id), {11, 10}).shade;
+    get_config().big_leaf_shade_near += 3;  // same radius, other points
     sim.advance_tick();
-    REQUIRE(sim.world().shade_radius() == 5);
-    REQUIRE(sim.world().shade_mismatches(nullptr) == 0);
-    REQUIRE(sim.world().shade_at(11, 10) == 2);  // A's SmallLeaf casts nothing
-    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 10}).shade == 2);
+    check();
+    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 10}).shade == before + 3);
+    get_config().leaf_shade_radius = 2;  // B's leaf, 3 away, is out of reach
+    sim.advance_tick();
+    REQUIRE(sim.world().shade_radius() == 2);
+    check();
+    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 10}).shade == 0);
     get_config().leaf_shade_radius = 0;
     sim.advance_tick();
     REQUIRE(sim.world().shade_at(11, 10) == 0);
@@ -345,36 +327,32 @@ TEST_CASE("Changing the radius mid-run rebuilds the map", "[shade]") {
 }
 
 TEST_CASE("Shade at the map edges", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     // Footprints are clipped at the edges; nothing wraps around
     World world(30, 20, 3);
     world.set_occupant({0, 0}, 5, CellType::BigLeaf);
-    world.set_occupant({29, 19}, 6, CellType::BigLeaf);
+    world.set_occupant({29, 19}, 6, CellType::SmallLeaf);
     world.set_occupant({29, 0}, 7, CellType::BigLeaf);
-    REQUIRE(world.shade_at(0, 0) == 10);
-    REQUIRE(world.shade_at(9, 0) == 1);
-    REQUIRE(world.shade_at(0, 9) == 1);
     REQUIRE(world.shade_at(0, 19) == 0);  // nothing from (0, 0) wraps
-    REQUIRE(world.shade_at(29, 19) == 10);
-    REQUIRE(world.shade_at(29, 10) == 1);
-    REQUIRE(world.shade_at(29, 9) == 1);  // only (29, 0), 9 away
     for (int32_t y = 0; y < 20; ++y) {
         for (int32_t x = 0; x < 30; ++x) REQUIRE(world.shade_at(x, y) == brute_shade(world, x, y));
     }
     REQUIRE(world.shade_mismatches(nullptr) == 0);
 }
 
-TEST_CASE("The largest radius fits 16 bits", "[shade]") {
-    // Every tile a leaf: the centre collects R + 2R(R^2 - 1)/3 points
+TEST_CASE("The largest radius and points fit 16 bits", "[shade]") {
+    // Every tile a leaf casting the most points to every tile in reach: the
+    // centre collects (2R^2 + 2R + 1) x kMaxShadePoints
     ConfigGuard guard;
     get_config().leaf_shade_radius = kMaxShadeRadius;
+    get_config().big_leaf_shade_near = 1000;  // act as kMaxShadePoints
+    get_config().big_leaf_shade_far = 1000;
     const int32_t n = 2 * static_cast<int32_t>(kMaxShadeRadius) + 1;
     World world(static_cast<uint32_t>(n), static_cast<uint32_t>(n), 3);
     for (int32_t y = 0; y < n; ++y) {
         for (int32_t x = 0; x < n; ++x) world.set_occupant({x, y}, 1 + (x + y) % 3, CellType::BigLeaf);
     }
     const uint32_t r = kMaxShadeRadius;
-    const uint32_t expected = r + 2 * r * (r * r - 1) / 3;
+    const uint32_t expected = (2 * r * r + 2 * r + 1) * kMaxShadePoints;
     REQUIRE(expected < 65536);
     REQUIRE(world.shade_at(n / 2, n / 2) == expected);
     ThreadPool pool(3);
@@ -382,7 +360,6 @@ TEST_CASE("The largest radius fits 16 bits", "[shade]") {
 }
 
 TEST_CASE("Shade view: raw points and a new SmallLeaf's light", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     Simulation sim(60, 50, 5);
     const uint64_t a_id = add(sim, {10, 10});
     const uint64_t b_id = add(sim, {15, 10});
@@ -403,10 +380,9 @@ TEST_CASE("Shade view: raw points and a new SmallLeaf's light", "[shade]") {
             REQUIRE(light[at(x, y)] == leaf_shade_efficiency(CellType::SmallLeaf, shade[at(x, y)]));
         }
     }
-    REQUIRE(shade[at(11, 10)] == 7);  // B's BigLeaf 3 away; A's SmallLeaf casts nothing
-    REQUIRE_THAT(light[at(11, 10)], WithinAbs(0.65f, 1e-6f));  // a new plant's SmallLeaf there
-    REQUIRE(cell_at(*a, {11, 10}).shade == 7);  // A itself sees only B's points
-    REQUIRE(shade[at(12, 10)] == 8);
+    // A itself sees only B's points; the view counts A's leaf too
+    REQUIRE(cell_at(*a, {11, 10}).shade == brute_foreign_shade(sim.world(), {11, 10}, a_id));
+    REQUIRE(shade[at(11, 10)] > cell_at(*a, {11, 10}).shade);
     REQUIRE(light[at(50, 40)] == 1.0f);
 
     // Serial and parallel give identical bits; stride and clipping
@@ -553,7 +529,6 @@ TEST_CASE("Every change to a plant's cell list marks it dirty", "[shade][exposur
 }
 
 TEST_CASE("A new leaf earns from the current map at its first resource tick", "[shade][exposure]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     const auto& cfg = get_config();
     REQUIRE(cfg.env_refresh_interval == 16);
     Simulation sim(40, 40, 5);
@@ -574,7 +549,8 @@ TEST_CASE("A new leaf earns from the current map at its first resource tick", "[
     // wait for upkeep
     REQUIRE(a->place_cell_free(CellType::SmallLeaf, {11, 10}, sim.world()));
     REQUIRE(b->place_cell_free(CellType::BigLeaf, {13, 10}, sim.world()));
-    REQUIRE(sim.world().shade_at(11, 10) == 8);  // B's BigLeaf; A's SmallLeaf casts nothing
+    const uint32_t want = brute_foreign_shade(sim.world(), {11, 10}, a_id);
+    REQUIRE(want > 0);
     REQUIRE(a->env_dirty());
     REQUIRE(cell_at(*a, {11, 10}).shade == 0);
 
@@ -585,14 +561,15 @@ TEST_CASE("A new leaf earns from the current map at its first resource tick", "[
     REQUIRE(a != nullptr);
     REQUIRE_FALSE(a->env_dirty());
     const PlantCell& leaf = cell_at(*a, {11, 10});
-    REQUIRE(leaf.shade == 8);
+    REQUIRE(leaf.shade == want);
     REQUIRE(leaf.exposed_sides == 3);
     REQUIRE(cell_at(*a, {10, 10}).exposed_sides == 3);
 
-    // The first resource tick already used them: 8 points -> 0.6
+    // The first resource tick already used them
     const float light = sim.world().current_light_multiplier();
+    const float eff = leaf_shade_efficiency(CellType::SmallLeaf, static_cast<float>(want));
     REQUIRE_THAT(a->resources().energy - e0,
-                 WithinAbs(cfg.small_leaf_energy_rate * light * 0.6f - cfg.primary_costs.maintain_energy, 1e-4f));
+                 WithinAbs(cfg.small_leaf_energy_rate * light * eff - cfg.primary_costs.maintain_energy, 1e-4f));
     const float water_upkeep = cfg.small_leaf_costs.maintain_water * 1.5f +
                                cfg.primary_costs.maintain_water * 1.5f;
     REQUIRE_THAT(a->resources().water - w0,
@@ -600,7 +577,6 @@ TEST_CASE("A new leaf earns from the current map at its first resource tick", "[
 }
 
 TEST_CASE("A neighbour's new leaf shades from the next upkeep on", "[shade]") {
-    Radius10 radius10;  // the layout below is built for radius 10
     // The map is always current, so shading has no staleness: B's leaf,
     // placed between ticks, already shades A in the next tick, whatever A's
     // exposure schedule
@@ -614,8 +590,11 @@ TEST_CASE("A neighbour's new leaf shades from the next upkeep on", "[shade]") {
 
     REQUIRE(sim.find_plant(b_id)->place_cell_free(CellType::BigLeaf, {14, 37}, sim.world()));
     sim.advance_tick();
-    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 37}).shade == 7);
-    REQUIRE(cell_at(*sim.find_plant(b_id), {14, 37}).shade == 0);  // A's SmallLeaf casts nothing
+    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 37}).shade > 0);
+    REQUIRE(cell_at(*sim.find_plant(a_id), {11, 37}).shade ==
+            brute_foreign_shade(sim.world(), {11, 37}, a_id));
+    REQUIRE(cell_at(*sim.find_plant(b_id), {14, 37}).shade ==
+            brute_foreign_shade(sim.world(), {14, 37}, b_id));
     // And stops at once when it is removed
     REQUIRE(sim.find_plant(b_id)->remove_cell({14, 37}, sim.world()));
     sim.advance_tick();

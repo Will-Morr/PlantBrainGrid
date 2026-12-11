@@ -18,8 +18,8 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | Cell | Description | Key stats |
 |------|-------------|-----------|
 | **Primary** | The plant's origin cell. Destroying it kills the plant. Draws a little water from its own tile. | water draw up to 0.2/tick, 0.1E + 0.05W/tick upkeep |
-| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. Loses output to other plants' leaves nearby (nothing left at 20 shade points). | energy +1.5/tick × light × shade, costs 10E to build, 0.2W/tick upkeep |
-| **BigLeaf** | High energy output but consumes water and nutrients. Loses output to other plants' leaves nearby, but tolerates more (full up to 5 shade points, nothing at 25). | energy +5.0/tick × light × shade, costs 25E to build, 0.2W+0.3N/tick upkeep |
+| **SmallLeaf** | Generates energy from light. Cheap to build and maintain. Casts shade and loses output to other plants' leaves nearby (down to 30% at 35+ shade points). | energy +1.5/tick × light × shade, costs 10E to build, 0.2W/tick upkeep |
+| **BigLeaf** | High energy output but consumes water and nutrients. Casts twice a SmallLeaf's shade and loses output to other plants' leaves nearby like one (down to 30% at 35+ shade points). | energy +5.0/tick × light × shade, costs 25E to build, 0.2W+0.3N/tick upkeep |
 | **FiberRoot** | Draws water and nutrients from the soil of its own tile. | water draw up to 1.2/tick, nutrients up to 2.5/tick, 0.5E + 0.05W/tick upkeep |
 | **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.12/tick, 0.5E + 0.05W/tick upkeep |
 | **Anther** | Makes the plant a possible father: a seed's mate is chosen among plants with an enabled Anther. A mother needs none to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
@@ -111,36 +111,41 @@ tile; shares that would land off the map are lost.
 and anything above 100 also reads 255). Fire's `fire_water_threshold` check
 reads the stock too.
 
-### Leaves are shaded by other plants' BigLeaves
+### Leaves are shaded by other plants' leaves
 
-Every BigLeaf (switched on or off, of any plant) casts **shade points** on
-the tiles around it: `6 − d` on each tile at Manhattan distance `d` (steps
-along rows and columns, not diagonals): 6 on its own tile, 5 one step away,
-... 1 five steps away, nothing from 6 steps on (`leaf_shade_radius` = 6).
-Points from all BigLeaves add up per tile. SmallLeaves cast no shade, but
-both kinds of leaf are shaded.
+Every leaf (small or big, switched on or off, of any plant) casts **shade
+points** on the tiles around it, by Manhattan distance `d` (steps along rows
+and columns, not diagonals):
+
+| | `d` ≤ 5 (its own tile included) | 5 < `d` ≤ 10 | `d` > 10 |
+|---|---|---|---|
+| SmallLeaf | 2 | 1 | 0 |
+| BigLeaf | 4 | 2 | 0 |
+
+(`leaf_shade_near_radius` = 5, `leaf_shade_radius` = 10,
+`small_leaf_shade_near` / `_far`, `big_leaf_shade_near` / `_far`). Points
+from all leaves add up per tile.
 
 A leaf's **shade** is the points on its tile minus the points cast there by
-its own plant's BigLeaves (itself included if it is one): a plant never
-shades itself, only other plants' BigLeaves count. Its energy is `rate × season light ×
-efficiency`, where the efficiency falls in a straight line with the shade
-and stays between 0 and 1:
+its own plant's leaves (itself included): a plant never shades itself, only
+other plants' leaves count. Its energy is `rate × season light ×
+efficiency`, where the efficiency falls in a straight line with the shade,
+from 1 at no shade to 0 at 50 points, but never below **0.3**
+(`leaf_min_efficiency`):
 
-| shade (points) | 0 | 5 | 10 | 15 | 20 | 25 | 30 |
-|---|---|---|---|---|---|---|---|
-| SmallLeaf efficiency (full at 0, nothing at 20) | 1.0 | 0.75 | 0.5 | 0.25 | 0 | 0 | 0 |
-| BigLeaf efficiency (full up to 5, nothing at 25) | 1.0 | 1.0 | 0.75 | 0.5 | 0.25 | 0 | 0 |
+| shade (points) | 0 | 10 | 20 | 30 | 35 | 50+ |
+|---|---|---|---|---|---|---|
+| efficiency (SmallLeaf and BigLeaf) | 1.0 | 0.8 | 0.6 | 0.4 | 0.3 | 0.3 |
 
-i.e. `1 − (shade − full) / (zero − full)` clamped to 0..1, with `full` /
-`zero` = `small_leaf_shade_full` / `small_leaf_shade_zero` (0 / 20) and
-`big_leaf_shade_full` / `big_leaf_shade_zero` (5 / 25). For example, one
-foreign BigLeaf 1 step away gives 5 points: a SmallLeaf keeps 75%, a BigLeaf
-100%. Three foreign BigLeaves next to a SmallLeaf (5 + 5 + 5 = 15 points)
-leave it 25%; foreign SmallLeaves next to it take nothing.
+i.e. `max(leaf_min_efficiency, 1 − (shade − full) / (zero − full))`, clamped
+to at most 1, with `full` / `zero` = `small_leaf_shade_full` /
+`small_leaf_shade_zero` and `big_leaf_shade_full` / `big_leaf_shade_zero`
+(0 / 50 for both). For example, one foreign BigLeaf 3 steps away gives 4
+points (efficiency 0.92); a leaf in a dense colony with 30 points keeps 40%.
 `leaf_shade_radius = 0` turns shading off.
 
-The points are always current: a BigLeaf that appears or disappears
-anywhere changes the shade of every leaf near it from the next upkeep on.
+The points are always current: a leaf that appears or disappears anywhere
+changes the shade of every leaf near it from the next upkeep on.
 
 ### Water upkeep depends on exposed sides
 

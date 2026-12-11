@@ -44,13 +44,12 @@ thread_local std::vector<uint16_t> t_own_box;
 
 void ResourceSystem::compute_own_shade(const std::vector<PlantCell>& cells, const World& world,
                                        std::vector<uint16_t>& own) {
-    // own[k] = sum over the plant's shade-casting leaves j on the map
-    // (BigLeaves; k itself if it is one) of R - d(k, j) where d < R: what its
-    // own leaves add to the shade map on leaf k's tile. Only leaf entries are
-    // used.
+    // own[k] = sum over the plant's leaves j on the map (k itself
+    // included) of the points j's kernel casts on leaf k's tile: what its own
+    // leaves add to the shade map there. Only leaf entries are used.
     own.assign(cells.size(), 0);
-    const int32_t r = static_cast<int32_t>(world.shade_radius());
-    if (r == 0) return;
+    const ShadeKernel& kern = world.shade_kernel();
+    if (kern.radius == 0) return;
     std::vector<uint32_t>& leaves = t_leaves;
     std::vector<uint32_t>& casters = t_casters;
     leaves.clear();
@@ -70,8 +69,7 @@ void ResourceSystem::compute_own_shade(const std::vector<PlantCell>& cells, cons
             uint32_t sum = 0;
             for (uint32_t j : casters) {
                 const GridCoord pj = cells[j].position;
-                const int32_t d = std::abs(pk.x - pj.x) + std::abs(pk.y - pj.y);
-                if (d < r) sum += static_cast<uint32_t>(r - d);
+                sum += kern.at(cells[j].type, std::abs(pk.x - pj.x) + std::abs(pk.y - pj.y));
             }
             own[k] = static_cast<uint16_t>(sum);
         }
@@ -98,20 +96,12 @@ void ResourceSystem::compute_own_shade(const std::vector<PlantCell>& cells, cons
     std::vector<uint16_t>& box = t_own_box;
     box.assign(bw * bh, 0);
     for (uint32_t k : casters) {
-        const int32_t x = cells[k].position.x - bx0;
-        const int32_t y = cells[k].position.y - by0;
-        const int32_t y0 = std::max(0, y - (r - 1));
-        const int32_t y1 = std::min(static_cast<int32_t>(bh), y + r);
-        for (int32_t yy = y0; yy < y1; ++yy) {
-            const int32_t ady = std::abs(yy - y);
-            const int32_t span = r - 1 - ady;
-            const int32_t x0 = std::max(0, x - span);
-            const int32_t x1 = std::min(static_cast<int32_t>(bw) - 1, x + span);
-            uint16_t* row = &box[static_cast<size_t>(yy) * bw];
-            for (int32_t xx = x0; xx <= x1; ++xx) {
-                row[xx] = static_cast<uint16_t>(row[xx] + (r - ady - std::abs(xx - x)));
-            }
-        }
+        kern.for_each_tile(cells[k].type, cells[k].position.x - bx0, cells[k].position.y - by0,
+                           static_cast<int32_t>(bw), 0, static_cast<int32_t>(bh),
+                           [&](int32_t xx, int32_t yy, uint16_t v) {
+            uint16_t& t = box[static_cast<size_t>(yy) * bw + static_cast<size_t>(xx)];
+            t = static_cast<uint16_t>(t + v);
+        });
     }
     for (uint32_t k : leaves) {
         const GridCoord p = cells[k].position;
@@ -140,7 +130,7 @@ void ResourceSystem::refresh_exposure(Plant& plant, const World& world) {
 
 void ResourceSystem::refresh_own_shade(Plant& plant, const World& world) {
     compute_own_shade(plant.cells(), world, plant.own_shade_for_refresh());
-    plant.set_own_shade_radius(world.shade_radius());
+    plant.set_own_shade_key(world.shade_kernel().key());
 }
 
 void ResourceSystem::refresh_environment(Plant& plant, World& world) {
@@ -174,9 +164,9 @@ ResourceTickResult ResourceSystem::process_tick(Plant& plant, World& world, bool
 
     // Exposure: on its schedule, and never used from a stale or default
     // value after the cell list changed. Own shade: whenever the cell list
-    // (or the map's radius) changed since it was computed.
+    // (or the map's kernel) changed since it was computed.
     if (refresh_due || plant.env_dirty()) refresh_exposure(plant, world);
-    if (plant.env_dirty() || plant.own_shade_radius() != world.shade_radius()) {
+    if (plant.env_dirty() || plant.own_shade_key() != world.shade_kernel().key()) {
         refresh_own_shade(plant, world);
     }
     plant.set_env_dirty(false);
@@ -185,8 +175,9 @@ ResourceTickResult ResourceSystem::process_tick(Plant& plant, World& world, bool
     const float light = world.current_light_multiplier();
     // Same as leaf_shade_efficiency(), without a config lookup per leaf
     const bool shading = cfg.leaf_shade_radius != 0;
+    const float floor = std::clamp(cfg.leaf_min_efficiency, 0.0f, 1.0f);
     auto efficiency = [&](uint16_t shade, float full, float zero) {
-        return shading ? shade_efficiency(static_cast<float>(shade), full, zero) : 1.0f;
+        return shading ? std::max(floor, shade_efficiency(static_cast<float>(shade), full, zero)) : 1.0f;
     };
     const std::vector<uint16_t>& own = plant.own_shade();
     const float exposure_base = cfg.water_exposure_base;

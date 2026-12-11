@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "core/config.hpp"
 #include "core/perlin.hpp"
+#include "core/plant_cell.hpp"
 #include <memory>
 #include <new>
 #include <utility>
@@ -41,10 +42,9 @@ struct WorldCell {
 
     bool is_on_fire() const { return fire_ticks > 0; }
     bool is_occupied() const { return plant_id != 0; }
-    // True if the tile holds a BigLeaf, the only cell that casts shade
-    // (SmallLeaves are shaded but cast none)
+    // True if the tile holds a leaf (small or big): leaves cast shade
     bool casts_shade() const {
-        return plant_id != 0 && cell_type == CellType::BigLeaf;
+        return plant_id != 0 && (cell_type == CellType::SmallLeaf || cell_type == CellType::BigLeaf);
     }
     bool is_fireproof() const { return cell_type == CellType::Bark; }
     bool blocks_placement() const { return cell_type == CellType::Thorn; }
@@ -147,19 +147,21 @@ public:
     void clear_occupant(const GridCoord& pos) { set_occupant(pos, 0, CellType::Empty); }
 
     // ── Shade map ───────────────────────────────────────────────────────
-    // Shade points per tile: every leaf on the grid adds R - d to each tile
-    // at Manhattan distance d < R (R = shade_radius()), clipped at the map
-    // edges. Always current (see set_occupant); derived state, not saved.
-    uint32_t shade_radius() const { return shade_radius_; }
+    // Shade points per tile: every leaf on the grid adds its kernel's points
+    // (shade_kernel(): near / far points by Manhattan distance, out to the
+    // kernel radius) to each tile in reach, clipped at the map edges. Always
+    // current (see set_occupant); derived state, not saved.
+    const ShadeKernel& shade_kernel() const { return shade_kernel_; }
+    uint32_t shade_radius() const { return static_cast<uint32_t>(shade_kernel_.radius); }
     const uint16_t* shade_points() const { return shade_.data(); }  // row-major
     uint16_t shade_at(int32_t x, int32_t y) const { return shade_[checked_index(x, y)]; }
-    // Recompute the whole map from the grid with the configured radius
-    // (effective_shade_radius()): after writing plant_id / cell_type
-    // directly (loading a save), or when the radius setting changed.
+    // Recompute the whole map from the grid with the configured kernel
+    // (pbg::shade_kernel()): after writing plant_id / cell_type directly
+    // (loading a save), or when the shade settings changed.
     // Parallel over row chunks on `pool` (serial if null).
     void rebuild_shade(ThreadPool* pool);
-    // Tiles where the map differs from a from-scratch rebuild at the current
-    // radius (0 when it is exact). For tests and debugging; parallel.
+    // Tiles where the map differs from a from-scratch rebuild with the
+    // current kernel (0 when it is exact). For tests and debugging; parallel.
     size_t shade_mismatches(ThreadPool* pool) const;
     // Every stride-th tile of [x0, x1) x [y0, y1) (inside the world),
     // row-major into ceil(h/stride) x ceil(w/stride) values: `shade` gets the
@@ -211,13 +213,13 @@ private:
     // Soil step scratch: inflow of the first and last row of each row chunk
     TileArray<float> soil_scratch_;   // horizontal sums of the soil blur (one resource at a time)
     TileArray<uint16_t> shade_;          // shade points, row-major
-    uint32_t shade_radius_ = 0;          // radius the map was built with
+    ShadeKernel shade_kernel_;           // kernel the map was built with
 
     size_t checked_index(int32_t x, int32_t y) const;
     void initialize_terrain(ThreadPool* pool);
-    // Add (or subtract) the footprint of a leaf at (x, y) to the map
-    void stamp_shade(int32_t x, int32_t y, bool add);
-    // The map at radius shade_radius_, computed from the grid into `out`
+    // Add (or subtract) the footprint of a leaf of `type` at (x, y) to the map
+    void stamp_shade(int32_t x, int32_t y, CellType type, bool add);
+    // The map with shade_kernel_, computed from the grid into `out`
     void compute_shade(ThreadPool* pool, uint16_t* out) const;
 };
 

@@ -104,7 +104,7 @@ def soil_draw(level: float, max_rate: float, falloff: float) -> float:
 def _leaf_efficiency(pbg, cfg, name: str, shade: float) -> float:
     """Light efficiency of a leaf at `shade` points of other plants' shade.
     Mirrors leaf_shade_efficiency (C++): 1 up to <leaf>_shade_full, linear
-    to 0 at <leaf>_shade_zero."""
+    to 0 at <leaf>_shade_zero, never below leaf_min_efficiency."""
     fn = getattr(pbg, "leaf_shade_efficiency", None)
     if fn is not None:
         return float(fn(getattr(pbg.CellType, name), float(shade)))
@@ -113,11 +113,12 @@ def _leaf_efficiency(pbg, cfg, name: str, shade: float) -> float:
     key = "small" if name == "SmallLeaf" else "big"
     full = float(getattr(cfg, f"{key}_leaf_shade_full", 0.0))
     zero = float(getattr(cfg, f"{key}_leaf_shade_zero", 20.0))
+    floor = min(1.0, max(0.0, float(getattr(cfg, "leaf_min_efficiency", 0.0))))
     if shade <= full:
         return 1.0
     if not zero > full or shade >= zero:
-        return 0.0
-    return 1.0 - (shade - full) / (zero - full)
+        return floor
+    return max(floor, 1.0 - (shade - full) / (zero - full))
 
 
 def _exposure_from_grid(world, plant) -> dict:

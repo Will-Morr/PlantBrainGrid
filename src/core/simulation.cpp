@@ -942,9 +942,9 @@ TickStats Simulation::advance_tick() {
     // 1. Update world (seasons, fire spread)
     {
         ScopedPhaseTimer t(timings_, TickPhase::WorldUpdate);
-        // The shade map follows the radius setting (plants recompute their
-        // own share when they see the new radius)
-        if (world_.shade_radius() != effective_shade_radius()) world_.rebuild_shade(pool_.get());
+        // The shade map follows the shade settings (plants recompute their
+        // own share when they see the new kernel)
+        if (world_.shade_kernel() != shade_kernel()) world_.rebuild_shade(pool_.get());
         world_.advance_tick();
     }
 

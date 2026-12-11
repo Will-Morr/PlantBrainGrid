@@ -759,11 +759,11 @@ def plot_species_composition(labels, palette, img_dir, n_species) -> str:
 # Every soil_update_interval ticks the stock gains supply x season x interval
 # (slowing to nothing as it fills from soil_refill_falloff_level to
 # soil_capacity) and diffuses; roots draw rate x min(1, stock / falloff) from
-# their own tile every tick. Shade: every BigLeaf adds radius - d points to
-# the tiles within Manhattan distance d < radius (SmallLeaves cast none); a
-# leaf's efficiency falls linearly with the points cast by other plants'
-# BigLeaves (small and big leaves have different thresholds), times the
-# season's light.
+# their own tile every tick. Shade: every leaf adds near points to the tiles
+# within leaf_shade_near_radius of it and far points out to leaf_shade_radius
+# (Manhattan); a leaf's efficiency falls linearly with the points cast by
+# other plants' leaves, never below leaf_min_efficiency, times the season's
+# light.
 
 # Sequential colormaps, dark to light, one hue per resource
 RESOURCE_CMAPS = {
@@ -810,12 +810,16 @@ def resource_arrays(world_w, world_h, world_seed, sim=None) -> dict | None:
             out["shade"] = np.asarray(v["shade"], dtype=np.float64)
         else:  # older bindings: no shade map
             out["shade"] = np.zeros_like(out["light"])
+        floor = float(getattr(cfg, "leaf_min_efficiency", 0.0))
         out["thresholds"] = {
             "SmallLeaf": (float(getattr(cfg, "small_leaf_shade_full", 0.0)),
-                          float(getattr(cfg, "small_leaf_shade_zero", 20.0))),
+                          float(getattr(cfg, "small_leaf_shade_zero", 20.0)), floor),
             "BigLeaf": (float(getattr(cfg, "big_leaf_shade_full", 5.0)),
-                        float(getattr(cfg, "big_leaf_shade_zero", 25.0))),
+                        float(getattr(cfg, "big_leaf_shade_zero", 25.0)), floor),
         }
+        out["kernel"] = {k: int(getattr(cfg, k, 0)) for k in (
+            "leaf_shade_radius", "leaf_shade_near_radius", "small_leaf_shade_near",
+            "small_leaf_shade_far", "big_leaf_shade_near", "big_leaf_shade_far")}
         out["leaves"] = ({k: np.asarray(a) for k, a in sim.leaf_table().items()}
                          if sim is not None and hasattr(sim, "leaf_table") else None)
         idx = world.current_season_index()
@@ -956,11 +960,11 @@ def plot_soil_maps(res: dict, summ: dict, img_dir: str) -> str:
     return "images/soil_maps.png"
 
 
-def _efficiency_map(shade, full, zero):
+def _efficiency_map(shade, full, zero, floor=0.0):
     """leaf_shade_efficiency of every tile's shade with these thresholds."""
     if zero <= full:
-        return (shade <= full).astype(np.float64)
-    return np.clip(1.0 - (shade - full) / (zero - full), 0.0, 1.0)
+        return np.maximum((shade <= full).astype(np.float64), floor)
+    return np.maximum(np.clip(1.0 - (shade - full) / (zero - full), 0.0, 1.0), floor)
 
 
 def plot_light_map(res: dict, summ: dict, img_dir: str) -> str:
@@ -977,10 +981,11 @@ def plot_light_map(res: dict, summ: dict, img_dir: str) -> str:
                f"Shade points at tick {res['tick']:,} (every leaf's, own plant included)",
                "points", vmax=top)
     for col, name in ((1, "SmallLeaf"), (2, "BigLeaf")):
-        full, zero = th[name]
-        _map_panel(fig.add_subplot(gs[0, col]), fig, _efficiency_map(shade, full, zero),
+        full, zero, floor = th[name]
+        _map_panel(fig.add_subplot(gs[0, col]), fig, _efficiency_map(shade, full, zero, floor),
                    RESOURCE_CMAPS["light"],
-                   f"New {name}'s efficiency (1 up to {full:g} pts, 0 at {zero:g}); "
+                   f"New {name}'s efficiency (1 up to {full:g} pts, {floor:g} from "
+                   f"{full + (zero - full) * (1 - floor):g}); "
                    f"x {lt['mult']:g} in {res['season']}", "efficiency, 0..1", vmax=1.0)
     a2 = fig.add_subplot(gs[1, :2])
     a3 = fig.add_subplot(gs[1, 2])
@@ -1068,12 +1073,17 @@ def resource_section(res: dict, img_dir: str, save_version=None) -> list:
     lines.append("")
     lt = summ["light"]
     th = res["thresholds"]
+    kn = res.get("kernel") or {}
     lines.append(
-        f"Light: every BigLeaf adds radius - d shade points to the tiles within Manhattan "
-        f"distance d of it (SmallLeaves cast none); a leaf's shade is the points on its tile "
-        f"from other plants' BigLeaves. Its energy is rate x season light ({lt['mult']:g} now) x efficiency, "
-        f"which falls linearly from 1 at {th['SmallLeaf'][0]:g} to 0 at {th['SmallLeaf'][1]:g} "
-        f"points for a SmallLeaf, {th['BigLeaf'][0]:g} to {th['BigLeaf'][1]:g} for a BigLeaf. "
+        f"Light: every leaf casts shade points on the tiles around it (Manhattan distance): "
+        f"a SmallLeaf {kn.get('small_leaf_shade_near', '?')} within {kn.get('leaf_shade_near_radius', '?')} "
+        f"tiles and {kn.get('small_leaf_shade_far', '?')} out to {kn.get('leaf_shade_radius', '?')}, "
+        f"a BigLeaf {kn.get('big_leaf_shade_near', '?')} and {kn.get('big_leaf_shade_far', '?')}. "
+        f"A leaf's shade is the points on its tile from other plants' leaves. Its energy is "
+        f"rate x season light ({lt['mult']:g} now) x efficiency, which falls linearly from 1 at "
+        f"{th['SmallLeaf'][0]:g} to 0 at {th['SmallLeaf'][1]:g} points for a SmallLeaf, "
+        f"{th['BigLeaf'][0]:g} to {th['BigLeaf'][1]:g} for a BigLeaf, and is never below "
+        f"{th['SmallLeaf'][2]:g}. "
         f"The maps show the summed points and what a new plant's leaf would get there. "
         + (f"{lt['leaves']:,} leaves, mean efficiency {lt['leaf_mean']:.2f}, "
            f"{lt['leaf_shaded'] * 100:.0f}% below 1; {lt['empty_shaded'] * 100:.0f}% of empty "

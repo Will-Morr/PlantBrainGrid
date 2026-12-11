@@ -103,7 +103,8 @@ class Overlay:
             top = max((s.light_mult for s in cfg.seasons), default=1.0) or 1.0
             mult = season.light_mult if season is not None else 1.0
             return top, "new SmallLeaf's output fraction", (
-                f"1 - shade/{cfg.small_leaf_shade_zero:g} x season light (x{mult:.1f} now)")
+                f"max({getattr(cfg, 'leaf_min_efficiency', 0.0):g}, 1 - shade/{cfg.small_leaf_shade_zero:g})"
+                f" x season light (x{mult:.1f} now)")
         if self.supply:
             if self.key == "water_supply":
                 raw = (cfg.water_base + cfg.water_amplitude) * cfg.water_supply_scale

@@ -5,18 +5,29 @@
 
 namespace pbg {
 
-uint32_t effective_shade_radius() {
-    return std::min<uint32_t>(get_config().leaf_shade_radius, kMaxShadeRadius);
+ShadeKernel shade_kernel() {
+    const auto& cfg = get_config();
+    auto pts = [](uint32_t v) { return static_cast<uint16_t>(std::min(v, kMaxShadePoints)); };
+    ShadeKernel k;
+    k.radius = static_cast<int32_t>(std::min(cfg.leaf_shade_radius, kMaxShadeRadius));
+    if (k.radius == 0) return k;
+    k.near_radius = static_cast<int32_t>(std::min<uint32_t>(cfg.leaf_shade_near_radius, k.radius));
+    k.small_near = pts(cfg.small_leaf_shade_near);
+    k.small_far = pts(cfg.small_leaf_shade_far);
+    k.big_near = pts(cfg.big_leaf_shade_near);
+    k.big_far = pts(cfg.big_leaf_shade_far);
+    return k;
 }
 
 float leaf_shade_efficiency(CellType type, float shade) {
     const auto& cfg = get_config();
     if (cfg.leaf_shade_radius == 0) return 1.0f;
+    const float floor = std::clamp(cfg.leaf_min_efficiency, 0.0f, 1.0f);
     switch (type) {
         case CellType::SmallLeaf:
-            return shade_efficiency(shade, cfg.small_leaf_shade_full, cfg.small_leaf_shade_zero);
+            return std::max(floor, shade_efficiency(shade, cfg.small_leaf_shade_full, cfg.small_leaf_shade_zero));
         case CellType::BigLeaf:
-            return shade_efficiency(shade, cfg.big_leaf_shade_full, cfg.big_leaf_shade_zero);
+            return std::max(floor, shade_efficiency(shade, cfg.big_leaf_shade_full, cfg.big_leaf_shade_zero));
         default:
             return 1.0f;
     }

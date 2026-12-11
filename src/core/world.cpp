@@ -97,7 +97,7 @@ void World::initialize_terrain(ThreadPool* pool) {
     water_supply_ = TileArray<float>(n);
     nutrient_supply_ = TileArray<float>(n);
     shade_ = TileArray<uint16_t>(n);
-    shade_radius_ = effective_shade_radius();
+    shade_kernel_ = pbg::shade_kernel();
     burning_.clear();
     if (n == 0) return;
 
@@ -431,75 +431,44 @@ void World::step_soil(ThreadPool* pool) {
     one(nutrients_.data(), nutrient_supply_.data(), current_nutrient_multiplier() * interval);
 }
 
-namespace {
-
-// Adds the footprint of a leaf at (x, y), radius r >= 1, to rows [ylo, yhi)
-// of the row-major map `out` of width w (plain adds; the caller owns those
-// rows)
-void add_footprint(uint16_t* out, int32_t w, int32_t h, int32_t x, int32_t y, int32_t r,
-                   int32_t ylo, int32_t yhi) {
-    const int32_t y0 = std::max({0, ylo, y - (r - 1)});
-    const int32_t y1 = std::min({h, yhi, y + r});
-    for (int32_t yy = y0; yy < y1; ++yy) {
-        const int32_t ady = yy < y ? y - yy : yy - y;
-        const int32_t span = r - 1 - ady;
-        const int32_t x0 = std::max(0, x - span);
-        const int32_t x1 = std::min(w - 1, x + span);
-        uint16_t* row = out + static_cast<size_t>(yy) * static_cast<size_t>(w);
-        const int32_t top = r - ady;  // points on (x, yy)
-        for (int32_t xx = x0; xx <= x1; ++xx) {
-            row[xx] = static_cast<uint16_t>(row[xx] + (top - (xx < x ? x - xx : xx - x)));
-        }
-    }
-}
-
-}  // namespace
-
-void World::stamp_shade(int32_t x, int32_t y, bool add) {
+void World::stamp_shade(int32_t x, int32_t y, CellType type, bool add) {
     // Relaxed atomic adds: other threads may stamp overlapping footprints in
     // the same phase (nothing reads the map until the phase is over).
     // Subtracting may wrap a tile through 0 for a moment; the end result is
     // exact (arithmetic modulo 2^16, and every tile's true sum fits).
-    const int32_t r = static_cast<int32_t>(shade_radius_);
-    if (r == 0) return;
-    const int32_t w = static_cast<int32_t>(width_);
-    const int32_t h = static_cast<int32_t>(height_);
-    const int32_t y0 = std::max(0, y - (r - 1));
-    const int32_t y1 = std::min(h, y + r);
-    for (int32_t yy = y0; yy < y1; ++yy) {
-        const int32_t ady = yy < y ? y - yy : yy - y;
-        const int32_t span = r - 1 - ady;
-        const int32_t x0 = std::max(0, x - span);
-        const int32_t x1 = std::min(w - 1, x + span);
-        uint16_t* row = shade_.data() + static_cast<size_t>(yy) * width_;
-        const int32_t top = r - ady;
-        for (int32_t xx = x0; xx <= x1; ++xx) {
-            const uint16_t v = static_cast<uint16_t>(top - (xx < x ? x - xx : xx - x));
-            if (add) {
-                __atomic_fetch_add(row + xx, v, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_sub(row + xx, v, __ATOMIC_RELAXED);
-            }
+    uint16_t* map = shade_.data();
+    const size_t w = width_;
+    shade_kernel_.for_each_tile(type, x, y, static_cast<int32_t>(width_), 0, static_cast<int32_t>(height_),
+                                [&](int32_t xx, int32_t yy, uint16_t v) {
+        uint16_t* t = map + static_cast<size_t>(yy) * w + static_cast<size_t>(xx);
+        if (add) {
+            __atomic_fetch_add(t, v, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_sub(t, v, __ATOMIC_RELAXED);
         }
-    }
+    });
 }
 
 void World::set_occupant(const GridCoord& pos, uint64_t plant_id, CellType type) {
     WorldCell& c = cell_at(pos);
     const bool had_leaf = c.casts_shade();
+    const CellType old_type = c.cell_type;
     c.plant_id = plant_id;
     if (plant_id != 0) c.cell_type = type;
     const bool has_leaf = c.casts_shade();
-    if (had_leaf != has_leaf) stamp_shade(pos.x, pos.y, has_leaf);
+    if (had_leaf && has_leaf && old_type == c.cell_type) return;
+    if (had_leaf) stamp_shade(pos.x, pos.y, old_type, false);
+    if (has_leaf) stamp_shade(pos.x, pos.y, c.cell_type, true);
 }
 
 void World::compute_shade(ThreadPool* pool, uint16_t* out) const {
     // Each chunk of rows owns its output rows and adds the footprints of
-    // every leaf within reach of them (rows up to R - 1 outside the chunk),
-    // so chunks never write the same tile and the result is exact.
+    // every leaf within reach of them (rows up to R outside the chunk), so
+    // chunks never write the same tile and the result is exact.
     const int32_t w = static_cast<int32_t>(width_);
     const int32_t h = static_cast<int32_t>(height_);
-    const int32_t r = static_cast<int32_t>(shade_radius_);
+    const ShadeKernel& k = shade_kernel_;
+    const int32_t r = k.radius;
     const size_t chunks = (height_ + kTerrainRows - 1) / kTerrainRows;
     const WorldCell* cells = cells_.data();
     run_chunked(pool, chunks, 1, [&](size_t cb, size_t ce) {
@@ -509,12 +478,17 @@ void World::compute_shade(ThreadPool* pool, uint16_t* out) const {
             std::fill(out + static_cast<size_t>(ylo) * width_, out + static_cast<size_t>(yhi) * width_,
                       uint16_t{0});
             if (r == 0) continue;
-            const int32_t sy0 = std::max(0, ylo - (r - 1));
-            const int32_t sy1 = std::min(h, yhi + (r - 1));
+            const int32_t sy0 = std::max(0, ylo - r);
+            const int32_t sy1 = std::min(h, yhi + r);
             for (int32_t sy = sy0; sy < sy1; ++sy) {
                 const WorldCell* row = cells + static_cast<size_t>(sy) * width_;
                 for (int32_t sx = 0; sx < w; ++sx) {
-                    if (row[sx].casts_shade()) add_footprint(out, w, h, sx, sy, r, ylo, yhi);
+                    if (!row[sx].casts_shade()) continue;
+                    k.for_each_tile(row[sx].cell_type, sx, sy, w, ylo, yhi,
+                                    [&](int32_t xx, int32_t yy, uint16_t v) {
+                        uint16_t& t = out[static_cast<size_t>(yy) * width_ + static_cast<size_t>(xx)];
+                        t = static_cast<uint16_t>(t + v);
+                    });
                 }
             }
         }
@@ -522,7 +496,7 @@ void World::compute_shade(ThreadPool* pool, uint16_t* out) const {
 }
 
 void World::rebuild_shade(ThreadPool* pool) {
-    shade_radius_ = effective_shade_radius();
+    shade_kernel_ = pbg::shade_kernel();
     if (shade_.size() != cells_.size()) shade_ = TileArray<uint16_t>(cells_.size());
     compute_shade(pool, shade_.data());
 }
@@ -553,10 +527,6 @@ void World::copy_shade_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int3
     const size_t cols = static_cast<size_t>((x1 - x0 + stride - 1) / stride);
     const size_t rows = static_cast<size_t>((y1 - y0 + stride - 1) / stride);
     if (rows == 0 || cols == 0 || (!shade && !light)) return;
-    const auto& cfg = get_config();
-    const bool disabled = cfg.leaf_shade_radius == 0;
-    const float full = cfg.small_leaf_shade_full;
-    const float zero = cfg.small_leaf_shade_zero;
     const size_t s = static_cast<size_t>(stride);
     run_chunked(pool, rows, 8, [&](size_t begin, size_t end) {
         for (size_t r = begin; r < end; ++r) {
@@ -567,8 +537,7 @@ void World::copy_shade_view(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int3
             }
             if (light) {
                 for (size_t c = 0; c < cols; ++c) {
-                    light[dst + c] = disabled ? 1.0f
-                        : shade_efficiency(static_cast<float>(src[c * s]), full, zero);
+                    light[dst + c] = leaf_shade_efficiency(CellType::SmallLeaf, static_cast<float>(src[c * s]));
                 }
             }
         }

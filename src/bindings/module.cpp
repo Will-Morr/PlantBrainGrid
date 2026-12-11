@@ -404,6 +404,12 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("soil_blur_strength", &Config::soil_blur_strength)
         .def_readwrite("soil_draw_falloff_level", &Config::soil_draw_falloff_level)
         .def_readwrite("leaf_shade_radius", &Config::leaf_shade_radius)
+        .def_readwrite("leaf_shade_near_radius", &Config::leaf_shade_near_radius)
+        .def_readwrite("small_leaf_shade_near", &Config::small_leaf_shade_near)
+        .def_readwrite("small_leaf_shade_far", &Config::small_leaf_shade_far)
+        .def_readwrite("big_leaf_shade_near", &Config::big_leaf_shade_near)
+        .def_readwrite("big_leaf_shade_far", &Config::big_leaf_shade_far)
+        .def_readwrite("leaf_min_efficiency", &Config::leaf_min_efficiency)
         .def_readwrite("small_leaf_shade_full", &Config::small_leaf_shade_full)
         .def_readwrite("small_leaf_shade_zero", &Config::small_leaf_shade_zero)
         .def_readwrite("big_leaf_shade_full", &Config::big_leaf_shade_full)
@@ -457,7 +463,8 @@ PYBIND11_MODULE(_plantbraingrid, m) {
     m.def("get_config", &get_config, py::return_value_policy::reference);
     m.def("leaf_shade_efficiency", &leaf_shade_efficiency, py::arg("cell_type"), py::arg("shade"),
           "Light efficiency (0..1) of a leaf of this type at `shade` points of other "
-          "plants' shade, with the configured thresholds; 1 for other cell types and "
+          "plants' shade, with the configured thresholds and leaf_min_efficiency floor; "
+          "1 for other cell types and "
           "while leaf_shade_radius is 0");
     m.attr("MAX_SHADE_RADIUS") = kMaxShadeRadius;
     m.def("prune_checkpoints", &prune_checkpoints, py::arg("directory"),
@@ -537,9 +544,9 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def("step_soil", [](World& w) { w.step_soil(nullptr); },
              "Run one soil step (inflow slowed as tiles fill, then diffusion) now, on this thread")
         .def("shade_at", &World::shade_at, py::arg("x"), py::arg("y"),
-             "Shade points on a tile (every leaf's within leaf_shade_radius, any plant)")
+             "Shade points on a tile (every leaf's near / far points within leaf_shade_radius, any plant)")
         .def("shade_radius", &World::shade_radius,
-             "Radius the shade map was built with (the effective leaf_shade_radius)")
+             "Radius the shade map was built with (leaf_shade_radius, capped at MAX_SHADE_RADIUS)")
         .def("shade_mismatches", [](const World& w) {
                  py::gil_scoped_release release;
                  std::unique_lock<std::mutex> lock;

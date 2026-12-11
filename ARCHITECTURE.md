@@ -96,14 +96,18 @@ matching Store cell), and maintenance paid. A plant whose energy or water
 reaches 0 dies.
 
 **Shade map** (rules in `README.md`, "Leaves are shaded by other plants'
-BigLeaves"): `World` keeps one `uint16` of shade points per tile, the sum over
-every BigLeaf on the grid (enabled or not, any plant; SmallLeaves cast none) of
-`R − d` at Manhattan distance `d < R` (`R` = `leaf_shade_radius`, at most
-40 so a tile's sum fits 16 bits). It is exact at all times: every change of a
-tile's `plant_id` / `cell_type` goes through `World::set_occupant` /
-`clear_occupant`, which add a BigLeaf's footprint when one appears on a tile
-and subtract it when one disappears (a BigLeaf replaced by a BigLeaf changes
-nothing). The call sites are: placing a cell (`Plant::place_cell*`), removing
+leaves"): `World` keeps one `uint16` of shade points per tile, the sum over
+every leaf on the grid (enabled or not, any plant) of its `ShadeKernel`
+points at the tile's Manhattan distance: near points out to
+`leaf_shade_near_radius`, far points out to `leaf_shade_radius` (radius at
+most 40 and points at most 15, so a tile's sum fits 16 bits). The kernel
+(`pbg::shade_kernel()`, `plant_cell.hpp`) is the one definition the map,
+its rebuild and the own-plant share all use. The map is exact at all times:
+every change of a tile's `plant_id` / `cell_type` goes through
+`World::set_occupant` / `clear_occupant`, which add a leaf's footprint when
+one appears on a tile and subtract it when one disappears (a leaf replaced by
+a leaf of the same type changes nothing; by the other type, the old
+footprint is swapped for the new). The call sites are: placing a cell (`Plant::place_cell*`), removing
 one (`Plant::remove_cell`, which pruning, culling by age, fire and thorns go
 through), the grid commit of `apply_actions` (placements, displacements,
 REMOVE_CELL), new plants (`add_plant`, germination) and clearing dead plants'
@@ -113,8 +117,8 @@ map does not depend on order or thread count. Only upkeep and the views read
 the map, and no phase writes it while another reads it. `load_state` writes
 occupancy directly and then rebuilds the map from the grid
 (`World::rebuild_shade`: parallel over row chunks, each chunk summing the
-leaves within reach of its own rows); so does the first tick after the
-radius setting changes. `World::shade_mismatches` compares the map with a
+leaves within reach of its own rows); so does the first tick after any shade
+setting changes (plants see the new kernel's key and recompute their share). `World::shade_mismatches` compares the map with a
 from-scratch rebuild (tests use it after long randomized runs). The map is
 not saved.
 

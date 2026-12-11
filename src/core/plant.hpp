@@ -139,14 +139,14 @@ public:
     std::vector<PlantCell>& cells_for_env_refresh() { return cells_; }
     // Shade points the plant's own leaves (all of them, enabled or not)
     // cast on each cell's tile, index-aligned with cells(); valid only while
-    // the plant is not dirty and own_shade_radius() is the world's shade
-    // radius. Derived from the cell list (not saved): a plant restored from
-    // a save has radius kOwnShadeUnset, which forces a recompute.
+    // the plant is not dirty and own_shade_key() is the key of the world's
+    // shade kernel. Derived from the cell list (not saved): a plant restored
+    // from a save has key kOwnShadeUnset, which forces a recompute.
     static constexpr uint32_t kOwnShadeUnset = 0xFFFFFFFFu;
     const std::vector<uint16_t>& own_shade() const { return own_shade_; }
     std::vector<uint16_t>& own_shade_for_refresh() { return own_shade_; }
-    uint32_t own_shade_radius() const { return own_shade_radius_; }
-    void set_own_shade_radius(uint32_t radius) { own_shade_radius_ = radius; }
+    uint32_t own_shade_key() const { return own_shade_key_; }
+    void set_own_shade_key(uint32_t key) { own_shade_key_ = key; }
 
     // Increment every cell's age_ticks by 1
     void advance_cell_ages() {
@@ -173,7 +173,7 @@ private:
     std::vector<PlantCell> cells_;
     uint32_t enabled_anther_count_ = 0;
     bool env_dirty_ = true;
-    uint32_t own_shade_radius_ = kOwnShadeUnset;
+    uint32_t own_shade_key_ = kOwnShadeUnset;
     std::vector<uint16_t> own_shade_;
 
     std::unique_ptr<Brain> brain_;

@@ -106,23 +106,30 @@ struct Config {
     // now 0.01 one tap root covers about five thorns.
     float tap_root_nutrient_rate = 0.12f;
 
-    // Leaf shading. Every BigLeaf (enabled or not, any plant) adds
-    // leaf_shade_radius - d "shade points" to every tile at Manhattan
-    // distance d < leaf_shade_radius (6 on its own tile, 5 one tile away,
-    // ... 1 at 5 tiles; 10 before, owner's decision); points from all
-    // BigLeaves add up. SmallLeaves cast no shade (owner's decision) but are
-    // shaded like BigLeaves. A leaf's shade is the points on its tile minus
-    // those cast there by its own plant's BigLeaves (itself included if it is
-    // one): a plant never shades itself. Its
-    // energy is rate * season light * efficiency, where efficiency falls
-    // linearly from 1 at <leaf>_shade_full points to 0 at <leaf>_shade_zero
-    // points (clamped to 0..1). 0 disables shading; values above 40 act as 40
-    // (the per-tile sum must fit 16 bits).
-    uint32_t leaf_shade_radius = 6;
+    // Leaf shading (owner's decision, stepped since 2026-12-11; before that
+    // only BigLeaves cast leaf_shade_radius - d points). Every leaf, small
+    // or big, enabled or not, of any plant, adds "shade points" to every tile
+    // at Manhattan distance d <= leaf_shade_radius from it: <leaf>_shade_near
+    // points while d <= leaf_shade_near_radius (its own tile included),
+    // <leaf>_shade_far beyond. Points from all leaves add up. A leaf's shade
+    // is the points on its tile minus those cast there by its own plant's
+    // leaves (itself included): a plant never shades itself. Its energy is
+    // rate * season light * efficiency, where efficiency falls linearly from
+    // 1 at <leaf>_shade_full points to 0 at <leaf>_shade_zero points and is
+    // never below leaf_min_efficiency. leaf_shade_radius 0 disables shading
+    // (efficiency 1). Radii above kMaxShadeRadius (40) act as 40 and points
+    // above kMaxShadePoints (15) as 15, so a tile's sum fits 16 bits.
+    uint32_t leaf_shade_radius = 10;
+    uint32_t leaf_shade_near_radius = 5;
+    uint32_t small_leaf_shade_near = 2;
+    uint32_t small_leaf_shade_far = 1;
+    uint32_t big_leaf_shade_near = 4;
+    uint32_t big_leaf_shade_far = 2;
     float small_leaf_shade_full = 0.0f;
-    float small_leaf_shade_zero = 20.0f;
-    float big_leaf_shade_full = 5.0f;
-    float big_leaf_shade_zero = 25.0f;
+    float small_leaf_shade_zero = 50.0f;
+    float big_leaf_shade_full = 0.0f;
+    float big_leaf_shade_zero = 50.0f;
+    float leaf_min_efficiency = 0.3f;
 
     // Water upkeep by exposure: a cell's water maintenance is maintain_water *
     // (water_exposure_base + water_exposure_step * exposed), where exposed is
