@@ -142,14 +142,16 @@ struct Config {
     // Cell costs (build and maintenance per cell type). Water maintenance is
     // scaled by the cell's exposed sides (see water_exposure_base). Placing a
     // cell costs only energy (owner's experiment: BigLeaf no longer needs 10
-    // nutrients, Bark no longer 1 water).
+    // nutrients, Bark no longer 1 water). Roots cost 0.5 energy a tick to
+    // keep (owner's decision, was 0.2 FiberRoot / 0.1 TapRoot), so a plant's
+    // roots must be paid for by its leaves.
     //                                    build                  maintain
     //                              energy  water  nutrients  energy  water  nutrients
     CellCosts primary_costs         = { 10,  0,   0,   0.1,   0.05, 0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
     CellCosts big_leaf_costs        = { 25,  0,   0,   0,     0.2,  0.3 };  // water 0.2 (was 0.4)
-    CellCosts fiber_root_costs      = { 8,   0,   0,   0.2,   0.05, 0   };
-    CellCosts tap_root_costs        = { 12,  0,   0,   0.1,   0.05, 0   };
+    CellCosts fiber_root_costs      = { 8,   0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.2)
+    CellCosts tap_root_costs        = { 12,  0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.1)
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0.05, 0   };
     CellCosts bark_costs            = { 5,   0,   0,   0,     0,    0   };  // no upkeep
     CellCosts thorn_costs           = { 5,   0,   0,   0,     0.01, 0.01};
