@@ -26,9 +26,9 @@ CELL_COLORS = {
     1: (139, 69, 19),     # Primary (brown)
     2: (34, 139, 34),     # SmallLeaf (green)
     3: (0, 100, 0),       # BigLeaf (dark green)
-    4: (139, 90, 43),     # FiberRoot (sienna)
-    5: (255, 220, 50),    # Anther (pollen yellow)
-    6: (101, 67, 33),     # Bark (dark brown)
+    4: (222, 184, 135),   # FiberRoot (pale root tan)
+    5: (255, 105, 180),   # Anther (flower pink; StoreEnergy is the gold)
+    6: (85, 60, 45),      # Bark (dark grey-brown)
     7: (128, 128, 128),   # Thorn (gray)
     8: (255, 69, 0),      # FireStarter (red-orange)
     9: (110, 55, 90),     # TapRoot (purplish brown)
@@ -717,21 +717,11 @@ class Visualizer:
             t = CellType(t)
             type_counts[t] = type_counts.get(t, 0) + 1
 
-        cell_type_names = [
-            (CellType.Primary,       "Primary",        (180, 100, 40)),
-            (CellType.SmallLeaf,     "SmallLeaf",      (34, 139, 34)),
-            (CellType.BigLeaf,       "BigLeaf",        (0, 100, 0)),
-            (CellType.FiberRoot,     "FiberRoot",      (139, 90, 43)),
-            (CellType.TapRoot,       "TapRoot",        (110, 55, 90)),
-            (CellType.Anther,        "Anther",          (255, 220, 50)),
-            (CellType.Bark,          "Bark",            (101, 67, 33)),
-            (CellType.Thorn,         "Thorn",          (128, 128, 128)),
-            (CellType.FireStarter,   "FireStarter",    (255, 69, 0)),
-            (CellType.StoreEnergy,   "StoreEnergy",    (255, 200, 50)),
-            (CellType.StoreWater,    "StoreWater",     (50, 150, 255)),
-            (CellType.StoreNutrients,"StoreNutrients", (180, 120, 60)),
-            (CellType.Haustorium,    "Haustorium",     (200, 0, 0)),
-        ]
+        cell_type_names = [(ct, ct.name, CELL_COLORS[int(ct)]) for ct in (
+            CellType.Primary, CellType.SmallLeaf, CellType.BigLeaf, CellType.FiberRoot,
+            CellType.TapRoot, CellType.Anther, CellType.Bark, CellType.Thorn,
+            CellType.FireStarter, CellType.StoreEnergy, CellType.StoreWater,
+            CellType.StoreNutrients, CellType.Haustorium)]
         present = [(name, color, type_counts[ct]) for ct, name, color in cell_type_names if ct in type_counts]
 
         # Environment, from the cells' cached shade and exposure
