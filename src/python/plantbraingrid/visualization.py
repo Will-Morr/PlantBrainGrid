@@ -24,7 +24,7 @@ import numpy as np
 CELL_COLORS = {
     0: (50, 50, 50),      # Empty
     1: (139, 69, 19),     # Primary (brown)
-    2: (34, 139, 34),     # SmallLeaf (green)
+    2: (80, 175, 50),     # SmallLeaf (light green, apart from the BigLeaf)
     3: (0, 100, 0),       # BigLeaf (dark green)
     4: (85, 60, 45),      # FiberRoot (dark grey-brown)
     5: (255, 220, 50),    # Anther (pollen yellow)
@@ -32,7 +32,7 @@ CELL_COLORS = {
     7: (128, 128, 128),   # Thorn (gray)
     8: (255, 69, 0),      # FireStarter (red-orange)
     9: (110, 55, 90),     # TapRoot (purplish brown)
-    10: (220, 60, 220),   # StoreEnergy (magenta, apart from the Anther's yellow)
+    10: (238, 130, 238),  # StoreEnergy (pastel violet, apart from the Anther's yellow)
     11: (50, 150, 255),   # StoreWater (blue)
     12: (180, 120, 60),   # StoreNutrients (tan)
     13: (200, 0, 0),      # Haustorium (red)
