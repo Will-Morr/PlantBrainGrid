@@ -458,6 +458,7 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("mate_distance_bias", &Config::mate_distance_bias)
         .def_readwrite("mate_selection_noise", &Config::mate_selection_noise)
         .def_readwrite("max_cell_age", &Config::max_cell_age)
+        .def_readwrite("own_cell_replace_cost", &Config::own_cell_replace_cost)
         .def_readwrite("max_plant_age", &Config::max_plant_age);
 
     m.def("get_config", &get_config, py::return_value_policy::reference);

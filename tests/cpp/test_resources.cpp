@@ -190,7 +190,7 @@ TEST_CASE("Maintenance costs", "[resources]") {
                      WithinAbs(1.5f * (cfg.small_leaf_costs.maintain_water + cfg.primary_costs.maintain_water), 1e-6f));
     }
 
-    SECTION("Big leaves cost more to maintain") {
+    SECTION("Big leaves need nutrients to maintain") {
         auto plant1 = make_test_plant({40, 50});
         auto plant2 = make_test_plant({60, 50});
 
@@ -205,9 +205,10 @@ TEST_CASE("Maintenance costs", "[resources]") {
         Resources m1 = ResourceSystem::calculate_maintenance(plant1);
         Resources m2 = ResourceSystem::calculate_maintenance(plant2);
 
-        // Same water upkeep per leaf tile; BigLeaf's extra upkeep is nutrients
-        REQUIRE(m2.water >= m1.water);
+        // BigLeaf's extra upkeep is nutrients; water follows each leaf's config
         REQUIRE(m2.nutrients > m1.nutrients);
+        REQUIRE((m2.water > m1.water) ==
+                (cfg.big_leaf_costs.maintain_water > cfg.small_leaf_costs.maintain_water));
     }
 
     SECTION("Maintenance applies even to disabled cells") {

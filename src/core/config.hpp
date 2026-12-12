@@ -156,7 +156,7 @@ struct Config {
     //                              energy  water  nutrients  energy  water  nutrients
     CellCosts primary_costs         = { 10,  0,   0,   0.1,   0.05, 0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
-    CellCosts big_leaf_costs        = { 25,  0,   0,   0,     0.2,  0.3 };  // water 0.2 (was 0.4)
+    CellCosts big_leaf_costs        = { 15,  0,   0,   0,     0.15, 0.3 };  // build 15 (was 25), water 0.15 (was 0.2)
     CellCosts fiber_root_costs      = { 8,   0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.2)
     CellCosts tap_root_costs        = { 12,  0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.1)
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0.05, 0   };
@@ -195,6 +195,10 @@ struct Config {
 
     // Old age
     uint32_t max_cell_age = 1000;   // ticks before a cell dies of old age (0 = disabled)
+    // PLACE_CELL on a tile that already holds one of the plant's own cells
+    // renews that cell (its age restarts at 0) for this fraction of the
+    // placed type's build cost (owner's decision, was 10% with no renewal).
+    float own_cell_replace_cost = 0.3f;
     uint32_t max_plant_age = 2500; // ticks before a plant dies of old age (0 = disabled)
 
     // Seasons (discrete). 250 ticks each, a 1000-tick year (owner's decision,

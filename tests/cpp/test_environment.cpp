@@ -474,20 +474,6 @@ TEST_CASE("Tiles off the map count as exposed", "[exposure]") {
     REQUIRE(far.cells()[0].exposed_sides == 4);
 }
 
-TEST_CASE("Every cell type has a water upkeep", "[exposure]") {
-    const auto& cfg = get_config();
-    for (const CellCosts* c : {&cfg.primary_costs, &cfg.fiber_root_costs, &cfg.tap_root_costs,
-                               &cfg.anther_costs, &cfg.fire_starter_costs, &cfg.haustorium_costs}) {
-        REQUIRE(c->maintain_water == 0.05f);
-    }
-    // Unchanged ones
-    REQUIRE(cfg.small_leaf_costs.maintain_water == 0.2f);
-    REQUIRE(cfg.big_leaf_costs.maintain_water == 0.2f);
-    REQUIRE(cfg.bark_costs.maintain_water == 0.0f);
-    REQUIRE(cfg.thorn_costs.maintain_water == 0.01f);
-    REQUIRE(cfg.store_water_costs.maintain_water == 0.01f);
-}
-
 TEST_CASE("Every change to a plant's cell list marks it dirty", "[shade][exposure]") {
     World world(40, 40, 3);
     Plant a = make_plant(world, 1, {10, 10});

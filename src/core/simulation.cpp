@@ -685,38 +685,39 @@ TickStats Simulation::apply_actions() {
             }
             const WorldCell& wc = world_.cell_at(pos);
             if (wc.is_occupied() && wc.plant_id == plant.id()) {
-                // Placing on own existing cell: charge 10% of build cost
+                // Placing on own existing cell renews it (age back to 0) for
+                // a fraction of the build cost
                 out.effects.push_back({pi, key, PlantEffect::Penalty, action.cell_type, pos});
                 log_action(out, plant, action, CellActionRecord::OwnCell);
                 continue;
             }
 
-            // Displace any other plant's cell on this tile
-            const bool displaced = wc.is_occupied();
-            if (displaced) {
-                size_t oi = index_of(wc.plant_id);
-                if (oi < plants_.size() && plants_[oi].is_alive()) {
-                    const Plant& other = plants_[oi];
-                    if (pos == other.primary_position()) {
-                        out.effects.push_back({static_cast<uint32_t>(oi), key, PlantEffect::Kill,
-                                               CellType::Empty, pos});
-                    } else if (other.find_cell(pos)) {
-                        out.effects.push_back({static_cast<uint32_t>(oi), key,
-                                               PlantEffect::RemoveCell, CellType::Empty, pos});
+            // Charge full cost and attempt placement. Another plant's cell on
+            // the tile is displaced only by a placement that is valid
+            // (adjacent to the placer's body, not blocked by a thorn); a
+            // rejected placement leaves it alone.
+            const bool occupied = wc.is_occupied();
+            out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
+            if (plant.placement_shape_ok(action.cell_type, pos, world_, occupied)) {
+                if (occupied) {
+                    size_t oi = index_of(wc.plant_id);
+                    if (oi < plants_.size() && plants_[oi].is_alive()) {
+                        const Plant& other = plants_[oi];
+                        if (pos == other.primary_position()) {
+                            out.effects.push_back({static_cast<uint32_t>(oi), key, PlantEffect::Kill,
+                                                   CellType::Empty, pos});
+                        } else if (other.find_cell(pos)) {
+                            out.effects.push_back({static_cast<uint32_t>(oi), key,
+                                                   PlantEffect::RemoveCell, CellType::Empty, pos});
+                        }
                     }
                 }
-            }
-
-            // Charge full cost and attempt placement
-            out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
-            if (plant.placement_shape_ok(action.cell_type, pos, world_, displaced)) {
-                out.grid.push_back({pos, plant.id(), action.cell_type, displaced});
+                out.grid.push_back({pos, plant.id(), action.cell_type, occupied});
                 out.effects.push_back({pi, key, PlantEffect::AddCell, action.cell_type, pos});
                 if (action.cell_type == CellType::FireStarter) out.ignitions.push_back(pos);
                 ++out.placed;
                 log_action(out, plant, action, CellActionRecord::Placed);
             } else {
-                if (displaced) out.grid.push_back({pos, 0, CellType::Empty, true});
                 log_action(out, plant, action, CellActionRecord::Rejected);
             }
         }
@@ -768,9 +769,11 @@ TickStats Simulation::apply_actions() {
                     break;
                 case PlantEffect::Penalty: {
                     const CellCosts& cost = get_cell_costs(ef.type);
-                    plant.resources().energy    -= cost.build_energy    * 0.1f;
-                    plant.resources().water     -= cost.build_water     * 0.1f;
-                    plant.resources().nutrients -= cost.build_nutrients * 0.1f;
+                    const float f = get_config().own_cell_replace_cost;
+                    plant.resources().energy    -= cost.build_energy    * f;
+                    plant.resources().water     -= cost.build_water     * f;
+                    plant.resources().nutrients -= cost.build_nutrients * f;
+                    if (PlantCell* c = plant.find_cell(ef.pos)) c->age_ticks = 0;
                     break;
                 }
                 case PlantEffect::AddCell:

@@ -81,7 +81,10 @@ Plant
 Cell types and their costs are in `README.md` ("Cell Types") and
 `Config` (`*_costs`). A placement must be on an empty tile (or one taken from
 another plant by displacing its cell), 4-adjacent to the plant, and not next
-to another plant's Thorn.
+to another plant's Thorn. Only a placement that passes these checks displaces
+the other plant's cell; a rejected one is charged and changes nothing. A
+placement on the plant's own cell renews it (age back to 0) for
+`own_cell_replace_cost` (30%) of the build cost.
 
 **Resources** (`src/core/resources.cpp`, rules in `README.md` "Resources")
 are one pool per plant, with no flow between cells. `ResourceSystem::process_tick`

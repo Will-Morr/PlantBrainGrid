@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 #include "core/simulation.hpp"
 #include "core/brain.hpp"
 #include "core/brain_ops.hpp"
@@ -787,7 +788,7 @@ TEST_CASE("Cell overlap prevention", "[simulation]") {
         REQUIRE(wc.plant_id == a->id());
     }
 
-    SECTION("Placing on own existing cell charges 10% penalty, no re-place") {
+    SECTION("Placing on own existing cell charges the re-place cost and renews the cell") {
         // Plant A already has a leaf at (51,50); brain tries to place there again.
         Simulation sim(100, 100, 42);
         Plant* a = sim.add_plant({50, 50}, placer_genome);
@@ -795,8 +796,9 @@ TEST_CASE("Cell overlap prevention", "[simulation]") {
         a->resources().water     = 1000.0f;
         a->resources().nutrients = 0.0f;
 
-        // Pre-place the leaf so the target tile is already owned by A
+        // Pre-place the leaf so the target tile is already owned by A, and age it
         a->place_cell(CellType::SmallLeaf, {51, 50}, sim.world());
+        a->find_cell({51, 50})->age_ticks = 500;
 
         // Run a reference tick with an idle plant to measure baseline resource change
         Simulation sim_ref(100, 100, 42);
@@ -823,15 +825,48 @@ TEST_CASE("Cell overlap prevention", "[simulation]") {
         cfg.max_cell_age  = orig_cell;
         cfg.max_plant_age = orig_plant;
 
-        // The placer brain charged 10% of SmallLeaf build cost (=1 energy) as penalty.
-        // So actual_delta should be lower than ref_delta by approximately that penalty.
+        // The placer brain was charged own_cell_replace_cost of the SmallLeaf
+        // build cost, and the leaf's age restarted.
         const CellCosts& cost = get_cell_costs(CellType::SmallLeaf);
-        float expected_penalty = cost.build_energy * 0.1f;
+        float expected_penalty = cost.build_energy * cfg.own_cell_replace_cost;
         float penalty_observed = ref_delta - actual_delta;
-        REQUIRE(penalty_observed > expected_penalty * 0.5f); // meaningful penalty was charged
-        REQUIRE(penalty_observed < cost.build_energy * 1.5f); // but not the full build cost
+        REQUIRE(penalty_observed == Catch::Approx(expected_penalty).margin(1e-3));
         // Cell count unchanged (no extra cell placed)
         REQUIRE(a->cell_count() == 2);
+        REQUIRE(a->find_cell({51, 50})->age_ticks <= 1);
+    }
+
+    SECTION("A rejected placement leaves another plant's cell alone") {
+        // A valid placement onto B's primary kills B: A at (49,50) places
+        // at (+1,0), next to its own primary.
+        Simulation sim(100, 100, 42);
+        sim.add_plant({49, 50}, placer_genome);  // targets (50,50), adjacent to A
+        sim.add_plant({50, 50}, idle_genome);
+        sim.find_plant(1)->resources().energy = 1000.0f;
+        sim.find_plant(1)->resources().water  = 1000.0f;
+        Plant* b = sim.find_plant(2);
+        b->resources().energy = 1000.0f;
+        b->resources().water  = 1000.0f;
+
+        // A placement that cannot attach (the target is two tiles from A's
+        // body) is rejected and must not touch B (it used to kill B).
+        std::vector<uint8_t> far_genome(1024, 0);
+        far_genome[P] = 0x60; far_genome[P+1] = 0x02;   // PLACE_CELL SmallLeaf
+        far_genome[P+2] = 0x02; far_genome[P+3] = 0x00; // dx=+2, dy=0
+        far_genome[P+4] = 0x01;
+        Simulation sim2(100, 100, 42);
+        sim2.add_plant({48, 50}, far_genome);  // targets (50,50), two tiles off
+        sim2.add_plant({50, 50}, idle_genome);
+        sim2.find_plant(1)->resources().energy = 1000.0f;
+        sim2.find_plant(1)->resources().water  = 1000.0f;
+        sim2.find_plant(2)->resources().energy = 1000.0f;
+        sim2.find_plant(2)->resources().water  = 1000.0f;
+        sim2.advance_tick();
+        REQUIRE(sim2.find_plant(2) != nullptr);  // rejected: B's primary survives
+        REQUIRE(sim2.world().cell_at({50, 50}).plant_id == 2);
+
+        sim.advance_tick();
+        REQUIRE(sim.find_plant(2) == nullptr);   // adjacent and valid: B is killed
     }
 
     SECTION("Multi-plant conflict: neither cell is placed, both charged") {
