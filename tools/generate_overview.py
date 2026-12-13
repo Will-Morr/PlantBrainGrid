@@ -1989,6 +1989,51 @@ def brain_usage(pop, coverage, min_observed):
     return E.mean(axis=0), len(watched)
 
 
+def plot_brain_usage_by_species(pop, labels, coverage, min_observed, palette,
+                                img_dir):
+    """One row per species on a shared address axis: the share of that
+    species' plants (watched min_observed+ ticks) executing each address."""
+    rows = {}
+    for pid, lab in zip(pop.ids, labels):
+        c = coverage.get(int(pid))
+        if lab >= 0 and c is not None and c[1] >= min_observed:
+            rows.setdefault(int(lab), []).append(c[0])
+    ks = sorted(rows)
+    if not ks:
+        return None
+    L = len(rows[ks[0]][0])
+    x = np.arange(L)
+    fig, axes = plt.subplots(len(ks), 1, figsize=(14, 1.25 * len(ks) + 1), sharex=True,
+                             squeeze=False)
+    for ax, k in zip(axes[:, 0], ks):
+        f = np.mean(rows[k], axis=0)
+        c = species_color(k, palette)
+        ax.fill_between(x, f, step="mid", color=c, alpha=0.55, lw=0)
+        ax.plot(x, f, drawstyle="steps-mid", color=c, lw=0.8)
+        for a in range(128, L, 128):
+            ax.axvline(a, color="w", lw=0.5, ls=":", alpha=0.35)
+        ax.set_ylim(0, 1.05)
+        ax.set_yticks([0, 1])
+        ax.set_xlim(0, L - 1)
+        ax.set_ylabel(f"S{k + 1}\n{int((labels == k).sum())}", rotation=0, ha="right",
+                      va="center", color=c, fontsize=10)
+        ax.text(1.002, 0.5, f"{f.sum():.0f} B", transform=ax.transAxes, va="center",
+                fontsize=8, color="0.8")
+        ax.spines[["top", "right"]].set_visible(False)
+    ticks = list(range(0, L, 128)) + [L - 1]
+    axes[-1, 0].set_xticks(ticks)
+    axes[-1, 0].set_xticklabels([f"0x{t:03X}" for t in ticks], fontsize=8)
+    axes[-1, 0].set_xlabel("brain address")
+    fig.suptitle("Share of each species' plants executing each brain address "
+                 f"(plants watched {min_observed}+ ticks; right: mean bytes executed)",
+                 fontsize=11)
+    fig.tight_layout(rect=(0, 0, 0.98, 0.97))
+    fig.savefig(os.path.join(img_dir, "brain_usage_by_species.png"), dpi=130,
+                bbox_inches="tight")
+    plt.close(fig)
+    return "images/brain_usage_by_species.png"
+
+
 def plot_brain_usage(exec_frac, mask, genomes, img_dir, threshold) -> str:
     """Share of plants executing each address, against how conserved each
     address is across the population, with the in-use region shaded."""
@@ -3283,6 +3328,14 @@ def main():
         md(f"- Bytes a plant executes: {np.median(per_plant):.0f} median")
         md()
         md(f"![Brain usage]({plot_brain_usage(exec_frac, mask, pop.genomes, img_dir, args.exec_threshold)})")
+        by_sp = plot_brain_usage_by_species(pop, labels, coverage, args.min_observed, palette,
+                                            img_dir)
+        if by_sp:
+            md()
+            md("The same per species, rows aligned on the address axis: which code each "
+               "species runs, and how uniformly its plants run it.")
+            md()
+            md(f"![Brain usage by species]({by_sp})")
         md()
         if L >= 8:
             sub = pop.genomes[:, mask]
