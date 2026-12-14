@@ -100,10 +100,13 @@ struct Config {
     float fiber_root_water_rate = 1.2f;
     float fiber_root_nutrient_rate = 2.5f;
     float tap_root_water_rate = 3.5f;      // tap root draws more water than a fiber root
-    // Tap root nutrients: set when a thorn's nutrient upkeep was 0.05, as
-    // just enough for one thorn where soil nutrients >= ~0.3; with upkeep
-    // now 0.01 one tap root covers about five thorns.
-    float tap_root_nutrient_rate = 0.12f;
+    // Tap root nutrients: 0.25 (owner's decision 2026-12-14, was 0.12) so a
+    // primary + tap root can keep one BigLeaf (0.2 N/tick) on a tile holding
+    // 40+ nutrients. At 0.12 a BigLeaf mutant of a tap-root plant starved,
+    // so BigLeaf could not come back once tap roots had taken over (it also
+    // needed a FiberRoot mutation at the same time). Two BigLeaves still
+    // need a FiberRoot.
+    float tap_root_nutrient_rate = 0.25f;
 
     // Leaf shading (owner's decision, stepped since 2026-12-11; before that
     // only BigLeaves cast leaf_shade_radius - d points). Every leaf, small

@@ -21,7 +21,7 @@ Each plant is made of cells placed on adjacent grid tiles. The primary cell is c
 | **SmallLeaf** | Generates energy from light. Cheap to build and maintain. Casts shade and loses output to other plants' leaves nearby (down to 30% at 35+ shade points). | energy +1.5/tick × light × shade, costs 10E to build, 0.2W/tick upkeep |
 | **BigLeaf** | High energy output but consumes water and nutrients. Casts twice a SmallLeaf's shade and loses output to other plants' leaves nearby like one (down to 30% at 35+ shade points). | energy +3.0/tick × light × shade, costs 20E to build, 0.2W+0.2N/tick upkeep |
 | **FiberRoot** | Draws water and nutrients from the soil of its own tile. | water draw up to 1.2/tick, nutrients up to 2.5/tick, 0.5E + 0.05W/tick upkeep |
-| **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.12/tick, 0.5E + 0.05W/tick upkeep |
+| **TapRoot** | Deep root that draws more water than FiberRoot but only a trickle of nutrients. | water draw up to 3.5/tick, nutrients up to 0.25/tick (enough for one BigLeaf on rich soil), 0.5E + 0.05W/tick upkeep |
 | **Anther** | Makes the plant a possible father: a seed's mate is chosen among plants with an enabled Anther. A mother needs none to launch seeds. | costs 10E to build, 0.2E + 0.05W/tick upkeep |
 | **Bark** | Fireproof armor. Protects the tile from fire damage. | costs 5E to build, no upkeep |
 | **Thorn** | Destroys enemy cells next to it every tick (an enemy primary kills the plant), and other plants can't place cells next to it. | costs 5E to build, 0.01W + 0.01N/tick upkeep |
