@@ -29,7 +29,7 @@
 ;   Each cell is placed next to one already there. Losing the cell at (0,-1)
 ;   or (0,+1) cuts off the cell beyond it, which then dies.
 ;;   The one byte that differs from reproducer.asm: the first leaf is a
-;   BigLeaf (15 energy, 0.3 nutrients/tick upkeep), so this founder lives
+;   BigLeaf (20 energy, 0.2 nutrients/tick upkeep), so this founder lives
 ;   only where the soil has nutrients.
 ;
 ; The root goes down first: a seed carries only ~4 water, and until the root

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Write examples/reproducer.asm and examples/bigleaf_reproducer.asm.
+"""Write examples/reproducer.asm, examples/bigleaf_reproducer.asm and the
+leaf/root mix founders in examples/leaf_root_spread/.
 
 The founders' six commands sit evenly spaced through the whole brain, and the
 code in between is NOP padding with the HALTs (one per tick) spread through
@@ -20,9 +21,9 @@ CODE_START = 8  # bytes 0-7 are the registers
 # number of HALTs before the next command, so the cycle is their sum (250).
 # MATE_BY_SIZE and LAUNCH_SEED run in the same tick: no HALT between them.
 STEPS = [
-    ("PLACE_CELL FiberRoot, +0, +1", 4, 25),
+    ("PLACE_CELL {root}, +0, +1", 4, 25),
     ("PLACE_CELL {leaf}, +0, -1", 4, 25),
-    ("PLACE_CELL SmallLeaf, +0, -2", 4, 25),
+    ("PLACE_CELL {top}, +0, -2", 4, 25),
     ("PLACE_CELL Anther,    +0, +2", 4, 125),  # 25, then 100 to save up for the seed
     ("MATE_BY_SIZE 128, 1", 3, 0),
     ("LAUNCH_SEED RandomMix, 150, 10, 50, 15, +0, +0, random", 9, 50),
@@ -80,7 +81,7 @@ SMALL_NOTE = """\
 ;   this body uses nutrients, so it lives on land with no nutrient supply."""
 BIG_NOTE = """\
 ;   The one byte that differs from reproducer.asm: the first leaf is a
-;   BigLeaf (15 energy, 0.3 nutrients/tick upkeep), so this founder lives
+;   BigLeaf (20 energy, 0.2 nutrients/tick upkeep), so this founder lives
 ;   only where the soil has nutrients."""
 
 
@@ -101,7 +102,7 @@ def padding(length, halts):
     return out
 
 
-def render(title, leaf, body_note):
+def render(title, leaf, body_note, top="SmallLeaf", root="FiberRoot"):
     lines = [HEADER.format(title=title, leaf=leaf, body_note=body_note)]
     lines.append("    .fill 8, 0x00   ; bytes 0-7: registers (unused)")
     addr = layout()
@@ -110,7 +111,7 @@ def render(title, leaf, body_note):
         lines.append("")
         lines.append(f"; tick {tick} of the cycle, then {wait} HALTs")
         lines.append(f"    .org 0x{addr[k]:04X}")
-        lines.append("    " + cmd.format(leaf=leaf))
+        lines.append("    " + cmd.format(leaf=leaf, top=top, root=root))
         pad = padding(addr[k + 1] - addr[k] - size, wait)
         for i in range(0, len(pad), 16):
             lines.append("    .db " + ", ".join(f"0x{b:02X}" for b in pad[i:i + 16]))
@@ -130,6 +131,22 @@ def main():
         with open(os.path.join(here, name), "w") as f:
             f.write(render(title, leaf, note))
         print("wrote", name)
+    # Leaf/root mix: the same founder with every combination of two leaves
+    # (2 SmallLeaf, BigLeaf + SmallLeaf, 2 BigLeaf) and one root (FiberRoot
+    # or TapRoot), for testing which strategy wins (big_sim.sh --genome
+    # leaf_root_spread starts 20 of each). Only the three type bytes differ.
+    mix = os.path.join(here, "leaf_root_spread")
+    os.makedirs(mix, exist_ok=True)
+    for lname, (mid, top) in {"s2": ("SmallLeaf", "SmallLeaf"), "b1s1": ("BigLeaf", "SmallLeaf"),
+                              "b2": ("BigLeaf", "BigLeaf")}.items():
+        for rname, root in {"fiber": "FiberRoot", "tap": "TapRoot"}.items():
+            name = f"{lname}_{rname}.asm"
+            note = (f";   Leaf/root mix founder: leaves {top} (0,-2) and {mid} (0,-1),\n"
+                    f";   root {root} (0,+1). The HEADER's notes about the default body\n"
+                    f";   describe reproducer.asm; only these cell types differ.")
+            with open(os.path.join(mix, name), "w") as f:
+                f.write(render(f"Leaf/root mix founder {name[:-4]}", mid, note, top=top, root=root))
+            print("wrote leaf_root_spread/" + name)
 
 
 if __name__ == "__main__":
