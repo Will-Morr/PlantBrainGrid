@@ -530,7 +530,7 @@ sim.run(5000)
 Plants die when:
 - Their **primary cell** is destroyed (by fire, thorns, or another plant placing over it)
 - Their **energy** or **water** reaches 0 after a resource tick
-- They reach `max_plant_age` (default 2500 ticks)
+- They reach `max_plant_age` (default 5000 ticks)
 
 A dead plant's remaining water and nutrients go back into the soil of the
 tiles it occupied (see "Resources").
@@ -619,11 +619,15 @@ Fields of the soil, shading and exposure rules:
 | `soil_blur_radius` | 5 | Blur window: the (2r+1) × (2r+1) square around a tile; 0 = no blur |
 | `soil_blur_strength` | 0.25 | Fraction of the way a tile moves to its window's mean each soil step (0..1) |
 | `soil_draw_falloff_level` | 50 | A root draws its full rate from a tile with at least this stock, proportionally less below |
-| `leaf_shade_radius` | 6 | A leaf casts `radius − d` shade points at Manhattan distance `d < radius`; 0 = no shading; at most 40 |
+| `leaf_shade_radius` | 10 | A leaf casts shade points on every tile at Manhattan distance `d <= radius` (its own tile included); 0 = no shading; at most 40 |
+| `leaf_shade_near_radius` | 5 | Within this distance a leaf casts its `_near` points, beyond it its `_far` points |
+| `small_leaf_shade_near` / `_far` | 2 / 1 | Points a SmallLeaf casts near / far |
+| `big_leaf_shade_near` / `_far` | 4 / 2 | Points a BigLeaf casts near / far |
 | `small_leaf_shade_full` | 0 | A SmallLeaf has full output up to this many shade points (from other plants)... |
-| `small_leaf_shade_zero` | 20 | ...falling linearly to nothing at this many |
-| `big_leaf_shade_full` | 5 | The same for a BigLeaf |
-| `big_leaf_shade_zero` | 25 | |
+| `small_leaf_shade_zero` | 50 | ...falling linearly to nothing at this many |
+| `big_leaf_shade_full` | 0 | The same for a BigLeaf |
+| `big_leaf_shade_zero` | 50 | |
+| `leaf_min_efficiency` | 0.3 | A leaf never drops below this efficiency, however shaded |
 | `water_exposure_base` | 0.75 | Water upkeep multiplier of a cell with no open side |
 | `water_exposure_step` | 0.25 | Added to the multiplier per open side |
 | `env_refresh_interval` | 16 | Ticks between exposure recomputations (every plant in the tick whose world tick is a multiple of this; keep it a multiple of `soil_update_interval`) |

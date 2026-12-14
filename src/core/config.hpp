@@ -201,7 +201,7 @@ struct Config {
     // nothing it may displace, or off the map) pays the same fraction (owner's
     // decision, was the full build cost).
     float own_cell_replace_cost = 0.3f;
-    uint32_t max_plant_age = 2500; // ticks before a plant dies of old age (0 = disabled)
+    uint32_t max_plant_age = 5000; // ticks before a plant dies of old age (0 = disabled); owner's decision 2026-12-14, was 2500
 
     // Seasons (discrete). 250 ticks each, a 1000-tick year (owner's decision,
     // was 200 / 800). Spring starts at year tick 1, so year tick 0 is the

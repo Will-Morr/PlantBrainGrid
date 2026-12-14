@@ -4,7 +4,7 @@
 ; No decision logic: the program only places cells, waits (HALT) and launches
 ; a seed, then starts again. It never senses anything.
 ;
-; Program (one cycle = 250 ticks; a plant lives 2500, so about 10 seeds):
+; Program (one cycle = 250 ticks; a plant lives 5000, so about 20 seeds):
 ;   tick   1  PLACE FiberRoot (0,+1), wait 25 ticks
 ;   tick  26  PLACE BigLeaf   (0,-1), wait 25 ticks   <- the BigLeaf switch
 ;   tick  51  PLACE SmallLeaf (0,-2), wait 25 ticks
