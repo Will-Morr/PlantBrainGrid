@@ -3,9 +3,8 @@
 
 One frame per checkpoint of the overview's tree of life (the species cached in
 runs/<run>/analysis/lineage/<tick>.npz, so run generate_overview.py first).
-Each frame is a density map of the plants on the world: every tile takes the
-colour of the species with the most plants around it, brighter where more
-plants are.
+Each frame draws every plant's cells on the world, each tile in its owner's
+species colour (--sigma N instead draws a density map blurred by N tiles).
 
 Colours show relatedness. Each species is linked to the species of the frame
 before whose genomes share the most bytes with its own (as in the tree of
@@ -132,20 +131,25 @@ class HueWheel:
 # ── Data ────────────────────────────────────────────────────────────────────
 
 def _load_frame(args):
-    """(tick, xs, ys, ids, genomes) of every plant in a checkpoint."""
+    """(tick, xs, ys, ids, genomes, w, h, owner) of every plant in a
+    checkpoint; owner maps each tile to the index of the plant whose cell is
+    on it (-1: empty)."""
     path, = args
     from generate_overview import load_snapshot
     sim, _ = load_snapshot(path)
+    w, h = sim.world().width(), sim.world().height()
+    owner = np.full((h, w), -1, dtype=np.int32)
     xs, ys, ids, gs = [], [], [], []
-    for p in sim.plants():
+    for k, p in enumerate(sim.plants()):
         pos = p.primary_position()
         xs.append(pos.x)
         ys.append(pos.y)
         ids.append(p.id())
         gs.append(np.frombuffer(p.brain().memory()[:GENOME_LEN], dtype=np.uint8))
-    w, h = sim.world().width(), sim.world().height()
+        for c in p.cells():
+            owner[c.position.y, c.position.x] = k
     return (sim.tick(), np.array(xs), np.array(ys), np.array(ids, dtype=np.int64),
-            np.array(gs, dtype=np.uint8).reshape(len(ids), -1), w, h)
+            np.array(gs, dtype=np.uint8).reshape(len(ids), -1), w, h, owner)
 
 
 def _byte_hist(g):
@@ -158,7 +162,7 @@ def _byte_hist(g):
 def label_all(frame, lin):
     """Species of every plant: the lineage's label for the plants it
     clustered, else the species whose genomes share the most bytes with it."""
-    _, _, _, ids, genomes, _, _ = frame
+    ids, genomes = frame[3], frame[4]
     n_sp = int(lin["labels"].max() + 1) if (lin["labels"] >= 0).any() else 0
     known = dict(zip(lin["ids"].tolist(), lin["labels"].tolist()))
     out = np.array([known.get(int(i), -2) for i in ids])
@@ -196,21 +200,28 @@ def _font(size, bold=False):
 
 def render(frame, labels, colors: dict, sizes: dict, hues: dict, scale: int,
            sigma: float, panel_w: int = 300) -> Image.Image:
-    tick, xs, ys, _, _, w, h = frame
+    tick, xs, ys, _, _, w, h, owner = frame
     sp_list = sorted(colors, key=lambda s: -sizes[s])
-    dens = np.zeros((len(sp_list), h, w), dtype=np.float32)
-    for j, s in enumerate(sp_list):
-        m = labels == s
-        np.add.at(dens[j], (ys[m], xs[m]), 1.0)
-        dens[j] = gaussian_filter(dens[j], sigma, mode="constant")
-    total = dens.sum(axis=0)
-    top = dens.argmax(axis=0)
-    ref = np.percentile(total[total > 0], 99) if (total > 0).any() else 1.0
-    bright = np.clip(total / ref, 0, 1) ** 0.6
     pal = np.array([colors[s] for s in sp_list], dtype=np.float32)
-    img = pal[top] * bright[..., None]
-    base = np.array([18, 18, 22], dtype=np.float32)       # the world, faintly
-    img = np.maximum(img, base)
+    base = np.array([18, 18, 22], dtype=np.float32)       # empty ground, faintly
+    if sigma <= 0:
+        # Every plant's cells, sharp: each tile in its owner's species colour
+        rank = {s: j for j, s in enumerate(sp_list)}
+        plant_col = np.array([rank.get(int(l), -1) for l in labels] + [-1])
+        sp_of_tile = plant_col[owner]                       # owner -1 -> the extra -1
+        img = np.where((sp_of_tile >= 0)[..., None], pal[np.maximum(sp_of_tile, 0)], base)
+    else:
+        # Smoothed density of primaries: each tile takes the densest species' colour
+        dens = np.zeros((len(sp_list), h, w), dtype=np.float32)
+        for j, s in enumerate(sp_list):
+            m = labels == s
+            np.add.at(dens[j], (ys[m], xs[m]), 1.0)
+            dens[j] = gaussian_filter(dens[j], sigma, mode="constant")
+        total = dens.sum(axis=0)
+        top = dens.argmax(axis=0)
+        ref = np.percentile(total[total > 0], 99) if (total > 0).any() else 1.0
+        bright = np.clip(total / ref, 0, 1) ** 0.6
+        img = np.maximum(pal[top] * bright[..., None], base)
     world = Image.fromarray(img.astype(np.uint8)).resize((w * scale, h * scale), Image.NEAREST)
 
     H = max(h * scale, 520)
@@ -249,7 +260,9 @@ def main():
     ap.add_argument("--settle", type=int, default=SETTLE,
                     help="frames until an unchanged set of species is evenly spaced")
     ap.add_argument("--scale", type=int, default=2, help="pixels per tile")
-    ap.add_argument("--sigma", type=float, default=2.5, help="density blur, in tiles")
+    ap.add_argument("--sigma", type=float, default=0.0,
+                    help="0 (default): every plant's cells, sharp; >0: a density map of "
+                         "primaries blurred by this many tiles")
     ap.add_argument("--from", dest="start", type=int, default=0)
     ap.add_argument("--until", type=int, default=None)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
@@ -310,8 +323,12 @@ def main():
     out = args.output or os.path.join(run, "analysis", "species_animation")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     ms = int(round(1000 / args.fps))
-    images[0].save(out + ".gif", save_all=True, append_images=images[1:], duration=ms, loop=0,
-                   optimize=False)
+    # Own palette per frame, no dithering (the default RGB->P conversion dithers
+    # flat colours into noise)
+    pal_frames = [im.quantize(colors=256, method=Image.Quantize.MEDIANCUT,
+                              dither=Image.Dither.NONE) for im in images]
+    pal_frames[0].save(out + ".gif", save_all=True, append_images=pal_frames[1:], duration=ms,
+                       loop=0, optimize=False)
     print("wrote", out + ".gif")
     if shutil.which("ffmpeg"):
         frames_dir = out + "_frames"
@@ -321,7 +338,7 @@ def main():
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(args.fps),
                         "-i", os.path.join(frames_dir, "%05d.png"),
                         "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
-                        "-c:v", "libx264", "-crf", "18", out + ".mp4"], check=True)
+                        "-c:v", "libx264", "-tune", "animation", "-crf", "12", out + ".mp4"], check=True)
         shutil.rmtree(frames_dir)
         print("wrote", out + ".mp4")
 
