@@ -1388,11 +1388,14 @@ def species_split_tree(sp_genomes: dict, lineage, snap_tick: int):
     rows = [cp for cp in (lineage or []) if cp["tick"] < snap_tick and cp["sizes"]]
     ticks = [cp["tick"] for cp in rows] + [snap_tick]
     R = len(rows)
-    best = lambda g, gens: int(np.argmax([_mean_shared(g, pg) for pg in gens]))
+    best = lambda g, gens: int(np.argmax(_mean_shared_many(g, gens)))
     parents = [None] + [[best(g, rows[i - 1]["genomes"]) for g in rows[i]["genomes"]]
                         for i in range(1, R)]
     sps = sorted(sp_genomes)
-    shared = {(a, b): _mean_shared(sp_genomes[a], sp_genomes[b]) for a in sps for b in sps}
+    shared = {}
+    for a in sps:
+        for b, v in zip(sps, _mean_shared_many(sp_genomes[a], [sp_genomes[b] for b in sps])):
+            shared[(a, b)] = v
     groups = []
     for sp in sps:
         chain = [None] * R
@@ -2433,6 +2436,21 @@ LINEAGE_SAMPLE = 1200      # plants clustered per checkpoint
 LINEAGE_COMPARE = 80       # plants per species compared across checkpoints
 LINEAGE_MIN_GAP = 400_000  # ticks between the checkpoints drawn (plus the newest)
 LINEAGE_VERSION = 2        # bump to rebuild analysis/lineage/*.npz
+TREE_MAX_ROWS = 40         # checkpoints drawn in the tree of life (first, newest, spread between)
+
+
+def thin_lineage(lineage: list, max_rows: int) -> list:
+    """At most max_rows checkpoints of the lineage: the first, the newest and
+    the ones nearest evenly spaced ticks between them (the tree of life links
+    each drawn row to the row drawn before it)."""
+    if len(lineage) <= max_rows:
+        return lineage
+    ticks = np.array([cp["tick"] for cp in lineage], dtype=np.float64)
+    keep = {0, len(lineage) - 1}
+    for t in np.linspace(ticks[0], ticks[-1], max_rows)[1:-1]:
+        free = [i for i in np.argsort(np.abs(ticks - t)) if i not in keep]
+        keep.add(int(free[0]))
+    return [lineage[i] for i in sorted(keep)]
 
 
 EARLIER_DIR = "sim_backup_earlier"
@@ -2538,7 +2556,7 @@ def _species_bodies(log_dir: str, ids, labels, n_sp: int, plan_threshold: float,
 
 
 def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay_ticks: int,
-                       plan_threshold: float, min_observed: int, workers: int = 3) -> list:
+                       plan_threshold: float, min_observed: int, workers: int | None = None) -> list:
     """Species at spaced checkpoints of a run, for the tree of life:
     [{"tick", "sizes": plants per species, "genomes": [sample per species],
     "bodies": [commonest body plan per species]}].
@@ -2589,6 +2607,8 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
         sys.path.insert(0, _SCRIPT_DIR)
         from tree_of_life import _run_one_sim
         print(f"  replaying {len(missing)} checkpoints for {replay_ticks} ticks each...")
+        # Each replay is one single-threaded simulation: half the cores by default
+        workers = workers or max(1, (os.cpu_count() or 2) // 2)
         with ProcessPoolExecutor(max_workers=max(1, min(workers, len(missing)))) as ex:
             futs = [ex.submit(_run_one_sim, sources[n], _replay_logs(run_dir, n),
                               replay_ticks, 1) for n in missing]
@@ -2652,9 +2672,25 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
     return kept
 
 
+def _mean_shared_many(a: np.ndarray, bs) -> list:
+    """_mean_shared(a, b) for every b in bs, building a's histogram once."""
+    if len(a) == 0:
+        return [float("nan")] * len(bs)
+    L = a.shape[1]
+    pos = np.arange(L, dtype=np.int64)
+    hist = np.bincount((pos * 256 + a.astype(np.int64)).ravel(),
+                       minlength=L * 256).reshape(L, 256)
+    return [int(hist[pos, b].sum()) / (len(a) * len(b)) if len(b) else float("nan")
+            for b in bs]
+
+
 def _mean_shared(a: np.ndarray, b: np.ndarray) -> float:
-    """Mean bytes two groups of genomes share, position by position."""
-    return float((a[:, None, :] == b[None, :, :]).sum(axis=2).mean())
+    """Mean bytes two groups of genomes share, position by position, over all
+    pairs (one of a, one of b). From a per-position histogram of a's bytes:
+    each genome of b matches, at each position, as many of a as hold its byte
+    there. That costs len(b) x positions instead of len(a) x len(b) x
+    positions and gives exactly the pairwise mean (integer sum, one division)."""
+    return _mean_shared_many(a, [b])[0]
 
 
 def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
@@ -2683,7 +2719,7 @@ def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
             prev = lineage[li - 1]
             parents, shared = [], []
             for g in cp["genomes"]:
-                scores = [_mean_shared(g, pg) for pg in prev["genomes"]]
+                scores = _mean_shared_many(g, prev["genomes"])
                 k = int(np.argmax(scores))
                 parents.append(k)
                 shared.append(scores[k])
@@ -3165,12 +3201,14 @@ def main():
                                      args.min_observed)
         if snap_stats:  # only up to the analysed snapshot
             lineage = [cp for cp in lineage if cp["tick"] <= snap_stats["tick"]]
-        tree_img, tree_shared = plot_tree_of_life(lineage, img_dir)
+        tree_rows = thin_lineage(lineage, TREE_MAX_ROWS)
+        tree_img, tree_shared = plot_tree_of_life(tree_rows, img_dir)
         if tree_img:
             chance = GENOME_LEN / 256.0
             md("## Tree of Life")
             md()
-            md(f"Species at {len(lineage)} checkpoints (each clustered like the snapshot above, "
+            md(f"Species at {len(tree_rows)} checkpoints (of the {len(lineage)} analysed, at "
+               f"most {TREE_MAX_ROWS} drawn, spread evenly in time; each clustered like the snapshot above, "
                f"from up to {LINEAGE_SAMPLE:,} of its plants). Each species is drawn as its "
                f"commonest body plan family, found the same way as in Body plans below: the "
                f"checkpoint is replayed for {args.replay_ticks:,} ticks and the plans of the "
@@ -3477,7 +3515,9 @@ def main():
         presence: Counter = Counter()
         for i in idx:
             presence.update(set(extract_opcodes(bytes(pop.genomes[i]))) - {"UNK", "NOP"})
-        common_ops = [(op, c) for op, c in presence.most_common() if c >= size * 0.8]
+        # Ties by name: set order changes between Python runs
+        common_ops = sorted(((op, c) for op, c in presence.items() if c >= size * 0.8),
+                            key=lambda oc: (-oc[1], oc[0]))
         md("#### Common Operations (in >= 80% of genomes)")
         md()
         if common_ops:
