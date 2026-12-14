@@ -86,21 +86,24 @@ RECOMB_NAMES = {
 MAX_OFFSET = 31
 
 
-def offset_pair_address(b0: int, b1: int) -> Optional[int]:
-    """The memory address a dx, dy operand pair reads its offsets from, or
-    None when the two bytes are the offsets themselves (second byte within
-    -64..63 as a signed byte). Matches Brain::read_offset_pair."""
+def offset_pair_source(b0: int, b1: int) -> Optional[str]:
+    """Where a dx, dy operand pair reads its offsets from: None when the two
+    bytes are the offsets themselves (second byte within -64..63 as a signed
+    byte), else "0x0110" (memory), "r5" (a register) or "LAST" (the last
+    register used). Matches Brain::read_offset_pair."""
     v = b1 if b1 < 128 else b1 - 256
     if -64 <= v <= 63:
         return None
-    return (b0 | ((b1 & 0x03) << 8)) % 1024
+    if b1 & 0x40:
+        return f"0x{(b0 | ((b1 & 0x03) << 8)) % 1024:04X}"
+    return "LAST" if b1 & 0x20 else f"r{b0 % NUM_REGISTERS}"
 
 
 def _fmt_offsets(b0: int, b1: int) -> str:
-    """A dx, dy operand pair: "(+1,-1)", or "@[0x0110]" when it is an address."""
-    addr = offset_pair_address(b0, b1)
-    if addr is not None:
-        return f"@[0x{addr:04X}]"
+    """A dx, dy operand pair: "(+1,-1)", or "@[0x0110]" / "@[r5]" / "@[LAST]"."""
+    src = offset_pair_source(b0, b1)
+    if src is not None:
+        return f"@[{src}]"
     return f"({_masked_offset(b0):+d},{_masked_offset(b1):+d})"
 
 

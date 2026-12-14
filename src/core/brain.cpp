@@ -127,11 +127,14 @@ int8_t Brain::read_arg_signed() {
 
 template <bool Trace>
 void Brain::read_offset_pair(int8_t& dx, int8_t& dy) {
-    // Two operand bytes. If the second, as a signed byte, is within -64..63
-    // they are the offsets themselves (dx, dy). Otherwise (half of all byte
-    // values) they are a memory address, the first byte plus the second's two
-    // low bits (0..1023), and dx, dy are the two bytes stored there. Offsets
-    // are clamped to -31..31 either way.
+    // Two operand bytes b0, b1. If b1, signed, is within -64..63 (bits 7 and
+    // 6 equal) they are the offsets themselves (dx, dy). Otherwise (half of
+    // all byte values) dx, dy are two bytes read from where b1 points:
+    //   0x40..0x7F  memory at b0 | (b1 & 3) << 8 (0..1023), then the next byte
+    //   0x80..0x9F  register b0 % 8, then the next register
+    //   0xA0..0xBF  the last register used, then the next register
+    // The first location resolves like any data address (a register access
+    // becomes the last register used). Offsets are clamped to -31..31.
     const uint8_t b0 = read_arg<Trace>();
     const uint8_t b1 = read_arg<Trace>();
     auto clamp = [](uint8_t raw) {
@@ -143,8 +146,14 @@ void Brain::read_offset_pair(int8_t& dx, int8_t& dy) {
         dy = clamp(b1);
         return;
     }
-    const auto a0 = static_cast<uint16_t>((b0 | ((b1 & 0x03) << 8)) % memory_.size());
-    const auto a1 = static_cast<uint16_t>((a0 + 1) % memory_.size());
+    uint16_t a0, a1;
+    if (b1 & 0x40) {
+        a0 = resolve_address(static_cast<uint16_t>(b0 | ((b1 & 0x03) << 8)));
+        a1 = static_cast<uint16_t>((a0 + 1) % memory_.size());
+    } else {
+        a0 = resolve_address(static_cast<uint16_t>((b1 & 0x20) ? 0xC000 : (0x8000 | b0)));
+        a1 = static_cast<uint16_t>((a0 + 1) % NUM_REGISTERS);
+    }
     const uint8_t x = memory_[a0];
     const uint8_t y = memory_[a1];
     if constexpr (Trace) {

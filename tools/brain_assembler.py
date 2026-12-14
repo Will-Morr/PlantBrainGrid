@@ -55,7 +55,7 @@ Assembly format:
     SENSE_SEASON [dest]
 
     ; Plant actions
-    PLACE_CELL type, dx, dy    ; dx, dy may be one @addr operand (offsets read from memory there); type=SmallLeaf|BigLeaf|FiberRoot|TapRoot|Anther|Bark|Thorn|FireStarter|StoreEnergy|StoreWater|StoreNutrients|Haustorium
+    PLACE_CELL type, dx, dy    ; dx, dy may be one @addr / @r3 / @LAST operand (offsets read there and at the next byte or register); type=SmallLeaf|BigLeaf|FiberRoot|TapRoot|Anther|Bark|Thorn|FireStarter|StoreEnergy|StoreWater|StoreNutrients|Haustorium
     ROTATE_CELL dx, dy, rotation    ; NOP (orientation removed; args consumed for compatibility)
     TOGGLE_CELL dx, dy, ON|OFF|1|0
     REMOVE_CELL dx, dy
@@ -384,6 +384,13 @@ class BrainAssembler:
                 if arg.startswith("@"):
                     target = arg[1:]
                     pair_addr = None
+                    reg = target.strip("[]").upper()
+                    if reg == "LAST" or (len(reg) == 2 and reg[0] == "R" and reg[1] in "01234567"):
+                        # @r3: registers r3, r4; @LAST: the last register used and the next
+                        self._emit(0 if reg == "LAST" else int(reg[1]))
+                        pair_dy = 0xA0 if reg == "LAST" else 0x80
+                        pair_fixup = False
+                        continue
                     if target in self.labels:
                         pair_addr = self.labels[target]
                     elif target.startswith("[") or target.startswith("0x") or target.isdigit():
@@ -396,6 +403,7 @@ class BrainAssembler:
                         if not 0 <= pair_addr < 1024:
                             raise AssemblerError(f"Offset address {pair_addr} out of range 0..1023", lineno)
                         self._emit(pair_addr & 0xFF)
+                        pair_dy = 0x40 | (pair_addr >> 8)
                         pair_fixup = False
                 else:
                     self._emit(self._parse_rel(arg))
@@ -403,7 +411,7 @@ class BrainAssembler:
             elif fmt_type == "dy8":
                 if arg == "@@":
                     if not pair_fixup:
-                        self._emit(0x40 | (pair_addr >> 8))
+                        self._emit(pair_dy)
                 else:
                     val = self._parse_int(arg, "dy offset")
                     if not -64 <= val <= 63:

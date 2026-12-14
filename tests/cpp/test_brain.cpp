@@ -889,11 +889,28 @@ TEST_CASE("A dx, dy pair is two offsets or an address holding them", "[brain]") 
     // Second byte within -64..63: immediate offsets, clamped to -31..31
     REQUIRE(place(1, 0xFF) == std::make_pair(1, -1));
     REQUIRE(place(0x3F, 0xC0) == std::make_pair(31, -31));   // 63, -64
-    // Second byte 64..127 or -128..-65: address = first byte + its two low bits
+    // 0x40..0x7F: memory address = first byte + the second's two low bits
     REQUIRE(place(P + 100, 0x40, {{P + 100, 0xFF}, {P + 101, 1}}) == std::make_pair(-1, 1));
-    REQUIRE(place(0x10, 0x81, {{0x110, 2}, {0x111, 0x80}}) == std::make_pair(2, -31));
+    REQUIRE(place(0x10, 0x41, {{0x110, 2}, {0x111, 0x80}}) == std::make_pair(2, -31));
     // The address wraps at the end of memory: 1023, then 0
     REQUIRE(place(0xFF, 0x43, {{1023, 3}, {0, 0}}) == std::make_pair(3, 0));
+    // 0x80..0x9F: register b0 % 8, then the next register (wrapping at 8)
+    REQUIRE(place(13, 0x80, {{5, 2}, {6, 0xFE}}) == std::make_pair(2, -2));
+    REQUIRE(place(7, 0x9C, {{7, 1}, {0, 1}}) == std::make_pair(1, 1));
+}
+
+TEST_CASE("A dx, dy pair can read from the last register used", "[brain]") {
+    // LOAD_IMM [r3], 1 makes r3 the last register; r4 holds dy
+    auto g = program({OP_LOAD_IMM, 0x03, 0x80, 1,
+                      OP_LOAD_IMM, 0x04, 0x00, 0xFF,   // memory byte 4 = register 4
+                      OP_PLACE_CELL, 2, 0x00, 0xA0,
+                      OP_HALT});
+    Plant plant = make_test_plant(g);
+    Rng rng(1);
+    auto acts = plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+    REQUIRE(acts.size() == 1);
+    REQUIRE(acts[0].position.x - 50 == 1);
+    REQUIRE(acts[0].position.y - 50 == -1);
 }
 
 TEST_CASE("A trace records wrapped and RANDOMIZE writes", "[brain][trace]") {
