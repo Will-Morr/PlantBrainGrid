@@ -55,7 +55,7 @@ Assembly format:
     SENSE_SEASON [dest]
 
     ; Plant actions
-    PLACE_CELL type, dx, dy    ; type=SmallLeaf|BigLeaf|FiberRoot|TapRoot|Anther|Bark|Thorn|FireStarter|StoreEnergy|StoreWater|StoreNutrients|Haustorium
+    PLACE_CELL type, dx, dy    ; dx, dy may be one @addr operand (offsets read from memory there); type=SmallLeaf|BigLeaf|FiberRoot|TapRoot|Anther|Bark|Thorn|FireStarter|StoreEnergy|StoreWater|StoreNutrients|Haustorium
     ROTATE_CELL dx, dy, rotation    ; NOP (orientation removed; args consumed for compatibility)
     TOGGLE_CELL dx, dy, ON|OFF|1|0
     REMOVE_CELL dx, dy
@@ -118,22 +118,22 @@ OPCODES = {
     "LOAD_IND": (0x2F, "addr16 addr16"),
     "STORE_IND": (0x30, "addr16 addr16"),
     "RANDOMIZE": (0x31, "addr16 imm8"),
-    "SENSE_WATER": (0x40, "addr16 rel8 rel8"),
-    "SENSE_NUTRIENTS": (0x41, "addr16 rel8 rel8"),
+    "SENSE_WATER": (0x40, "addr16 dx8 dy8"),
+    "SENSE_NUTRIENTS": (0x41, "addr16 dx8 dy8"),
     "SENSE_LIGHT": (0x42, "addr16"),
-    "SENSE_CELL": (0x43, "addr16 rel8 rel8"),
-    "SENSE_FIRE": (0x44, "addr16 rel8 rel8"),
-    "SENSE_OWNED": (0x45, "addr16 rel8 rel8"),
+    "SENSE_CELL": (0x43, "addr16 dx8 dy8"),
+    "SENSE_FIRE": (0x44, "addr16 dx8 dy8"),
+    "SENSE_OWNED": (0x45, "addr16 dx8 dy8"),
     "SENSE_SELF_ENERGY": (0x46, "addr16"),
     "SENSE_SELF_WATER": (0x47, "addr16"),
     "SENSE_SELF_NUTRIENTS": (0x48, "addr16"),
     "SENSE_CELL_COUNT": (0x49, "addr16"),
     "SENSE_AGE": (0x4A, "addr16"),
     "SENSE_SEASON": (0x4B, "addr16"),
-    "PLACE_CELL": (0x60, "ctype rel8 rel8"),
+    "PLACE_CELL": (0x60, "ctype dx8 dy8"),
     "ROTATE_CELL": (0x61, "rel8 rel8 rel8"),
-    "TOGGLE_CELL": (0x62, "rel8 rel8 bool"),
-    "REMOVE_CELL": (0x63, "rel8 rel8"),
+    "TOGGLE_CELL": (0x62, "dx8 dy8 bool"),
+    "REMOVE_CELL": (0x63, "dx8 dy8"),
     "MATE_BY_SIZE":       (0x80, "imm8 imm8"),
     "MATE_BY_AGE":        (0x81, "imm8 imm8"),
     "MATE_BY_ENERGY":     (0x82, "imm8 imm8"),
@@ -243,6 +243,12 @@ class BrainAssembler:
                         f"(offset {rel} out of -128..127 range)"
                     )
                 self.output[offset] = rel & 0xFF
+            elif ref_type == "pair":
+                # A dx, dy pair holding an address (Brain::read_offset_pair)
+                if not 0 <= addr < 1024:
+                    raise AssemblerError(f"Label '{label}' at {addr} out of range 0..1023")
+                self.output[offset] = addr & 0xFF
+                self.output[offset + 1] = 0x40 | (addr >> 8)
 
     def _tokenize(self, line: str) -> List[str]:
         """Split a line into tokens, handling brackets."""
@@ -340,6 +346,12 @@ class BrainAssembler:
             return
 
         fmt_parts = fmt.split()
+        # A dx, dy pair may be given as one "@address" operand: the offsets
+        # are then read from memory at run time (Brain::read_offset_pair).
+        if "dx8" in fmt_parts:
+            i = fmt_parts.index("dx8")
+            if i < len(args) and args[i].strip().strip(",").startswith("@"):
+                args = list(args[:i + 1]) + ["@@"] + list(args[i + 1:])
         if len(fmt_parts) != len(args):
             raise AssemblerError(
                 f"{mnemonic} expects {len(fmt_parts)} arguments, got {len(args)}",
@@ -367,6 +379,37 @@ class BrainAssembler:
                     self._emit(self._parse_rel(str(rel)))
                 else:
                     self._reserve_label_ref(arg, "rel8")
+
+            elif fmt_type == "dx8":
+                if arg.startswith("@"):
+                    target = arg[1:]
+                    pair_addr = None
+                    if target in self.labels:
+                        pair_addr = self.labels[target]
+                    elif target.startswith("[") or target.startswith("0x") or target.isdigit():
+                        pair_addr = self._parse_addr(target)
+                    if pair_addr is None:
+                        self._reserve_label_ref(target, "pair")  # forward label: both bytes
+                        self._emit(0)  # the dy byte, filled in with it
+                        pair_fixup = True
+                    else:
+                        if not 0 <= pair_addr < 1024:
+                            raise AssemblerError(f"Offset address {pair_addr} out of range 0..1023", lineno)
+                        self._emit(pair_addr & 0xFF)
+                        pair_fixup = False
+                else:
+                    self._emit(self._parse_rel(arg))
+
+            elif fmt_type == "dy8":
+                if arg == "@@":
+                    if not pair_fixup:
+                        self._emit(0x40 | (pair_addr >> 8))
+                else:
+                    val = self._parse_int(arg, "dy offset")
+                    if not -64 <= val <= 63:
+                        raise AssemblerError(f"dy {val} out of range -64..63 (larger values "
+                                             f"make the pair an address; use @addr)", lineno)
+                    self._emit(val & 0xFF)
 
             elif fmt_type == "imm8":
                 self._emit(self._parse_int(arg, f"{mnemonic} imm8") & 0xFF)

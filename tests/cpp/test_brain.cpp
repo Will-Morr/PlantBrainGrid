@@ -876,6 +876,26 @@ TEST_CASE("RANDOMIZE wraps past the end of memory", "[brain]") {
     for (const auto& x : w) REQUIRE(plant.brain().memory()[x.addr] == x.new_value);
 }
 
+TEST_CASE("A dx, dy pair is two offsets or an address holding them", "[brain]") {
+    auto place = [](uint8_t b0, uint8_t b1, std::vector<std::pair<int, uint8_t>> mem = {}) {
+        auto g = program({OP_PLACE_CELL, 2, b0, b1, OP_HALT});
+        for (auto [a, v] : mem) g[a] = v;
+        Plant plant = make_test_plant(g);
+        Rng rng(1);
+        auto acts = plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+        REQUIRE(acts.size() == 1);
+        return std::make_pair(acts[0].position.x - 50, acts[0].position.y - 50);
+    };
+    // Second byte within -64..63: immediate offsets, clamped to -31..31
+    REQUIRE(place(1, 0xFF) == std::make_pair(1, -1));
+    REQUIRE(place(0x3F, 0xC0) == std::make_pair(31, -31));   // 63, -64
+    // Second byte 64..127 or -128..-65: address = first byte + its two low bits
+    REQUIRE(place(P + 100, 0x40, {{P + 100, 0xFF}, {P + 101, 1}}) == std::make_pair(-1, 1));
+    REQUIRE(place(0x10, 0x81, {{0x110, 2}, {0x111, 0x80}}) == std::make_pair(2, -31));
+    // The address wraps at the end of memory: 1023, then 0
+    REQUIRE(place(0xFF, 0x43, {{1023, 3}, {0, 0}}) == std::make_pair(3, 0));
+}
+
 TEST_CASE("A trace records wrapped and RANDOMIZE writes", "[brain][trace]") {
     // COPY [0x7000] <- [P]  (wraps to address 0); RANDOMIZE [P+200], 3; HALT
     auto g = program({OP_COPY, 0x00, 0x70, P, 0,

@@ -149,6 +149,11 @@ def _extract_placed_cells(genome: bytes) -> list[tuple[str, int, int]]:
             cell_name = CELL_TYPE_NAMES.get(cell_id, f"Type{cell_id}")
             dx = dx_raw if dx_raw < 128 else dx_raw - 256
             dy = dy_raw if dy_raw < 128 else dy_raw - 256
+            if not -64 <= dy <= 63:
+                # the pair is an address read at run time: unknown statically
+                i += 1 + n_args
+                continue
+            dx, dy = max(-31, min(31, dx)), max(-31, min(31, dy))
             if cell_name not in ("Empty", "Primary"):
                 pos = (dx, dy)
                 if any((dx + ox, dy + oy) in occupied for ox, oy in _ADJ):

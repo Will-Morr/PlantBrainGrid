@@ -126,9 +126,33 @@ int8_t Brain::read_arg_signed() {
 }
 
 template <bool Trace>
-int8_t Brain::read_offset_arg() {
-    int8_t val = static_cast<int8_t>(read_arg<Trace>());
-    return std::clamp(val, static_cast<int8_t>(-31), static_cast<int8_t>(31));
+void Brain::read_offset_pair(int8_t& dx, int8_t& dy) {
+    // Two operand bytes. If the second, as a signed byte, is within -64..63
+    // they are the offsets themselves (dx, dy). Otherwise (half of all byte
+    // values) they are a memory address, the first byte plus the second's two
+    // low bits (0..1023), and dx, dy are the two bytes stored there. Offsets
+    // are clamped to -31..31 either way.
+    const uint8_t b0 = read_arg<Trace>();
+    const uint8_t b1 = read_arg<Trace>();
+    auto clamp = [](uint8_t raw) {
+        return std::clamp(static_cast<int8_t>(raw), static_cast<int8_t>(-31), static_cast<int8_t>(31));
+    };
+    const int8_t v = static_cast<int8_t>(b1);
+    if (v >= -64 && v <= 63) {
+        dx = clamp(b0);
+        dy = clamp(b1);
+        return;
+    }
+    const auto a0 = static_cast<uint16_t>((b0 | ((b1 & 0x03) << 8)) % memory_.size());
+    const auto a1 = static_cast<uint16_t>((a0 + 1) % memory_.size());
+    const uint8_t x = memory_[a0];
+    const uint8_t y = memory_[a1];
+    if constexpr (Trace) {
+        trace_step_->reads.push_back({a0, x});
+        trace_step_->reads.push_back({a1, y});
+    }
+    dx = clamp(x);
+    dy = clamp(y);
 }
 
 template <bool Trace>
@@ -505,8 +529,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         // World Sensing
         case OP_SENSE_WATER: {
             uint16_t dest = read_arg16<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -520,8 +544,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_SENSE_NUTRIENTS: {
             uint16_t dest = read_arg16<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -542,8 +566,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_SENSE_CELL: {
             uint16_t dest = read_arg16<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = static_cast<uint8_t>(CellType::Empty);
@@ -559,8 +583,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_SENSE_FIRE: {
             uint16_t dest = read_arg16<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -573,8 +597,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
 
         case OP_SENSE_OWNED: {
             uint16_t dest = read_arg16<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 
             uint8_t value = 0;
@@ -633,8 +657,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         // Plant Actions
         case OP_PLACE_CELL: {
             uint8_t type_byte = read_arg<Trace>();
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
 
             CellType type = static_cast<CellType>(type_byte % kNumCellTypes);
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
@@ -656,8 +680,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_TOGGLE_CELL: {
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
             uint8_t enabled = read_arg<Trace>();
 
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
@@ -671,8 +695,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_REMOVE_CELL: {
-            int8_t dx = read_offset_arg<Trace>();
-            int8_t dy = read_offset_arg<Trace>();
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
 
             GridCoord pos = plant.primary_position() + GridCoord{dx, dy};
 

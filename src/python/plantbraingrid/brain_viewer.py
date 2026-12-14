@@ -82,8 +82,26 @@ RECOMB_NAMES = {
     0: "RandomMix", 1: "Alternating", 2: "Mother75", 3: "Father75",
 }
 
-# Maximum spatial offset magnitude (matches Brain::read_offset_arg in C++)
+# Maximum spatial offset magnitude (matches Brain::read_offset_pair in C++)
 MAX_OFFSET = 31
+
+
+def offset_pair_address(b0: int, b1: int) -> Optional[int]:
+    """The memory address a dx, dy operand pair reads its offsets from, or
+    None when the two bytes are the offsets themselves (second byte within
+    -64..63 as a signed byte). Matches Brain::read_offset_pair."""
+    v = b1 if b1 < 128 else b1 - 256
+    if -64 <= v <= 63:
+        return None
+    return (b0 | ((b1 & 0x03) << 8)) % 1024
+
+
+def _fmt_offsets(b0: int, b1: int) -> str:
+    """A dx, dy operand pair: "(+1,-1)", or "@[0x0110]" when it is an address."""
+    addr = offset_pair_address(b0, b1)
+    if addr is not None:
+        return f"@[0x{addr:04X}]"
+    return f"({_masked_offset(b0):+d},{_masked_offset(b1):+d})"
 
 
 def _masked_offset(raw: int) -> int:
@@ -202,9 +220,7 @@ def format_instruction(name: str, args: List[int]) -> str:
         return f"RANDOMIZE {_fmt_addr(start)}, {args[2]}"
     if name in ("SENSE_WATER", "SENSE_NUTRIENTS", "SENSE_CELL", "SENSE_FIRE", "SENSE_OWNED"):
         dest = args[0] | (args[1] << 8)
-        dx = _masked_offset(args[2])
-        dy = _masked_offset(args[3])
-        return f"{name} {_fmt_addr(dest)}, ({dx:+d},{dy:+d})"
+        return f"{name} {_fmt_addr(dest)}, {_fmt_offsets(args[2], args[3])}"
     if name in ("SENSE_LIGHT", "SENSE_SELF_ENERGY", "SENSE_SELF_WATER",
                 "SENSE_SELF_NUTRIENTS", "SENSE_CELL_COUNT", "SENSE_AGE",
                 "SENSE_SEASON"):
@@ -212,22 +228,16 @@ def format_instruction(name: str, args: List[int]) -> str:
         return f"{name} {_fmt_addr(dest)}"
     if name == "PLACE_CELL":
         ctype = CELL_TYPE_NAMES.get(args[0] % 14, f"Type{args[0]}")
-        dx = _masked_offset(args[1])
-        dy = _masked_offset(args[2])
-        return f"PLACE_CELL {ctype}, ({dx:+d},{dy:+d})"
+        return f"PLACE_CELL {ctype}, {_fmt_offsets(args[1], args[2])}"
     if name == "ROTATE_CELL":
         dx = _masked_offset(args[0])
         dy = _masked_offset(args[1])
         rot = args[2] if args[2] < 128 else args[2] - 256
         return f"ROTATE_CELL ({dx:+d},{dy:+d}), {rot}"
     if name == "TOGGLE_CELL":
-        dx = _masked_offset(args[0])
-        dy = _masked_offset(args[1])
-        return f"TOGGLE_CELL ({dx:+d},{dy:+d}), {'ON' if args[2] else 'OFF'}"
+        return f"TOGGLE_CELL {_fmt_offsets(args[0], args[1])}, {'ON' if args[2] else 'OFF'}"
     if name == "REMOVE_CELL":
-        dx = _masked_offset(args[0])
-        dy = _masked_offset(args[1])
-        return f"REMOVE_CELL ({dx:+d},{dy:+d})"
+        return f"REMOVE_CELL {_fmt_offsets(args[0], args[1])}"
     if name in ("MATE_BY_SIZE", "MATE_BY_AGE", "MATE_BY_ENERGY", "MATE_BY_WATER",
                 "MATE_BY_NUTRIENTS", "MATE_BY_DISTANCE"):
         return f"{name} max_dist={args[0]}, magnitude={args[1]}"

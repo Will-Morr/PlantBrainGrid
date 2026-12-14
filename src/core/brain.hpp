@@ -210,8 +210,8 @@ private:
     template <bool Trace = false> uint8_t read_arg();
     template <bool Trace = false> uint16_t read_arg16();
     template <bool Trace = false> int8_t read_arg_signed();
-    // Read a spatial offset arg: two's complement byte clamped to -31..+31.
-    template <bool Trace = false> int8_t read_offset_arg();
+    // A dx, dy operand pair: two offsets, or an address holding them.
+    template <bool Trace = false> void read_offset_pair(int8_t& dx, int8_t& dy);
 };
 
 }  // namespace pbg
