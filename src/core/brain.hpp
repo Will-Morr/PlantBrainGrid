@@ -62,7 +62,6 @@ struct ExecutionStep {
     std::vector<MemRead> reads;   // data reads (operand fetches excluded)
     std::vector<MemWrite> writes; // data writes, including unchanged values
     int32_t action = -1;          // index into ExecutionTrace::actions, or -1
-    uint16_t oob = 0;             // out-of-bounds accesses by this step
 };
 
 struct ExecutionTrace {
@@ -72,8 +71,6 @@ struct ExecutionTrace {
     uint16_t end_ip = 0;
     bool halted = false;
     bool hit_instruction_limit = false;
-    bool hit_oob_memory = false;
-    uint32_t oob_count = 0;
 };
 
 // A single weighted criterion for mate selection
@@ -180,12 +177,9 @@ private:
     std::vector<uint16_t> call_stack_;
     MateSearchState mate_search_;
 
-    // Out-of-bounds tracking for current tick
-    uint32_t oob_count_ = 0;
-
     // Bumped on every change to state that execution can observe or that
-    // outlives the tick (memory, register choice, call stack, OOB count, mate
-    // criteria, queued actions, random draws). If execution returns to an
+    // outlives the tick (memory, register choice, call stack, mate criteria,
+    // queued actions, random draws). If execution returns to an
     // instruction with this unchanged since its last visit there, the brain is
     // in a loop that changes nothing, and execute_tick skips ahead.
     uint64_t effects_ = 0;

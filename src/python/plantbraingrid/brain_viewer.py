@@ -392,8 +392,6 @@ class BrainViewer:
                  + (", halted" if trace["halted"] else "")]
         if trace["hit_instruction_limit"]:
             lines.append("  [!] Hit instruction limit")
-        if trace["hit_oob_memory"]:
-            lines.append(f"  [!] OOB memory accesses: {trace['oob_count']}")
 
         for i, step in enumerate(steps[:limit]):
             opcode = step["opcode"] % NUM_OPCODES

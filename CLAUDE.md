@@ -114,7 +114,7 @@ tools/brain_probe.py disasm runs/<run> --plant ID --from 0x40
 ```
 
 A probe reports per-tick execution (instructions, start/end IP, HALT or
-limit, OOB, idle tail), the live code only (execution counts, branch
+limit, idle tail), the live code only (execution counts, branch
 outcomes, values read and written), control flow edges, every memory address
 touched (register / data / CODE = self-modifying, state carried between
 ticks), the net memory diff, and every queued action with its outcome.

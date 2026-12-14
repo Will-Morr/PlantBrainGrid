@@ -252,8 +252,6 @@ py::dict trace_dict(const ExecutionTrace& t) {
     d["end_ip"] = t.end_ip;
     d["halted"] = t.halted;
     d["hit_instruction_limit"] = t.hit_instruction_limit;
-    d["hit_oob_memory"] = t.hit_oob_memory;
-    d["oob_count"] = t.oob_count;
     py::list actions;
     for (const auto& a : t.actions) actions.append(action_dict(a));
     d["actions"] = actions;
@@ -271,7 +269,6 @@ py::dict trace_dict(const ExecutionTrace& t) {
         for (const auto& w : step.writes) writes.append(py::make_tuple(w.addr, w.old_value, w.new_value));
         s["writes"] = writes;
         s["action"] = step.action < 0 ? py::object(py::none()) : py::object(py::int_(step.action));
-        s["oob"] = step.oob;
         steps.append(s);
     }
     d["steps"] = steps;
@@ -428,7 +425,6 @@ PYBIND11_MODULE(_plantbraingrid, m) {
         .def_readwrite("brain_size", &Config::brain_size)
         .def_readwrite("vision_radius", &Config::vision_radius)
         .def_readwrite("max_instructions_per_tick", &Config::max_instructions_per_tick)
-        .def_readwrite("oob_memory_penalty", &Config::oob_memory_penalty)
         .def_readwrite("instruction_limit_penalty", &Config::instruction_limit_penalty)
         .def_readwrite("mutation_rate", &Config::mutation_rate)
         .def_readwrite("mutation_block_min_size", &Config::mutation_block_min_size)
@@ -609,7 +605,7 @@ PYBIND11_MODULE(_plantbraingrid, m) {
             return trace_dict(*trace);
         }, "Dict describing the last execute_tick while tracing was enabled "
            "(steps with args, reads, writes, next_ip and queued action; "
-           "start_ip, end_ip, halted, actions, limit and OOB flags), or None")
+           "start_ip, end_ip, halted, actions, limit flags), or None")
         .def("last_skipped_instructions", &Brain::last_skipped_instructions)
         .def("last_register", &Brain::last_register)
         .def("enable_coverage", &Brain::enable_coverage, py::arg("enable") = true,

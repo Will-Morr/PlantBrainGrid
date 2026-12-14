@@ -175,12 +175,12 @@ action lists. After all brains complete:
 
 See [Tick pipeline and threading](#tick-pipeline-and-threading) for how every phase runs in parallel.
 
-**Loop skipping:** if execution returns to an instruction with nothing changed since its last visit there (memory, register choice, call stack, out-of-bounds count, mate criteria, queued actions, random draws), the brain is in a loop that can only repeat until the instruction limit. Whole repetitions are skipped and the remainder runs normally, so the end state and penalty are exactly those of running to the limit. Disabled while tracing.
+**Loop skipping:** if execution returns to an instruction with nothing changed since its last visit there (memory, register choice, call stack, mate criteria, queued actions, random draws), the brain is in a loop that can only repeat until the instruction limit. Whole repetitions are skipped and the remainder runs normally, so the end state and penalty are exactly those of running to the limit. Disabled while tracing.
 
 **Tracing** (`Brain::enable_tracing`) records every step: operand bytes, data reads and writes (after register resolution, with old and new values), the next IP and any queued action. The interpreter is compiled twice (`template <bool Trace>`), so tracing costs nothing when off and never changes results. `tools/brain_probe.py` builds reports on it. Separately, `Brain::enable_coverage` counts code fetches per address.
 
 **Error Handling (Non-Fatal):**
-- **Out-of-bounds memory access**: costs `oob_memory_penalty` energy; reads return 0, writes are dropped
+- **Memory addresses** never fall outside memory: below 0x8000 they wrap modulo the brain's size
 - **Instruction limit reached**: costs `instruction_limit_penalty` energy
 - Brain errors never kill a plant
 

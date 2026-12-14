@@ -28,7 +28,7 @@ Brain::Brain(size_t size)
 
 uint8_t Brain::read(uint16_t addr) const {
     if (addr >= memory_.size()) {
-        return 0;  // OOB reads return 0
+        return 0;  // raw reads past memory return 0
     }
     return memory_[addr];
 }
@@ -37,19 +37,23 @@ void Brain::write(uint16_t addr, uint8_t value) {
     if (addr < memory_.size()) {
         memory_[addr] = value;
     }
-    // OOB writes are silently ignored
+    // raw writes past memory are ignored
 }
 
 void Brain::randomize_range(uint16_t start, uint16_t length, Rng& rng) {
     ++effects_;  // consumes random draws
     uint64_t bits = 0;
-    for (uint16_t i = 0; i < length && (start + i) < memory_.size(); ++i) {
+    // The start resolves like any data address (registers included); the
+    // bytes then run on through memory, wrapping at the end.
+    const size_t base = resolve_address(start);
+    for (uint16_t i = 0; i < length; ++i) {
         if (i % 8 == 0) bits = rng();
         const auto value = static_cast<uint8_t>(bits >> (8 * (i % 8)));
+        const auto addr = static_cast<uint16_t>((base + i) % memory_.size());
         if (trace_step_) {
-            trace_step_->writes.push_back({static_cast<uint16_t>(start + i), memory_[start + i], value});
+            trace_step_->writes.push_back({addr, memory_[addr], value});
         }
-        memory_[start + i] = value;
+        memory_[addr] = value;
     }
 }
 
@@ -59,8 +63,8 @@ uint16_t Brain::resolve_address(uint16_t addr) {
 
     if (!(addr & MSB_MASK)) {
         // MSB not set — a memory address, wrapped to the brain's size so every
-        // address reaches a real byte (0x0400..0x7FFF used to be out of bounds)
-        return memory_.empty() ? addr : static_cast<uint16_t>(addr % memory_.size());
+        // address reaches a real byte
+        return static_cast<uint16_t>(addr % memory_.size());
     }
 
     if (!(addr & SECOND_BIT_MASK)) {
@@ -173,11 +177,9 @@ uint32_t Brain::run_instructions(Plant& plant, const World& world, Rng& rng,
 
         const size_t actions_before = actions.size();
         const size_t criteria_before = mate_search_.criteria.size();
-        const uint32_t oob_before = oob_count_;
         const bool more = execute_instruction<Trace>(plant, world, rng, actions);
         if constexpr (Trace) {
             trace_step_->next_ip = ip_;
-            trace_step_->oob = static_cast<uint16_t>(oob_count_ - oob_before);
             if (actions.size() != actions_before) {
                 trace_step_->action = static_cast<int32_t>(actions_before);
             }
@@ -186,8 +188,7 @@ uint32_t Brain::run_instructions(Plant& plant, const World& world, Rng& rng,
         if (!more) {
             break;
         }
-        if (actions.size() != actions_before || mate_search_.criteria.size() != criteria_before ||
-            oob_count_ != oob_before) {
+        if (actions.size() != actions_before || mate_search_.criteria.size() != criteria_before) {
             ++effects_;
         }
         ++instruction_count;
@@ -206,7 +207,6 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
 
     call_stack_.clear();
     halted_ = false;
-    oob_count_ = 0;
 
     if (trace_enabled_) {
         last_trace_ = ExecutionTrace{};
@@ -232,15 +232,6 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
         }
     }
 
-    if (oob_count_ > 0) {
-        plant.resources().energy -= cfg.oob_memory_penalty * oob_count_;
-        plant.resources().clamp_non_negative();
-        if (trace_enabled_ && last_trace_) {
-            last_trace_->hit_oob_memory = true;
-            last_trace_->oob_count = oob_count_;
-        }
-    }
-
     return actions;
 }
 
@@ -261,28 +252,18 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         trace_step_ = &last_trace_->steps.back();
     }
 
-    // Helper to check memory bounds and track OOB
-    // Resolves register addressing before access.
+    // Data access. resolve_address maps every address to a byte of memory
+    // (a register, or a memory address modulo the brain's size).
     auto safe_read = [this](uint16_t addr) -> uint8_t {
         addr = resolve_address(addr);
-        const uint8_t value = addr < memory_.size() ? memory_[addr] : 0;
+        const uint8_t value = memory_[addr];
         if constexpr (Trace) trace_step_->reads.push_back({addr, value});
-        if (addr >= memory_.size()) {
-            ++oob_count_;
-            return 0;
-        }
         return value;
     };
 
     auto safe_write = [this](uint16_t addr, uint8_t val) {
         addr = resolve_address(addr);
-        if constexpr (Trace) {
-            trace_step_->writes.push_back({addr, addr < memory_.size() ? memory_[addr] : uint8_t{0}, val});
-        }
-        if (addr >= memory_.size()) {
-            ++oob_count_;
-            return;
-        }
+        if constexpr (Trace) trace_step_->writes.push_back({addr, memory_[addr], val});
         if (memory_[addr] != val) {
             memory_[addr] = val;
             ++effects_;

@@ -10,8 +10,7 @@ Produces:
   <output>/reproduction_events.parquet every seed launch (mother, father, genome hash)
   <output>/genomes.parquet             genome bytes captured at birth per plant
 
-Brain detail columns (instructions_executed, hit_instruction_limit, hit_oob_memory,
-oob_count) are added to plant_ticks only when --trace is passed.
+Brain detail columns (instructions_executed, hit_instruction_limit) are added to plant_ticks only when --trace is passed.
 
 Usage:
     python tools/run_logged.py --ticks 5000
@@ -128,8 +127,6 @@ def make_schemas(trace: bool) -> dict[str, pa.Schema]:
         plant_ticks_fields += [
             ("instructions_executed",  pa.int32()),
             ("hit_instruction_limit",  pa.bool_()),
-            ("hit_oob_memory",         pa.bool_()),
-            ("oob_count",              pa.int32()),
         ]
     plant_ticks = pa.schema(plant_ticks_fields)
 
@@ -204,13 +201,9 @@ def _plant_tick_row(tick: int, p, trace_map: dict | None) -> dict:
         if tr:
             row["instructions_executed"]  = len(tr.get("steps", []))
             row["hit_instruction_limit"]  = bool(tr.get("hit_instruction_limit", False))
-            row["hit_oob_memory"]         = bool(tr.get("hit_oob_memory", False))
-            row["oob_count"]              = int(tr.get("oob_count", 0))
         else:
             row["instructions_executed"]  = 0
             row["hit_instruction_limit"]  = False
-            row["hit_oob_memory"]         = False
-            row["oob_count"]              = 0
     return row
 
 

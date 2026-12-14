@@ -4,7 +4,7 @@ Runs a real plant (from a save, or a genome in a small sandbox world) for a
 few ticks with full tracing in the C++ VM, then reports from ground truth
 (no Python re-emulation of the VM):
 
-  * per tick: instructions, start/end IP, halts, limit hits, OOB, actions,
+  * per tick: instructions, start/end IP, halts, limit hits, actions,
     and how many trailing instructions changed nothing (idle spin)
   * live code: only the instructions that ran, with execution counts,
     branch outcomes and the values each one read and wrote
@@ -454,7 +454,6 @@ class ProbeRecorder:
             "instructions": len(steps),
             "halted": trace["halted"],
             "hit_instruction_limit": trace["hit_instruction_limit"],
-            "oob": trace["oob_count"],
             "writes": sum(len(st["writes"]) for st in steps),
             "changed_writes": changed_writes,
             "idle_tail": len(steps) - 1 - last_effect,
@@ -543,7 +542,7 @@ class ProbeRecorder:
 
         mem_rows = []
         for addr in sorted(set(self.w_count) | set(self.r_by)):
-            kind = ("OOB" if addr >= size else "register" if addr < NUM_REGISTERS
+            kind = ("register" if addr < NUM_REGISTERS
                     else "CODE" if addr in self.code_bytes else "data")
             row = {"addr": addr, "name": _addr_name(addr), "kind": kind}
             if addr in self.w_count:
@@ -662,7 +661,7 @@ def format_report(r: dict, full: bool = False) -> str:
                    + ("" if r.get("alive_end", True) else "  (dead)"))
 
     out.append("\n== Per tick ==  (idle = trailing instructions that changed nothing)")
-    out.append(f"{'tick':>8} {'ip start→end':>15} {'instr':>5} {'end':>5} {'oob':>4} "
+    out.append(f"{'tick':>8} {'ip start→end':>15} {'instr':>5} {'end':>5} "
                f"{'chg/wr':>8} {'idle':>5}  {'energy':>8} {'water':>7} {'cells':>5}  actions")
     for t in _cap(ticks, cap, out):
         end = "HALT" if t["halted"] else "LIMIT" if t["hit_instruction_limit"] else "-"
@@ -670,7 +669,7 @@ def format_report(r: dict, full: bool = False) -> str:
         if t["seeds_launched"]:
             acts += f" (seeds launched {t['seeds_launched']})"
         out.append(f"{t['tick']:>8} {t['start_ip']:>#6x}→{t['end_ip']:<#7x} {t['instructions']:>6} "
-                   f"{end:>5} {t['oob']:>4} {t['changed_writes']:>4}/{t['writes']:<4} "
+                   f"{end:>5} {t['changed_writes']:>4}/{t['writes']:<4} "
                    f"{t['idle_tail']:>5}  {t['resources_after'][0]:>8.1f} "
                    f"{t['resources_after'][1]:>7.1f} {t['cells_after']:>5}  {acts}")
 

@@ -860,6 +860,22 @@ TEST_CASE("A trace records each step's operands, data accesses and actions", "[b
     REQUIRE(actions.size() == 1);
 }
 
+TEST_CASE("RANDOMIZE wraps past the end of memory", "[brain]") {
+    // RANDOMIZE [0x03FE], 4: bytes 1022, 1023, then 0 and 1 (registers)
+    auto g = program({OP_RANDOMIZE, 0xFE, 0x03, 4, OP_HALT});
+    Plant plant = make_test_plant(g);
+    plant.brain().enable_tracing(true);
+    Rng rng(1);
+    plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+    const auto& w = plant.brain().last_trace()->steps[0].writes;
+    REQUIRE(w.size() == 4);
+    REQUIRE(w[0].addr == 1022);
+    REQUIRE(w[1].addr == 1023);
+    REQUIRE(w[2].addr == 0);
+    REQUIRE(w[3].addr == 1);
+    for (const auto& x : w) REQUIRE(plant.brain().memory()[x.addr] == x.new_value);
+}
+
 TEST_CASE("A trace records wrapped and RANDOMIZE writes", "[brain][trace]") {
     // COPY [0x7000] <- [P]  (wraps to address 0); RANDOMIZE [P+200], 3; HALT
     auto g = program({OP_COPY, 0x00, 0x70, P, 0,
@@ -871,7 +887,6 @@ TEST_CASE("A trace records wrapped and RANDOMIZE writes", "[brain][trace]") {
     plant.brain().execute_tick(plant, World(100, 100, 7), rng);
 
     const auto& t = plant.brain().last_trace();
-    REQUIRE(t->steps[0].oob == 0);
     REQUIRE(t->steps[0].writes.size() == 1);
     REQUIRE(t->steps[0].writes[0].addr == 0x7000 % 1024);
     const auto& rnd = t->steps[1];
