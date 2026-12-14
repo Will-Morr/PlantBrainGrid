@@ -85,6 +85,11 @@ python tools/generate_overview.py --run ~/PlantBrainGrid/runs/<run>
 tools/brain_probe.py species ~/PlantBrainGrid/runs/<run>
 ```
 
+`tools/species_animation.py runs/<run>` (after an overview) strings the
+checkpoints' species maps into `analysis/species_animation.{gif,mp4}` (5 fps):
+colours follow lineages, forks start at the parent's hue and settle to even
+spacing on an OKLCH wheel over 15 unchanged frames.
+
 Report text describing the rules (e.g. the soil step) comes from the tools'
 commit, not the run's. Representatives from `brain_probe species` are the
 plants closest to the consensus genome, often seedlings or plants about to die;
