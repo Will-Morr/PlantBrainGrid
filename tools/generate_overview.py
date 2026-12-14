@@ -2003,17 +2003,24 @@ def plot_brain_usage_by_species(pop, labels, coverage, min_observed, palette,
         return None
     L = len(rows[ks[0]][0])
     x = np.arange(L)
-    fig, axes = plt.subplots(len(ks), 1, figsize=(14, 1.25 * len(ks) + 1), sharex=True,
+    LOG_FLOOR = 1e-3
+    fig, axes = plt.subplots(len(ks), 1, figsize=(14, 1.5 * len(ks) + 1), sharex=True,
                              squeeze=False)
     for ax, k in zip(axes[:, 0], ks):
         f = np.mean(rows[k], axis=0)
         c = species_color(k, palette)
-        ax.fill_between(x, f, step="mid", color=c, alpha=0.55, lw=0)
-        ax.plot(x, f, drawstyle="steps-mid", color=c, lw=0.8)
+        # Log scale: code run by a few plants of the species stays visible
+        # next to code all of them run. Addresses no plant runs sit on the floor.
+        fl = np.maximum(f, LOG_FLOOR)
+        ax.fill_between(x, LOG_FLOOR, fl, step="mid", color=c, alpha=0.55, lw=0)
+        ax.plot(x, fl, drawstyle="steps-mid", color=c, lw=0.8)
         for a in range(128, L, 128):
             ax.axvline(a, color="w", lw=0.5, ls=":", alpha=0.35)
-        ax.set_ylim(0, 1.05)
-        ax.set_yticks([0, 1])
+        ax.set_yscale("log")
+        ax.set_ylim(LOG_FLOOR, 1.3)
+        ax.set_yticks([1e-3, 1e-2, 1e-1, 1])
+        ax.set_yticklabels(["0.1%", "1%", "10%", "100%"], fontsize=7)
+        ax.minorticks_off()
         ax.set_xlim(0, L - 1)
         ax.set_ylabel(f"S{k + 1}\n{int((labels == k).sum())}", rotation=0, ha="right",
                       va="center", color=c, fontsize=10)
@@ -2024,7 +2031,7 @@ def plot_brain_usage_by_species(pop, labels, coverage, min_observed, palette,
     axes[-1, 0].set_xticks(ticks)
     axes[-1, 0].set_xticklabels([f"0x{t:03X}" for t in ticks], fontsize=8)
     axes[-1, 0].set_xlabel("brain address")
-    fig.suptitle("Share of each species' plants executing each brain address "
+    fig.suptitle("Share of each species' plants executing each brain address, log scale "
                  f"(plants watched {min_observed}+ ticks; right: mean bytes executed)",
                  fontsize=11)
     fig.tight_layout(rect=(0, 0, 0.98, 0.97))
@@ -3280,6 +3287,19 @@ def main():
             md()
             md(f"![Species at a glance]({overview_img})")
             md()
+    coverage = load_coverage(log_dir)
+    by_sp = (plot_brain_usage_by_species(pop, labels, coverage, args.min_observed, palette,
+                                         img_dir) if coverage else None)
+    if by_sp:
+        md("### Brain usage by species")
+        md()
+        md("Which brain addresses each species executes as code during the replay, one "
+           "row per species on a shared address axis: the share of the species' plants "
+           "that ran each byte, on a log scale (0.1% to 100%), so code only a few plants "
+           "run shows next to the code all of them run. Bytes no plant ran sit on the floor.")
+        md()
+        md(f"![Brain usage by species]({by_sp})")
+        md()
     md("### Relatedness")
     md()
     md(f"![Relatedness]({plot_relatedness(pop.genomes, labels, leaf_order, palette, img_dir, cond_d)})")
@@ -3309,7 +3329,6 @@ def main():
                 md()
 
     # ── Brain usage and executed-region relatedness ──────────────────────────
-    coverage = load_coverage(log_dir)
     exec_frac = None
     if coverage:
         exec_frac, n_cov = brain_usage(pop, coverage, args.min_observed)
@@ -3328,15 +3347,10 @@ def main():
         md(f"- Bytes a plant executes: {np.median(per_plant):.0f} median")
         md()
         md(f"![Brain usage]({plot_brain_usage(exec_frac, mask, pop.genomes, img_dir, args.exec_threshold)})")
-        by_sp = plot_brain_usage_by_species(pop, labels, coverage, args.min_observed, palette,
-                                            img_dir)
-        if by_sp:
-            md()
-            md("The same per species, rows aligned on the address axis: which code each "
-               "species runs, and how uniformly its plants run it.")
-            md()
-            md(f"![Brain usage by species]({by_sp})")
         md()
+        if by_sp:
+            md("Per species: see *Brain usage by species* under Species at a glance.")
+            md()
         if L >= 8:
             sub = pop.genomes[:, mask]
             ex_thr = args.exec_species_cut * L
