@@ -642,7 +642,7 @@ cfg.brain_size = 512;
 
 The brain is a 1024-byte memory that doubles as code and data; `src/core/brain.cpp` is the reference. Bytes 0-7 are registers and a new plant starts executing at address 8. Each tick the VM runs from where the last tick stopped until `HALT` or `max_instructions_per_tick` (default 1000) instructions. The opcode is `memory[ip] % 160`; undefined opcodes are no-ops. Operands follow the opcode. When the instruction pointer runs off the end of memory (or a relative jump goes past it) it continues at address 8, never in the registers; only an explicit jump or call to 0-7 executes register bytes.
 
-- **Addresses** (`a16`, little-endian): below 0x8000 a memory address; with bit 15 set and bit 14 clear, register `a % 8`; with bits 15 and 14 set, the last register used. Reads beyond memory return 0 and writes are dropped, each costing `oob_memory_penalty` energy.
+- **Addresses** (`a16`, little-endian): below 0x8000 a memory address, taken modulo the brain's size (1024), so every address reaches a real byte; with bit 15 set and bit 14 clear, register `a % 8`; with bits 15 and 14 set, the last register used. No data access can be out of bounds, so `oob_memory_penalty` is never charged by the VM today (kept for later uses of the out-of-bounds count).
 - **Offsets** (`dx8`, `dy8`): signed bytes clamped to -31..+31, relative to the primary cell.
 - **Resource values** read and written by the brain are bytes: 100 units = 255 (`resource_sense_scale`), capped at 255.
 - Running to the instruction limit costs `instruction_limit_penalty` energy. Brain errors never kill a plant.

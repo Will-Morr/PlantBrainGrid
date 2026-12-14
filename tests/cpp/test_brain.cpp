@@ -59,11 +59,11 @@ TEST_CASE("Brain memory operations", "[brain]") {
         REQUIRE(brain.read(100) == 42);
     }
 
-    SECTION("OOB read returns 0") {
+    SECTION("Raw read past memory returns 0") {
         REQUIRE(brain.read(10000) == 0);
     }
 
-    SECTION("OOB write is ignored") {
+    SECTION("Raw write past memory is ignored") {
         brain.write(10000, 99);
         // No crash, no effect
         REQUIRE(brain.read(10000) == 0);
@@ -753,12 +753,12 @@ TEST_CASE("Loops with effects run in full", "[brain][loops]") {
         require_same(fast, run_brain(g, true, 2, 1));
         REQUIRE(fast.skipped == 0);
     }
-    SECTION("an out-of-bounds read costs a penalty every pass") {
-        auto g = program({OP_COPY, P + 100, 0, 0xFF, 0x3F,  // read address 0x3FFF
+    SECTION("a read past the end of memory wraps and loops are still skipped") {
+        auto g = program({OP_COPY, P + 100, 0, 0xFF, 0x3F,  // 0x3FFF wraps to 1023
                           OP_JUMP, P, 0});
         auto fast = run_brain(g, false, 2, 1);
         require_same(fast, run_brain(g, true, 2, 1));
-        REQUIRE(fast.skipped == 0);
+        REQUIRE(fast.skipped > 0);
     }
     SECTION("queuing an action every pass") {
         auto g = program({OP_PLACE_CELL, 2, 1, 0, OP_JUMP, P, 0});
@@ -860,8 +860,8 @@ TEST_CASE("A trace records each step's operands, data accesses and actions", "[b
     REQUIRE(actions.size() == 1);
 }
 
-TEST_CASE("A trace records out-of-bounds and RANDOMIZE writes", "[brain][trace]") {
-    // COPY [0x7000] <- [P]  (OOB write); RANDOMIZE [P+200], 3; HALT
+TEST_CASE("A trace records wrapped and RANDOMIZE writes", "[brain][trace]") {
+    // COPY [0x7000] <- [P]  (wraps to address 0); RANDOMIZE [P+200], 3; HALT
     auto g = program({OP_COPY, 0x00, 0x70, P, 0,
                       OP_RANDOMIZE, P + 200, 0, 3,
                       OP_HALT});
@@ -871,9 +871,9 @@ TEST_CASE("A trace records out-of-bounds and RANDOMIZE writes", "[brain][trace]"
     plant.brain().execute_tick(plant, World(100, 100, 7), rng);
 
     const auto& t = plant.brain().last_trace();
-    REQUIRE(t->steps[0].oob == 1);
+    REQUIRE(t->steps[0].oob == 0);
     REQUIRE(t->steps[0].writes.size() == 1);
-    REQUIRE(t->steps[0].writes[0].addr == 0x7000);
+    REQUIRE(t->steps[0].writes[0].addr == 0x7000 % 1024);
     const auto& rnd = t->steps[1];
     REQUIRE(rnd.writes.size() == 3);
     for (int i = 0; i < 3; ++i) {

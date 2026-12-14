@@ -249,28 +249,26 @@ TEST_CASE("Resource edge cases", "[parallel][resources]") {
         REQUIRE(p->resources().energy < energy_before - cfg.instruction_limit_penalty + 0.01f);
     }
 
-    SECTION("OOB memory penalty accumulates correctly") {
-        // Brain that reads from OOB address repeatedly
+    SECTION("Data addresses past memory wrap, with no penalty") {
         std::vector<uint8_t> genome(256, 0);
-        // SENSE_WATER at a world position using OOB dest address
-        // Actually use LOAD_IND with an address pointing beyond memory
-        // Simpler: write to addr 0x7FFF (definitely OOB, MSB clear so no register redirect)
         genome[P] = OP_LOAD_IMM;
-        genome[P+1] = 0xFF; genome[P+2] = 0x7F;  // addr 32767 — OOB
+        genome[P+1] = 0xFF; genome[P+2] = 0x7F;  // 0x7FFF wraps to 1023
         genome[P+3] = 42;
         genome[P+4] = OP_HALT;
 
-        const auto& cfg = get_config();
-        Simulation sim(50, 50, 42);
-        Plant* p = sim.add_plant({25, 25}, genome);
-        REQUIRE(p != nullptr);
-        p->resources() = Resources{500.f, 500.f, 100.f};
-        float energy_before = p->resources().energy;
-
-        sim.advance_tick();
-
-        // OOB penalty should have been charged
-        REQUIRE(p->resources().energy < energy_before - cfg.oob_memory_penalty + 0.01f);
+        auto run = [](const std::vector<uint8_t>& g) {
+            Simulation sim(50, 50, 42);
+            Plant* p = sim.add_plant({25, 25}, g);
+            REQUIRE(p != nullptr);
+            p->resources() = Resources{500.f, 500.f, 100.f};
+            sim.advance_tick();
+            return std::make_pair(p->resources().energy, p->brain().memory());
+        };
+        std::vector<uint8_t> idle(256, 0);
+        idle[P] = OP_HALT;
+        auto [energy, mem] = run(genome);
+        REQUIRE(mem[0x7FFF % mem.size()] == 42);
+        REQUIRE(energy == run(idle).first);  // no penalty charged
     }
 }
 

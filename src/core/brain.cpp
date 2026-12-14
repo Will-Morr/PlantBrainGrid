@@ -58,8 +58,9 @@ uint16_t Brain::resolve_address(uint16_t addr) {
     constexpr uint16_t SECOND_BIT_MASK = 0x4000;  // bit 14
 
     if (!(addr & MSB_MASK)) {
-        // MSB not set — treat as normal address
-        return addr;
+        // MSB not set — a memory address, wrapped to the brain's size so every
+        // address reaches a real byte (0x0400..0x7FFF used to be out of bounds)
+        return memory_.empty() ? addr : static_cast<uint16_t>(addr % memory_.size());
     }
 
     if (!(addr & SECOND_BIT_MASK)) {

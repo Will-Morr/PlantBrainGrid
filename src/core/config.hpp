@@ -79,6 +79,8 @@ struct Config {
     uint16_t max_instructions_per_tick = 1000;
 
     // Brain error penalties (non-fatal)
+    // Per out-of-bounds data access. Data addresses wrap modulo the brain's
+    // size, so the VM no longer produces any; kept for future uses.
     float oob_memory_penalty = 0.5f;
     float instruction_limit_penalty = 5.0f;
 

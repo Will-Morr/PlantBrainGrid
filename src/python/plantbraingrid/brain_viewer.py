@@ -139,11 +139,13 @@ def decode_instruction(mem: bytes, ip: int) -> Optional[Tuple[str, List[int], in
 def _fmt_addr(addr: int) -> str:
     """Format a 16-bit address with register notation.
 
-    MSB clear          → normal address  [0x1234]
+    MSB clear          → memory address  [0x0123]; past 1024 it wraps: [0x1234=0x0234]
     MSB set, bit14 clear → register      [r0]-[r7]
     MSB set, bit14 set   → last register [LAST]
     """
     if not (addr & 0x8000):
+        if addr >= 1024:  # wraps modulo the brain size (1024)
+            return f"[0x{addr:04X}=0x{addr % 1024:04X}]"
         return f"[0x{addr:04X}]"
     if not (addr & 0x4000):
         return f"[r{addr % NUM_REGISTERS}]"
