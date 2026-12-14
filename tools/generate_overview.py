@@ -1262,6 +1262,34 @@ def _draw_consensus(ax, cons: dict, min_share=0.2):
 _frame_cells = frame
 
 
+def _draw_consensus_box(ax, cons, x, y, w, h, edge, min_share=0.2):
+    """_draw_consensus into a w x h box centred on (x, y) in ax's data
+    coordinates (y up, cells' dy down), framed in edge; cons None draws the
+    empty frame. Returns the cell names drawn."""
+    from matplotlib.patches import Rectangle
+    shown = {off: v for off, v in (cons or {}).items() if v[1] >= min_share}
+    pts = [(0, 0)] + list(shown)
+    xs_, ys_ = [p[0] for p in pts], [p[1] for p in pts]
+    span = max(max(xs_) - min(xs_), max(ys_) - min(ys_), 2) / 2 + 1   # as frame()
+    cx, cy = (max(xs_) + min(xs_)) / 2, (max(ys_) + min(ys_)) / 2
+    sx, sy = w / (2 * span), h / (2 * span)
+
+    def cell(dx, dy, side, **kw):
+        ax.add_patch(Rectangle((x + (dx - cx - side / 2) * sx, y - (dy - cy + side / 2) * sy),
+                               side * sx, side * sy, zorder=5, **kw))
+
+    ax.add_patch(Rectangle((x - w / 2, y - h / 2), w, h, facecolor="black", edgecolor=edge,
+                           linewidth=2.5, zorder=4))
+    if cons is None:
+        return set()
+    cell(0, 0, 0.9, facecolor=_cell_rgb("Primary"), edgecolor=(0.3, 0.3, 0.3), linewidth=0.5)
+    for (dx, dy), (name, share, held) in shown.items():
+        cell(dx, dy, 0.9 * max(np.sqrt(share), 0.35), facecolor=_cell_rgb(name), linewidth=0.8,
+             edgecolor="white" if held < 0.5 else (0.3, 0.3, 0.3),
+             hatch="///" if held < 0.5 else None)
+    return {name for name, _, _ in shown.values()}
+
+
 def _cell_legend(fig, used, y=-0.02):
     from matplotlib.patches import Patch
     used = set(used) | {"Primary"}
@@ -1389,7 +1417,8 @@ def species_split_tree(sp_genomes: dict, lineage, snap_tick: int):
     ticks = [cp["tick"] for cp in rows] + [snap_tick]
     R = len(rows)
     best = lambda g, gens: int(np.argmax(_mean_shared_many(g, gens)))
-    parents = [None] + [[best(g, rows[i - 1]["genomes"]) for g in rows[i]["genomes"]]
+    parents = [None] + [[int(np.argmax(r)) for r in
+                         _mean_shared_matrix(rows[i]["genomes"], rows[i - 1]["genomes"])]
                         for i in range(1, R)]
     sps = sorted(sp_genomes)
     shared = {}
@@ -2436,21 +2465,7 @@ LINEAGE_SAMPLE = 1200      # plants clustered per checkpoint
 LINEAGE_COMPARE = 80       # plants per species compared across checkpoints
 LINEAGE_MIN_GAP = 400_000  # ticks between the checkpoints drawn (plus the newest)
 LINEAGE_VERSION = 2        # bump to rebuild analysis/lineage/*.npz
-TREE_MAX_ROWS = 40         # checkpoints drawn in the tree of life (first, newest, spread between)
 
-
-def thin_lineage(lineage: list, max_rows: int) -> list:
-    """At most max_rows checkpoints of the lineage: the first, the newest and
-    the ones nearest evenly spaced ticks between them (the tree of life links
-    each drawn row to the row drawn before it)."""
-    if len(lineage) <= max_rows:
-        return lineage
-    ticks = np.array([cp["tick"] for cp in lineage], dtype=np.float64)
-    keep = {0, len(lineage) - 1}
-    for t in np.linspace(ticks[0], ticks[-1], max_rows)[1:-1]:
-        free = [i for i in np.argsort(np.abs(ticks - t)) if i not in keep]
-        keep.add(int(free[0]))
-    return [lineage[i] for i in sorted(keep)]
 
 
 EARLIER_DIR = "sim_backup_earlier"
@@ -2672,14 +2687,37 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
     return kept
 
 
+def _byte_hist(g: np.ndarray) -> np.ndarray:
+    """(positions, 256) count of each byte value at each position of a group."""
+    L = g.shape[1]
+    pos = np.arange(L, dtype=np.int64)
+    return np.bincount((pos * 256 + g.astype(np.int64)).ravel(),
+                       minlength=L * 256).reshape(L, 256)
+
+
+def _mean_shared_matrix(As, Bs) -> np.ndarray:
+    """[i, j] = _mean_shared(As[i], Bs[j]), building each B's histogram once
+    and looking every genome of each A up in it."""
+    out = np.full((len(As), len(Bs)), np.nan)
+    if not len(As) or not len(Bs):
+        return out
+    pos = np.arange(As[0].shape[1], dtype=np.int64)
+    for j, b in enumerate(Bs):
+        if len(b) == 0:
+            continue
+        hb = _byte_hist(b)
+        for i, a in enumerate(As):
+            if len(a):
+                out[i, j] = int(hb[pos, a].sum()) / (len(a) * len(b))
+    return out
+
+
 def _mean_shared_many(a: np.ndarray, bs) -> list:
     """_mean_shared(a, b) for every b in bs, building a's histogram once."""
     if len(a) == 0:
         return [float("nan")] * len(bs)
-    L = a.shape[1]
-    pos = np.arange(L, dtype=np.int64)
-    hist = np.bincount((pos * 256 + a.astype(np.int64)).ravel(),
-                       minlength=L * 256).reshape(L, 256)
+    pos = np.arange(a.shape[1], dtype=np.int64)
+    hist = _byte_hist(a)
     return [int(hist[pos, b].sum()) / (len(a) * len(b)) if len(b) else float("nan")
             for b in bs]
 
@@ -2718,11 +2756,10 @@ def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
         else:
             prev = lineage[li - 1]
             parents, shared = [], []
-            for g in cp["genomes"]:
-                scores = _mean_shared_many(g, prev["genomes"])
+            for scores in _mean_shared_matrix(cp["genomes"], prev["genomes"]):
                 k = int(np.argmax(scores))
                 parents.append(k)
-                shared.append(scores[k])
+                shared.append(float(scores[k]))
             order = sorted(range(n), key=lambda k: (xs_prev[parents[k]], -cp["sizes"][k]))
         xs = [0.0] * n
         for rank, k in enumerate(order):
@@ -2759,25 +2796,25 @@ def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
         ax.text((x0 + x1) / 2, (y0 + y1) / 2, f"{sh:.0f}", fontsize=8, color="#cccccc",
                 ha="center", va="center", zorder=3,
                 bbox=dict(facecolor="black", edgecolor="none", pad=0.8, alpha=0.75))
-    # Body thumbnails: square, a fixed size in inches, centred on the node
+    # Body thumbnails: square, a fixed size in inches, centred on the node,
+    # drawn straight on the main axes (one inset axes per body made the
+    # figure slow to build once a run had hundreds of them)
     side_in = 1.25
-    w, h = side_in / fig_w, side_in / row_h   # in data units of each axis (x spans 1, y rows)
+    # in data units: the axes are fig_w - 1.5 inches wide (x spans 1) and row_h per row
+    w, h = side_in / (fig_w - 1.5), side_in / row_h
     used = set()
     for li, (xs, colors, cp) in enumerate(rows):
         for k, x in enumerate(xs):
             body = cp["bodies"][k] if k < len(cp["bodies"]) else None
-            inset = ax.inset_axes([x - w / 2, li - h / 2, w, h], transform=ax.transData, zorder=5)
             if body and body["cells"]:
                 cons = {(dx, dy): (nm, sh, held) for dx, dy, nm, sh, held in body["cells"]}
-                used |= _draw_consensus(inset, cons)
+                used |= _draw_consensus_box(ax, cons, x, li, w, h, colors[k])
                 note = body.get("note") or f"{body['share'] * 100:.0f}% of {body['tracked']} tracked"
             else:
-                _frame_cells(inset, [(0, 0)])
-                inset.text(0, 0, "no plan", color="#888888", fontsize=7, ha="center", va="center")
+                _draw_consensus_box(ax, None, x, li, w, h, colors[k])
+                ax.text(x, li, "no plan", color="#888888", fontsize=7, ha="center",
+                        va="center", zorder=6)
                 note = "no plants tracked long enough"
-            for sp in inset.spines.values():
-                sp.set_edgecolor(colors[k])
-                sp.set_linewidth(2.5)
             ax.text(x, li + h / 2 + 0.02, f"S{k + 1}: {cp['sizes'][k]:,} plants", fontsize=9,
                     ha="center", va="bottom", color="white", zorder=6)
             ax.text(x, li - h / 2 - 0.02, note, fontsize=7, ha="center", va="top",
@@ -2790,11 +2827,16 @@ def plot_tree_of_life(lineage: list, img_dir: str) -> tuple:
                  "to their closest species in the checkpoint before (numbers: mean bytes shared)")
     for sp in ("top", "right", "bottom"):
         ax.spines[sp].set_visible(False)
-    _cell_legend(fig, used)
-    plt.tight_layout()
-    fig.savefig(os.path.join(img_dir, "tree_of_life.png"), dpi=110, bbox_inches="tight")
+    # Fixed margins in inches: tight_layout and bbox_inches="tight" each
+    # build a raster of the whole (very tall) figure just to measure text
+    left, right, top, bottom = 1.3, 0.2, 0.7, 0.8
+    fig.subplots_adjust(left=left / fig_w, right=1 - right / fig_w,
+                        top=1 - top / fig_h, bottom=bottom / fig_h)
+    _cell_legend(fig, used, y=0.15 / fig_h)
+    # Vector: every checkpoint stays readable at any zoom, however long the run
+    fig.savefig(os.path.join(img_dir, "tree_of_life.svg"))
     plt.close(fig)
-    return "images/tree_of_life.png", shared_all
+    return "images/tree_of_life.svg", shared_all
 
 
 def replay_death_ages(run_dir: str, min_age: int = 100) -> dict:
@@ -3201,14 +3243,12 @@ def main():
                                      args.min_observed)
         if snap_stats:  # only up to the analysed snapshot
             lineage = [cp for cp in lineage if cp["tick"] <= snap_stats["tick"]]
-        tree_rows = thin_lineage(lineage, TREE_MAX_ROWS)
-        tree_img, tree_shared = plot_tree_of_life(tree_rows, img_dir)
+        tree_img, tree_shared = plot_tree_of_life(lineage, img_dir)
         if tree_img:
             chance = GENOME_LEN / 256.0
             md("## Tree of Life")
             md()
-            md(f"Species at {len(tree_rows)} checkpoints (of the {len(lineage)} analysed, at "
-               f"most {TREE_MAX_ROWS} drawn, spread evenly in time; each clustered like the snapshot above, "
+            md(f"Species at {len(lineage)} checkpoints (each clustered like the snapshot above, "
                f"from up to {LINEAGE_SAMPLE:,} of its plants). Each species is drawn as its "
                f"commonest body plan family, found the same way as in Body plans below: the "
                f"checkpoint is replayed for {args.replay_ticks:,} ticks and the plans of the "
