@@ -233,10 +233,8 @@ def format_instruction(name: str, args: List[int]) -> str:
         ctype = CELL_TYPE_NAMES.get(args[0] % 14, f"Type{args[0]}")
         return f"PLACE_CELL {ctype}, {_fmt_offsets(args[1], args[2])}"
     if name == "ROTATE_CELL":
-        dx = _masked_offset(args[0])
-        dy = _masked_offset(args[1])
         rot = args[2] if args[2] < 128 else args[2] - 256
-        return f"ROTATE_CELL ({dx:+d},{dy:+d}), {rot}"
+        return f"ROTATE_CELL {_fmt_offsets(args[0], args[1])}, {rot}"
     if name == "TOGGLE_CELL":
         return f"TOGGLE_CELL {_fmt_offsets(args[0], args[1])}, {'ON' if args[2] else 'OFF'}"
     if name == "REMOVE_CELL":
@@ -249,10 +247,8 @@ def format_instruction(name: str, args: List[int]) -> str:
         return f"MATE_BY_CELL_COUNT max_dist={args[0]}, type={ctype}, target={args[2]}, magnitude={args[3]}"
     if name == "LAUNCH_SEED":
         recomb = RECOMB_NAMES.get(args[0] % 4, f"Recomb{args[0]}")
-        dx = args[5] if args[5] < 128 else args[5] - 256
-        dy = args[6] if args[6] < 128 else args[6] - 256
         return (f"LAUNCH_SEED {recomb}, energy={args[1]}, water={args[2]}, "
-                f"nutrients={args[3]}, power={args[4]}, ({dx:+d},{dy:+d}), "
+                f"nutrients={args[3]}, power={args[4]}, {_fmt_offsets(args[5], args[6])}, "
                 f"placement={'random' if args[7] & 1 else 'exact'}")
 
     return f"{name} {' '.join(str(a) for a in args)}"

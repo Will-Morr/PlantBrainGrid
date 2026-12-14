@@ -681,10 +681,10 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
         }
 
         case OP_ROTATE_CELL: {
-            // Orientation removed — read and discard 3 args (NOP)
-            read_arg_signed<Trace>();
-            read_arg_signed<Trace>();
-            read_arg_signed<Trace>();
+            // Orientation removed: reads its dx, dy pair and rotation, does nothing
+            int8_t dx, dy;
+            read_offset_pair<Trace>(dx, dy);
+            read_arg<Trace>();
             break;
         }
 
@@ -782,8 +782,8 @@ bool Brain::execute_instruction(Plant& plant, const World& world, Rng& rng, std:
             uint8_t water = read_arg<Trace>();
             uint8_t nutrients = read_arg<Trace>();
             uint8_t power = read_arg<Trace>();
-            int8_t dx = read_arg_signed<Trace>();
-            int8_t dy = read_arg_signed<Trace>();
+            int8_t dx, dy;  // a direction; the distance comes from power
+            read_offset_pair<Trace>(dx, dy);
             uint8_t placement = read_arg<Trace>();
 
             QueuedAction action;

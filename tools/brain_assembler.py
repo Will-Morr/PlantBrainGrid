@@ -131,7 +131,7 @@ OPCODES = {
     "SENSE_AGE": (0x4A, "addr16"),
     "SENSE_SEASON": (0x4B, "addr16"),
     "PLACE_CELL": (0x60, "ctype dx8 dy8"),
-    "ROTATE_CELL": (0x61, "rel8 rel8 rel8"),
+    "ROTATE_CELL": (0x61, "dx8 dy8 rel8"),
     "TOGGLE_CELL": (0x62, "dx8 dy8 bool"),
     "REMOVE_CELL": (0x63, "dx8 dy8"),
     "MATE_BY_SIZE":       (0x80, "imm8 imm8"),
@@ -141,7 +141,7 @@ OPCODES = {
     "MATE_BY_NUTRIENTS":  (0x84, "imm8 imm8"),
     "MATE_BY_DISTANCE":   (0x85, "imm8 imm8"),
     "MATE_BY_CELL_COUNT": (0x88, "imm8 ctype imm8 imm8"),
-    "LAUNCH_SEED":        (0x89, "recomb imm8 imm8 imm8 imm8 rel8 rel8 placement"),
+    "LAUNCH_SEED":        (0x89, "recomb imm8 imm8 imm8 imm8 dx8 dy8 placement"),
 }
 
 CELL_TYPES = {

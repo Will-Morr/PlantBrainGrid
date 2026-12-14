@@ -899,6 +899,26 @@ TEST_CASE("A dx, dy pair is two offsets or an address holding them", "[brain]") 
     REQUIRE(place(7, 0x9C, {{7, 1}, {0, 1}}) == std::make_pair(1, 1));
 }
 
+TEST_CASE("LAUNCH_SEED reads its direction as a dx, dy pair", "[brain]") {
+    auto launch = [](uint8_t b0, uint8_t b1) {
+        auto g = program({OP_LOAD_IMM, 0x02, 0x80, 5,      // r2 = 5
+                          OP_LOAD_IMM, 0x03, 0x80, 0xFD,   // r3 = -3
+                          OP_LAUNCH_SEED, 0, 10, 10, 10, 15, b0, b1, 0,
+                          OP_HALT});
+        Plant plant = make_test_plant(g);
+        Rng rng(1);
+        auto acts = plant.brain().execute_tick(plant, World(100, 100, 7), rng);
+        REQUIRE(acts.size() == 1);
+        REQUIRE(acts[0].type == ActionType::LaunchSeed);
+        REQUIRE(acts[0].seed_params.has_value());
+        return std::make_pair(int(acts[0].seed_params->dx), int(acts[0].seed_params->dy));
+    };
+    REQUIRE(launch(0xF8, 0x00) == std::make_pair(-8, 0));    // immediate
+    REQUIRE(launch(100, 0x00) == std::make_pair(31, 0));     // clamped like any offset
+    REQUIRE(launch(2, 0x80) == std::make_pair(5, -3));       // registers r2, r3
+    REQUIRE(launch(0, 0xA0) == std::make_pair(-3, 0));       // last register (r3), then r4
+}
+
 TEST_CASE("A dx, dy pair can read from the last register used", "[brain]") {
     // LOAD_IMM [r3], 1 makes r3 the last register; r4 holds dy
     auto g = program({OP_LOAD_IMM, 0x03, 0x80, 1,
