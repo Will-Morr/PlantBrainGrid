@@ -95,7 +95,7 @@ struct Config {
     // now follows the supply, so that phase is gone; the rate has not been
     // re-tuned since.
     float small_leaf_energy_rate = 1.5f;
-    float big_leaf_energy_rate = 5.0f;
+    float big_leaf_energy_rate = 3.0f;  // owner's decision 2026-12-14, was 5.0
     float primary_water_rate = 0.2f;       // small water draw from primary cell
     float fiber_root_water_rate = 1.2f;
     float fiber_root_nutrient_rate = 2.5f;
@@ -155,7 +155,7 @@ struct Config {
     //                              energy  water  nutrients  energy  water  nutrients
     CellCosts primary_costs         = { 10,  0,   0,   0.1,   0.05, 0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
-    CellCosts big_leaf_costs        = { 15,  0,   0,   0,     0.15, 0.3 };  // build 15 (was 25), water 0.15 (was 0.2)
+    CellCosts big_leaf_costs        = { 20,  0,   0,   0,     0.15, 0.15};  // build 20 (was 15, before that 25), nutrients 0.15 (was 0.3); owner's decision 2026-12-14
     CellCosts fiber_root_costs      = { 8,   0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.2)
     CellCosts tap_root_costs        = { 12,  0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.1)
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0.05, 0   };
