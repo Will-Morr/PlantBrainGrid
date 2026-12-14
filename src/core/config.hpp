@@ -155,7 +155,7 @@ struct Config {
     //                              energy  water  nutrients  energy  water  nutrients
     CellCosts primary_costs         = { 10,  0,   0,   0.1,   0.05, 0   };
     CellCosts small_leaf_costs      = { 10,  0,   0,   0,     0.2,  0   };
-    CellCosts big_leaf_costs        = { 20,  0,   0,   0,     0.15, 0.15};  // build 20 (was 15, before that 25), nutrients 0.15 (was 0.3); owner's decision 2026-12-14
+    CellCosts big_leaf_costs        = { 20,  0,   0,   0,     0.2,  0.2 };  // build 20 (was 15, before that 25), upkeep 0.2 W + 0.2 N (was 0.15 + 0.3): about a 2x SmallLeaf that needs nutrients; owner's decision 2026-12-14
     CellCosts fiber_root_costs      = { 8,   0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.2)
     CellCosts tap_root_costs        = { 12,  0,   0,   0.5,   0.05, 0   };  // energy 0.5 (was 0.1)
     CellCosts anther_costs          = { 10,  0,   0,   0.2,   0.05, 0   };
