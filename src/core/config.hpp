@@ -76,7 +76,7 @@ struct Config {
     // Plants
     uint16_t brain_size = 1024;
     uint8_t vision_radius = 16;
-    uint16_t max_instructions_per_tick = 1000;
+    uint16_t max_instructions_per_tick = 3000;  // owner's decision, was 1000
 
     // Brain error penalties (non-fatal)
     float instruction_limit_penalty = 5.0f;
@@ -197,6 +197,9 @@ struct Config {
     // PLACE_CELL on a tile that already holds one of the plant's own cells
     // renews that cell (its age restarts at 0) for this fraction of the
     // placed type's build cost (owner's decision, was 10% with no renewal).
+    // A rejected PLACE_CELL (not adjacent, blocked by a thorn, occupied by
+    // nothing it may displace, or off the map) pays the same fraction (owner's
+    // decision, was the full build cost).
     float own_cell_replace_cost = 0.3f;
     uint32_t max_plant_age = 2500; // ticks before a plant dies of old age (0 = disabled)
 

@@ -524,7 +524,9 @@ struct GridWrite {
 
 // A change to one plant's own state.
 struct PlantEffect {
-    enum Kind : uint8_t { Charge, Penalty, AddCell, RemoveCell, Kill };
+    // Charge: full build cost. Penalty: own_cell_replace_cost of it and the
+    // plant's cell there is renewed. Rejected: own_cell_replace_cost of it.
+    enum Kind : uint8_t { Charge, Penalty, AddCell, RemoveCell, Kill, Rejected };
     uint32_t plant;
     uint64_t key;        // pos_key of the tile it came from
     Kind kind;
@@ -678,8 +680,8 @@ TickStats Simulation::apply_actions() {
 
             // PlaceCell
             if (!world_.in_bounds(pos)) {
-                // Out-of-bounds placement: charge full cost but don't place
-                out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
+                // Off the map: rejected, charged like a placement on an own cell
+                out.effects.push_back({pi, key, PlantEffect::Rejected, action.cell_type, pos});
                 log_action(out, plant, action, CellActionRecord::OutOfBounds);
                 continue;
             }
@@ -692,34 +694,36 @@ TickStats Simulation::apply_actions() {
                 continue;
             }
 
-            // Charge full cost and attempt placement. Another plant's cell on
-            // the tile is displaced only by a placement that is valid
-            // (adjacent to the placer's body, not blocked by a thorn); a
-            // rejected placement leaves it alone.
+            // A valid placement (adjacent to the placer's body, not blocked by
+            // a thorn) pays the full cost and displaces another plant's cell
+            // on the tile. A rejected one leaves it alone and pays
+            // own_cell_replace_cost of the build cost, like a placement on
+            // an own cell.
             const bool occupied = wc.is_occupied();
+            if (!plant.placement_shape_ok(action.cell_type, pos, world_, occupied)) {
+                out.effects.push_back({pi, key, PlantEffect::Rejected, action.cell_type, pos});
+                log_action(out, plant, action, CellActionRecord::Rejected);
+                continue;
+            }
             out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
-            if (plant.placement_shape_ok(action.cell_type, pos, world_, occupied)) {
-                if (occupied) {
-                    size_t oi = index_of(wc.plant_id);
-                    if (oi < plants_.size() && plants_[oi].is_alive()) {
-                        const Plant& other = plants_[oi];
-                        if (pos == other.primary_position()) {
-                            out.effects.push_back({static_cast<uint32_t>(oi), key, PlantEffect::Kill,
-                                                   CellType::Empty, pos});
-                        } else if (other.find_cell(pos)) {
-                            out.effects.push_back({static_cast<uint32_t>(oi), key,
-                                                   PlantEffect::RemoveCell, CellType::Empty, pos});
-                        }
+            if (occupied) {
+                size_t oi = index_of(wc.plant_id);
+                if (oi < plants_.size() && plants_[oi].is_alive()) {
+                    const Plant& other = plants_[oi];
+                    if (pos == other.primary_position()) {
+                        out.effects.push_back({static_cast<uint32_t>(oi), key, PlantEffect::Kill,
+                                               CellType::Empty, pos});
+                    } else if (other.find_cell(pos)) {
+                        out.effects.push_back({static_cast<uint32_t>(oi), key,
+                                               PlantEffect::RemoveCell, CellType::Empty, pos});
                     }
                 }
-                out.grid.push_back({pos, plant.id(), action.cell_type, occupied});
-                out.effects.push_back({pi, key, PlantEffect::AddCell, action.cell_type, pos});
-                if (action.cell_type == CellType::FireStarter) out.ignitions.push_back(pos);
-                ++out.placed;
-                log_action(out, plant, action, CellActionRecord::Placed);
-            } else {
-                log_action(out, plant, action, CellActionRecord::Rejected);
             }
+            out.grid.push_back({pos, plant.id(), action.cell_type, occupied});
+            out.effects.push_back({pi, key, PlantEffect::AddCell, action.cell_type, pos});
+            if (action.cell_type == CellType::FireStarter) out.ignitions.push_back(pos);
+            ++out.placed;
+            log_action(out, plant, action, CellActionRecord::Placed);
         }
     });
 
@@ -767,13 +771,16 @@ TickStats Simulation::apply_actions() {
                 case PlantEffect::Charge:
                     plant.force_deduct_placement_cost(ef.type);
                     break;
-                case PlantEffect::Penalty: {
+                case PlantEffect::Penalty:
+                case PlantEffect::Rejected: {
                     const CellCosts& cost = get_cell_costs(ef.type);
                     const float f = get_config().own_cell_replace_cost;
                     plant.resources().energy    -= cost.build_energy    * f;
                     plant.resources().water     -= cost.build_water     * f;
                     plant.resources().nutrients -= cost.build_nutrients * f;
-                    if (PlantCell* c = plant.find_cell(ef.pos)) c->age_ticks = 0;
+                    if (ef.kind == PlantEffect::Penalty) {
+                        if (PlantCell* c = plant.find_cell(ef.pos)) c->age_ticks = 0;
+                    }
                     break;
                 }
                 case PlantEffect::AddCell:

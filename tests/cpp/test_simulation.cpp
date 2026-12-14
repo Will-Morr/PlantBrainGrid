@@ -869,6 +869,25 @@ TEST_CASE("Cell overlap prevention", "[simulation]") {
         REQUIRE(sim.find_plant(2) == nullptr);   // adjacent and valid: B is killed
     }
 
+    SECTION("A rejected placement costs own_cell_replace_cost of the build cost") {
+        std::vector<uint8_t> far_genome(1024, 0);
+        far_genome[P] = 0x60; far_genome[P+1] = 0x02;   // PLACE_CELL SmallLeaf
+        far_genome[P+2] = 0x02; far_genome[P+3] = 0x00; // dx=+2: not adjacent
+        far_genome[P+4] = 0x01;
+        auto energy_after = [](const std::vector<uint8_t>& g) {
+            Simulation s(100, 100, 42);
+            s.add_plant({48, 50}, g);
+            s.find_plant(1)->resources().energy = 100.0f;
+            s.find_plant(1)->resources().water  = 100.0f;
+            s.advance_tick();
+            REQUIRE(s.find_plant(1)->cell_count() == 1);
+            return s.find_plant(1)->resources().energy;
+        };
+        const auto& cfg = get_config();
+        const float expected = get_cell_costs(CellType::SmallLeaf).build_energy * cfg.own_cell_replace_cost;
+        REQUIRE(energy_after(idle_genome) - energy_after(far_genome) == Catch::Approx(expected));
+    }
+
     SECTION("Multi-plant conflict: neither cell is placed, both charged") {
         // Both plants try to place at the same empty tile; conflict cancels both.
         // Genome: PLACE_CELL SmallLeaf dx=0 dy=+1 (above primary)

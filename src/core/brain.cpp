@@ -211,6 +211,8 @@ std::vector<QueuedAction> Brain::execute_tick(Plant& plant, const World& world, 
     if (trace_enabled_) {
         last_trace_ = ExecutionTrace{};
         last_trace_->start_ip = ip_;
+    } else {
+        last_trace_.reset();  // a trace from before tracing was switched off
     }
 
     const uint32_t instruction_count = trace_enabled_

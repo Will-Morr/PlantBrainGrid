@@ -384,7 +384,9 @@ done:
 Labels go on their own line. A brain that never HALTs runs to the
 instruction limit every tick and pays a penalty for it, and placing a cell on
 a tile the plant already owns costs 30% of its build cost
-(`own_cell_replace_cost`) and renews that cell: its age restarts at 0.
+(`own_cell_replace_cost`) and renews that cell: its age restarts at 0. A
+rejected placement (not adjacent, next to an enemy thorn, or off the map)
+changes nothing and also costs 30%.
 
 See `examples/` for complete working examples:
 
@@ -640,7 +642,7 @@ cfg.brain_size = 512;
 
 ## Brain VM Instructions
 
-The brain is a 1024-byte memory that doubles as code and data; `src/core/brain.cpp` is the reference. Bytes 0-7 are registers and a new plant starts executing at address 8. Each tick the VM runs from where the last tick stopped until `HALT` or `max_instructions_per_tick` (default 1000) instructions. The opcode is `memory[ip] % 160`; undefined opcodes are no-ops. Operands follow the opcode. When the instruction pointer runs off the end of memory (or a relative jump goes past it) it continues at address 8, never in the registers; only an explicit jump or call to 0-7 executes register bytes.
+The brain is a 1024-byte memory that doubles as code and data; `src/core/brain.cpp` is the reference. Bytes 0-7 are registers and a new plant starts executing at address 8. Each tick the VM runs from where the last tick stopped until `HALT` or `max_instructions_per_tick` (default 3000) instructions. The opcode is `memory[ip] % 160`; undefined opcodes are no-ops. Operands follow the opcode. When the instruction pointer runs off the end of memory (or a relative jump goes past it) it continues at address 8, never in the registers; only an explicit jump or call to 0-7 executes register bytes.
 
 - **Addresses** (`a16`, little-endian): below 0x8000 a memory address, taken modulo the brain's size (1024), so every address reaches a real byte; with bit 15 set and bit 14 clear, register `a % 8`; with bits 15 and 14 set, the last register used.
 - **Offsets** (`dx8`, `dy8`): signed bytes clamped to -31..+31, relative to the primary cell.
