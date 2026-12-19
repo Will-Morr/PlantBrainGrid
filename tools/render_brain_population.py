@@ -57,6 +57,13 @@ def render(capture, comparison):
             f"S{farthest['right']} ({farthest['distance']:.2f})</small></p>"
         )
     retained = capture["retained_steps"] / max(1, capture["executed_steps"])
+    mate_counts = comparison.get("mate_diagnostics", {}).get("instruction_counts", {})
+    expired = sum(count for label, count in mate_counts.items() if label.startswith("expired-"))
+    mate_note = (
+        f"<p><small>{expired:,} mate preference settings expired before a viable launch. "
+        "Their preference settings add no weight to the impact profiles.</small></p>"
+        if expired else ""
+    )
     return f'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -88,6 +95,7 @@ small{{opacity:.82}}
 <small id="pair" role="status"></small></p>
 {extremes}
 <p><small>{capture["zero_vm_ticks"]:,} residents had no observed VM execution. The matrix keeps all eligible profiles; the separate representative view excludes only {comparison.get("severe_residents", 0):,} severe cases. Rare confirmed actions stay visible.</small></p>
+{mate_note}
 </main><script>
 const left = document.querySelector("#left");
 const right = document.querySelector("#right");

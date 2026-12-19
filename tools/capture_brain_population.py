@@ -96,8 +96,15 @@ def read_semantic_trace(path):
         yield tick
 
 
+def native_mate_radius_limits(native):
+    config = native.get_config()
+    if hasattr(config, "max_mate_distance") and hasattr(config, "max_mate_search_radius"):
+        return [config.max_mate_distance, config.max_mate_search_radius]
+    return None
+
+
 def reduce_history(rows, sizes, traces, output, max_examples, *,
-                   verify_counts=True, max_slice_steps=None):
+                   verify_counts=True, max_slice_steps=None, mate_radius_limits=None):
     """Read complete resident histories, independent of how capture batches were written."""
     with gzip.open(output / "examples.ndjson.gz", "wt", encoding="utf-8") as examples:
         for offset, plant_id in enumerate(sorted(rows), 1):
@@ -110,6 +117,9 @@ def reduce_history(rows, sizes, traces, output, max_examples, *,
                     raise ValueError(f"Missing trace for observed plant {plant_id}")
                 continue
             row.pop("slice_skipped", None)
+            row.pop("mate_usage", None)
+            row.pop("mate_examples", None)
+            row.pop("mate_other_effects", None)
             if max_slice_steps and row["steps"] > max_slice_steps:
                 row.update(profile={}, seasons={}, examples=[], retained=0,
                            coverage={"guarded_ticks": row["ticks"]},
@@ -117,8 +127,17 @@ def reduce_history(rows, sizes, traces, output, max_examples, *,
                 continue
             ticks = read_semantic_trace(trace_path)
             row.update(profile=Counter(), seasons={}, outcomes=Counter(), examples=[])
-            result = analyze_trace(ticks, sizes[plant_id], include_sites=True)
+            result = analyze_trace(ticks, sizes[plant_id], include_sites=True,
+                                   mate_radius_limits=mate_radius_limits)
             row["coverage"] = result["coverage"]
+            if "mate_usage" in result:
+                row["mate_usage"] = result["mate_usage"]
+                row["mate_other_effects"] = result["mate_other_effects"]
+                # Preserve one address and observed tick per status for raw trace drilldown.
+                mate_examples = {}
+                for site in result.get("mate_sites", ()):
+                    mate_examples.setdefault(site["status"], site)
+                row["mate_examples"] = mate_examples
             if verify_counts and result["executed"] != row["steps"]:
                 raise ValueError(f"Spooled execution count changed for plant {plant_id}")
             row["steps"] = result["executed"]
@@ -182,6 +201,14 @@ def reslice(args):
             rows[plant_id]["brain_size"] = size
     if not all(sizes.values()):
         raise ValueError("Set --brain-size for captures that don't record the original width")
+    mate_radius_limits = metadata.get("mate_radius_limits")
+    if mate_radius_limits is None:
+        try:
+            import _plantbraingrid as native
+        except ImportError:
+            native = None
+        if native is not None and sha256(Path(native.__file__)) == metadata["native_sha256"]:
+            mate_radius_limits = native_mate_radius_limits(native)
     traces = source / "raw-traces"
     if not traces.is_dir():
         archived = metadata.get("raw_trace_archive") or metadata.get("raw_history_source")
@@ -195,13 +222,14 @@ def reslice(args):
     args.output.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
     reduce_history(rows, sizes, traces, args.output, args.examples,
-                   max_slice_steps=args.max_slice_steps)
+                   max_slice_steps=args.max_slice_steps, mate_radius_limits=mate_radius_limits)
     metadata.update({
         "raw_trace_archive": str(traces.resolve()),
         "retained_steps": sum(row["retained"] for row in rows.values()),
         "slicer_sha256": current_slicer_sha(),
         "slice_revision": SLICE_REVISION,
         "examples_per_resident": args.examples,
+        "mate_radius_limits": mate_radius_limits,
         "observation_format": OBSERVATION_FORMAT,
         "slice_seconds": time.perf_counter() - start,
         "slice_step_limit": args.max_slice_steps,
@@ -222,6 +250,7 @@ def capture(args):
     sim = native.Simulation(1, 1, 0)
     sim.set_thread_count(args.threads)
     sim.load_state(str(args.checkpoint))
+    mate_radius_limits = native_mate_radius_limits(native)
     base = sim.tick()
     assert base == int(args.checkpoint.name), "checkpoint tick mismatch"
     with np.load(args.membership, allow_pickle=False) as cache:
@@ -356,6 +385,7 @@ def capture(args):
         "slice_scope": "complete observed history per resident",
         "observation_format": OBSERVATION_FORMAT,
         "examples_per_resident": args.examples,
+        "mate_radius_limits": mate_radius_limits,
         "outcome_observation": (
             "+".join(sorted(outcome_sources)) if outcome_sources
             else "native-action-results" if args.exact_outcomes else "unobserved"
@@ -379,7 +409,7 @@ def capture(args):
     (output / "observation.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     start = time.perf_counter()
     reduce_history(rows, sizes, traces, output, args.examples,
-                   max_slice_steps=args.max_slice_steps)
+                   max_slice_steps=args.max_slice_steps, mate_radius_limits=mate_radius_limits)
     metadata["retained_steps"] = sum(row["retained"] for row in rows.values())
     metadata["slice_seconds"] = time.perf_counter() - start
     metadata["slice_step_limit"] = args.max_slice_steps

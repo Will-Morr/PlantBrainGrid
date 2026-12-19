@@ -112,3 +112,49 @@ def test_severe_filter_requires_repeated_complete_seasons_or_vm_pathology():
     assert severe_reasons({"ticks": 100, "penalty_ticks": 55}) == [
         "instruction_limit_on_half_or_more_ticks"
     ]
+
+
+def test_mate_expiry_diagnostics_do_not_change_impact_distances():
+    rows = [resident(i, 1, {"work": 3}) for i in range(10)]
+    baseline = summarize(rows)
+    rows[0]["mate_usage"] = {"expired-no-launch": 23}
+    rows[1]["mate_usage"] = {"expired-no-launch": 4, "selected-scoring": 3}
+    rows[2]["mate_usage"] = {}
+    result = summarize(rows)
+    diagnostic = result["groups"][1]["mate_diagnostics"]
+    assert diagnostic["residents_with_diagnostics"] == 3
+    assert diagnostic["instruction_counts"] == {"expired-no-launch": 27, "selected-scoring": 3}
+    assert diagnostic["resident_counts"] == {"expired-no-launch": 2, "selected-scoring": 1}
+    assert result["groups"][1]["assessment"] == baseline["groups"][1]["assessment"]
+    assert result["groups"][1]["mean_profile"] == baseline["groups"][1]["mean_profile"]
+
+
+def test_population_retains_expired_preference_only_in_diagnostics(tmp_path):
+    import gzip
+
+    from tools.capture_brain_population import reduce_history, write_line
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    target = tmp_path / "profiles"
+    target.mkdir()
+    tick = {
+        "tick": 15, "season": 0, "selected_mate_id": 0,
+        "action_list": [{"type": "PlaceCell", "cell_type": 5}],
+        "action_outcomes": ["committed"],
+        "steps": [
+            {"ip": 8, "opcode": 0x81, "args": [32, 1], "next_ip": 11,
+             "criterion": 0, "accesses": [("opcode", 8, 0x81, 0x81)]},
+            {"ip": 11, "opcode": 0x60, "next_ip": 12, "action": 0,
+             "accesses": [("opcode", 11, 0x60, 0x60)]},
+        ],
+    }
+    with gzip.open(raw / "1.ndjson.gz", "wt") as stream:
+        write_line(stream, tick)
+    rows = {1: {"id": 1, "steps": 2, "ticks": 1}}
+    reduce_history(rows, {1: 1024}, raw, target, 1, mate_radius_limits=(32, 64))
+
+    assert rows[1]["profile"] == {"action-committed|0x60|PlaceCell|cell:5": 1}
+    assert rows[1]["mate_usage"] == {"expired-no-launch": 1}
+    assert rows[1]["mate_examples"]["expired-no-launch"]["ip"] == 8
+    assert rows[1]["mate_examples"]["expired-no-launch"]["criterion_zero_impact"] is True

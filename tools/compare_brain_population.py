@@ -38,6 +38,24 @@ def mean_profile(pooled):
     return dict(distribution(pooled).most_common()) if pooled else {}
 
 
+def mate_diagnostics(rows):
+    usage = Counter()
+    carriers = Counter()
+    other_effects = Counter()
+    observed = 0
+    dependencies_observed = 0
+    for row in rows:
+        if "mate_usage" in row:
+            observed += 1
+            usage.update(row["mate_usage"])
+            carriers.update(key for key, count in row["mate_usage"].items() if count)
+            other_effects.update(row.get("mate_other_effects", {}))
+            dependencies_observed += "mate_other_effects" in row
+    return {"residents_with_diagnostics": observed, "instruction_counts": dict(usage),
+            "residents_with_dependency_diagnostics": dependencies_observed,
+            "resident_counts": dict(carriers), "retained_for_other_effects": dict(other_effects)}
+
+
 def summarize(rows, *, complete_season_ticks=None):
     """Match each profile to its named-group peers and retain every resident."""
     groups = defaultdict(list)
@@ -96,6 +114,7 @@ def summarize(rows, *, complete_season_ticks=None):
             "assessment": dict(Counter(row["assessment"] for row in members)),
             "mean_profile": mean_profile(pooled),
             "feature_carriers": dict(key_support.most_common()),
+            "mate_diagnostics": mate_diagnostics(members),
         }
         seasons = defaultdict(list)
         for row in members:
@@ -175,6 +194,7 @@ def summarize(rows, *, complete_season_ticks=None):
                            "severe_distance": SEVERE_DISTANCE, "severe_seasons": SEVERE_SEASONS,
                            "complete_season_ticks": complete_season_ticks},
             "groups": group_reports, "cross_group": cross_group,
+            "mate_diagnostics": mate_diagnostics(rows),
             "global_confirmed_action_carriers": dict(global_confirmed.most_common()),
             "assessment": dict(Counter(row["assessment"] for row in rows)),
             "representative_exclusions": dict(Counter(reason for row in rows
