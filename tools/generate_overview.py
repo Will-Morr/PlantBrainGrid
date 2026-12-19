@@ -2957,7 +2957,10 @@ def read_lineage_rows(run_dir, cache_dir, ticks=None, *, include_bodies=True, th
     kept = (out if full_history else
             [out[i] for i in lineage_display_rows(out, keep_first=False) if out[i]["sizes"]])
     if kept and kept[0]["tick"] > 0:
-        root = founder_node(run_dir, include_body=include_bodies and not full_history)
+        if include_bodies and not full_history:
+            root = founder_node(run_dir)
+        else:
+            root = founder_node(run_dir, include_body=False)
         if root is not None:
             kept.insert(0, root)
     return kept
