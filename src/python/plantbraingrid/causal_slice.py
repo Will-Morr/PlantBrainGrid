@@ -8,10 +8,13 @@ from collections import Counter, defaultdict
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 
 FORMAT = "observed-impact-v1"
+SLICE_REVISION = "observed-effects-v2"  # Bump when retained effects or their interpretation changes.
 SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+DEFAULT_MAX_SLICE_STEPS = 500_000
 _FLOW = {"HALT", "JUMP", "JUMP_REL", "CALL", "RET", "JUMP_IF_ZERO",
          "JUMP_IF_NEQ", "JUMP_GT", "JUMP_EQ", "JUMP_LT"}
 
@@ -65,7 +68,7 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
     addresses = defaultdict(Counter)
     last_write = {}
     last_change = {}
-    read_writes = set()
+    unread_addresses = set()
     executed = Counter()
     memory_links = Counter()
     possible_hereditary = Counter()
@@ -78,18 +81,19 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
 
     def link(edges, parent, edge_type, address, current):
         if parent is not None and parent != current:
-            edges.add((parent, edge_type, address))
+            edge = (parent, edge_type, address)
+            if edge not in edges:
+                edges.append(edge)
 
     def observe_read(address, kind, edges, current):
         addresses[address][kind] += 1
         writer = last_write.get(address)
         if writer is not None:
-            read_writes.add(writer)
+            unread_addresses.discard(address)
             addresses[address][f"{kind}_after_write"] += 1
-            source_index = writer[0]
             # Earlier accesses within one instruction can write then read the same location.
-            if source_index != current:
-                source_tick, _, source_ip, _, _ = nodes[source_index]
+            if writer != current:
+                source_tick, _, source_ip, _, _ = nodes[writer]
                 memory_links[source_ip, ip, kind, address, source_tick != tick] += 1
         address_writer = last_change.get(address)
         link(edges, address_writer, kind, address, current)
@@ -99,6 +103,7 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
         if (previous_tick is not None and tick != previous_tick + 1) or "steps" not in row:
             last_write.clear()
             last_change.clear()
+            unread_addresses.clear()
             last_flow = last_register = None
         previous_tick = tick
         if "steps" not in row:
@@ -121,8 +126,9 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
             name = _name(op)
             current = len(nodes)
             executed[ip] += 1
-            edges = set()
-            why = []
+            edges = []
+            # Most instruction-limit steps share this one immutable root.
+            why = ("instruction-penalty",) if row.get("hit_instruction_limit") else ()
             link(edges, last_flow, "control", None, current)
             if detailed:
                 accesses = st["accesses"]
@@ -139,10 +145,10 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
                 elif kind == "write":
                     count = addresses[address]
                     count["writes"] += 1
-                    old_writer = last_write.get(address)
-                    if old_writer is not None and old_writer not in read_writes:
+                    if address in unread_addresses:
                         count["overwritten_before_read"] += 1
-                    last_write[address] = (current, address, count["writes"])
+                    last_write[address] = current
+                    unread_addresses.add(address)
                     if before != after:
                         count["changed"] += 1
                         last_change[address] = current
@@ -173,42 +179,48 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
             if action_index is not None and action_index >= 0:
                 outcome = outcomes[action_index] if action_index < len(outcomes) else "unknown"
                 if outcome != "no-effect":
-                    why.append(f"action-{outcome}")
+                    why += (f"action-{outcome}",)
             if needs_mate and (st.get("criterion") is not None or name.startswith("MATE_BY_")):
-                why.append("mate-criterion")
-            if row.get("hit_instruction_limit"):
-                why.append("instruction-penalty")
+                why += ("mate-criterion",)
             if name in _FLOW or st["next_ip"] != code_addr(ip + 1 + len(st.get("args", ())), brain_size):
                 last_flow = current
             if why:
-                roots[current] = set(why)
+                roots[current] = why
             nodes.append((tick, ordinal, ip, op, edges))
         offspring = emitted + row.get("seeds_fathered", 0)
         if offspring:
             possible_hereditary.update({address: offspring for address in last_change})
-    for address, writer in last_write.items():
-        if writer not in read_writes:
-            addresses[address]["last_write_unread"] += 1
+    for address in unread_addresses:
+        addresses[address]["last_write_unread"] += 1
 
-    keep = {index: set(reasons) for index, reasons in roots.items()}
+    dependencies = {}
     for i in range(len(nodes) - 1, -1, -1):
-        if i not in keep:
+        if i not in roots and i not in dependencies:
             continue
         for parent, kind, _ in nodes[i][4]:
-            keep.setdefault(parent, set()).add(kind)
+            if kind not in roots.get(parent, ()):
+                paths = dependencies.get(parent)
+                if paths is None:
+                    dependencies[parent] = {kind}
+                else:
+                    paths.add(kind)
     site_stats = defaultdict(lambda: {"roots": Counter(), "dependencies": Counter()})
     sites = []
-    for i, reasons in keep.items():
-        tick, ordinal, ip, op, edges = nodes[i]
+    retained = Counter()
+    for i, (tick, ordinal, ip, op, edges) in enumerate(nodes):
+        reasons = roots.get(i, ())
+        paths = dependencies.get(i, ())
+        if not reasons and not paths:
+            continue
+        retained[ip] += 1
         summary = site_stats[ip]
-        summary["roots"].update(roots.get(i, ()))
-        summary["dependencies"].update(reasons - roots.get(i, set()))
+        summary["roots"].update(reasons)
+        summary["dependencies"].update(paths)
         if include_sites:
             links = [[nodes[parent][0], nodes[parent][1], kind, address]
                      for parent, kind, address in sorted(edges, key=lambda e: (e[0], e[1], str(e[2])))]
             sites.append({"tick": tick, "ordinal": ordinal, "ip": ip, "opcode": op,
-                          "reasons": sorted(reasons), "inputs": links})
-    retained = Counter(nodes[i][2] for i in keep)
+                          "reasons": sorted((*reasons, *paths)), "inputs": links})
     sets = {label: {a for a, n in addresses.items() if any(n[k] for k in kinds)}
             for label, kinds in (("fetched", ("opcode", "operand")),
                                  ("read", ("read",)), ("written", ("writes",)))}
@@ -217,12 +229,45 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
     result = {"format": FORMAT, "overlap": dict(overlap), "coverage": profile, "executed": len(nodes),
               "write_access_edges": [[*key, n] for key, n in sorted(memory_links.items())],
               "possible_hereditary": dict(possible_hereditary),
-              "retained": len(keep), "addresses": dict(addresses),
+              "retained": retained.total(), "addresses": dict(addresses),
               "steps": {ip: {"executed": n, "retained": retained[ip], **site_stats[ip]}
                         for ip, n in sorted(executed.items())}}
     if include_sites:
         result["sites"] = sorted(sites, key=lambda s: (s["tick"], s["ordinal"]))
     return result
+
+
+def analyze_trace_bounded(ticks, brain_size, *, include_sites=False, max_steps=None):
+    """Return a full slice or an explicit raw-only record with an exact step count."""
+    if max_steps is None:
+        max_steps = int(os.environ.get("PBG_MAX_SLICE_STEPS", DEFAULT_MAX_SLICE_STEPS))
+    if max_steps <= 0:
+        raise ValueError("PBG_MAX_SLICE_STEPS must be positive")
+
+    class SliceLimitReached(Exception):
+        pass
+
+    remaining = iter(ticks)
+    executed = 0
+
+    def bounded():
+        nonlocal executed
+        for row in remaining:
+            executed += len(row.get("steps", ()))
+            if executed > max_steps:
+                raise SliceLimitReached
+            yield row
+
+    try:
+        return analyze_trace(bounded(), brain_size, include_sites=include_sites)
+    except SliceLimitReached:
+        pass
+    # The analyzer's graph is released before scanning the remaining tick records.
+    executed += sum(len(row.get("steps", ())) for row in remaining)
+    return {
+        "format": FORMAT, "status": "raw-only-step-limit", "executed": executed,
+        "retained": None, "max_slice_steps": max_steps,
+    }
 
 
 def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", historical_fathers=None):
@@ -247,12 +292,16 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
                 father_counts = historical_fathers.get(plant, {})
                 plant_ticks = (dict(row, seeds_fathered=row.get("seeds_fathered", father_counts.get(row["tick"], 0)))
                                for row in plant_ticks)
-            result = analyze_trace(plant_ticks, brain_sizes[plant])
+            result = analyze_trace_bounded(plant_ticks, brain_sizes[plant])
             (root / f"{stem}_impact.json").write_text(json.dumps(result, separators=(",", ":")) + "\n")
             rows.append((rank, plant, stem, result))
     totals = Counter()
     root_counts = Counter()
+    raw_only = []
     for _, _, _, result in rows:
+        if result["retained"] is None:
+            raw_only.append(result["executed"])
+            continue
         totals.update(result["coverage"])
         totals.update(executed=result["executed"], retained=result["retained"])
         for site in result["steps"].values():
@@ -260,7 +309,11 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     out = [
         "# Observed brain impact", "",
         f"**{len(rows)} plants.** The retained slice includes {totals['retained']:,} of "
-        f"{totals['executed']:,} observed instructions across these lives.",
+        f"{totals['executed']:,} observed instructions across {len(rows) - len(raw_only)} sliced lives.",
+        *([f"{len(raw_only)} plants exceeded the instruction budget and have complete raw traces "
+           f"covering {sum(raw_only):,} additional instructions. These are excluded from slice totals. "
+           "Set `PBG_MAX_SLICE_STEPS` to a higher positive limit when reslicing if memory permits."]
+          if raw_only else []),
         "", "The compact lists emphasize committed behavior. Charged rejects, renewals, contests, "
         "unknown queue outcomes and instruction-limit penalties have separate counts. "
         "HALT and the tick-local RNG sequence are retained only when they feed consequential steps. "
@@ -289,6 +342,11 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     out.extend(["", "| Plant | Retained / observed | Main recorded effect sites | Drilldown |",
                 "|---|---:|---|---|"])
     for rank, plant, stem, result in rows:
+        if result["retained"] is None:
+            out.append(f"| S{rank} {plant} | Raw only / {result['executed']:,} | "
+                       f"Exceeded {result['max_slice_steps']:,} step budget | "
+                       f"[Status]({stem}_impact.json) · [raw ordered trace]({stem}_trace.jsonl.gz) |")
+            continue
         main = ("action-committed", "mate-criterion")
         effect_sites = sorted(((sum(row["roots"].get(kind, 0) for kind in main), ip)
                                for ip, row in result["steps"].items()), reverse=True)
@@ -299,7 +357,9 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     (root / "index.md").write_text("\n".join(out) + "\n")
     summary = {"format": FORMAT, "plants": len(rows), "totals": dict(totals),
                "native_binding": str(native_path), "native_sha256": native_sha256,
-               "slicer_sha256": SOURCE_SHA256,
+               "slicer_sha256": SOURCE_SHA256, "slice_revision": SLICE_REVISION,
                "roots": dict(root_counts), "picks": picks}
+    if raw_only:
+        summary.update(raw_only_plants=len(raw_only), raw_only_executed=sum(raw_only))
     (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

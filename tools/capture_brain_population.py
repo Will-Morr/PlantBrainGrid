@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "python"))
-from plantbraingrid.causal_slice import analyze_trace, exact_trace_outcomes
+from plantbraingrid.causal_slice import DEFAULT_MAX_SLICE_STEPS, SLICE_REVISION, analyze_trace, exact_trace_outcomes
 
 CELL_KIND = {"PlaceCell": 0, "RemoveCell": 1, "ToggleCell": 2}
 REPLAY_FIELDS = ("tick", "plant_count", "seed_count", "cells_placed", "cells_removed",
@@ -96,7 +96,8 @@ def read_semantic_trace(path):
         yield tick
 
 
-def reduce_history(rows, sizes, traces, output, max_examples, *, verify_counts=True):
+def reduce_history(rows, sizes, traces, output, max_examples, *,
+                   verify_counts=True, max_slice_steps=None):
     """Read complete resident histories, independent of how capture batches were written."""
     with gzip.open(output / "examples.ndjson.gz", "wt", encoding="utf-8") as examples:
         for offset, plant_id in enumerate(sorted(rows), 1):
@@ -107,6 +108,12 @@ def reduce_history(rows, sizes, traces, output, max_examples, *, verify_counts=T
             if not trace_path.exists():
                 if row["ticks"]:
                     raise ValueError(f"Missing trace for observed plant {plant_id}")
+                continue
+            row.pop("slice_skipped", None)
+            if max_slice_steps and row["steps"] > max_slice_steps:
+                row.update(profile={}, seasons={}, examples=[], retained=0,
+                           coverage={"guarded_ticks": row["ticks"]},
+                           slice_skipped="step_budget")
                 continue
             ticks = read_semantic_trace(trace_path)
             row.update(profile=Counter(), seasons={}, outcomes=Counter(), examples=[])
@@ -187,14 +194,18 @@ def reslice(args):
         raise ValueError(f"Missing raw trace archive {traces}")
     args.output.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
-    reduce_history(rows, sizes, traces, args.output, args.examples)
+    reduce_history(rows, sizes, traces, args.output, args.examples,
+                   max_slice_steps=args.max_slice_steps)
     metadata.update({
         "raw_trace_archive": str(traces.resolve()),
         "retained_steps": sum(row["retained"] for row in rows.values()),
         "slicer_sha256": current_slicer_sha(),
+        "slice_revision": SLICE_REVISION,
         "examples_per_resident": args.examples,
         "observation_format": OBSERVATION_FORMAT,
         "slice_seconds": time.perf_counter() - start,
+        "slice_step_limit": args.max_slice_steps,
+        "slices_skipped": sum(bool(row.get("slice_skipped")) for row in rows.values()),
     })
     (args.output / "capture.json").write_text(json.dumps(metadata, indent=2) + "\n",
                                             encoding="utf-8")
@@ -353,6 +364,7 @@ def capture(args):
         "replay_seconds": time.perf_counter() - start,
         "slice_format": analyze_trace([], 1)["format"],
         "slicer_sha256": slicer_sha,
+        "slice_revision": SLICE_REVISION,
         "expected_tick_stats_sha256": (sha256(args.expected_tick_stats)
                                        if args.expected_tick_stats else None),
         "exact_state_check": "per-tick archived counters" if expected is not None else None,
@@ -366,9 +378,12 @@ def capture(args):
             write_line(stream, row)
     (output / "observation.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     start = time.perf_counter()
-    reduce_history(rows, sizes, traces, output, args.examples)
+    reduce_history(rows, sizes, traces, output, args.examples,
+                   max_slice_steps=args.max_slice_steps)
     metadata["retained_steps"] = sum(row["retained"] for row in rows.values())
     metadata["slice_seconds"] = time.perf_counter() - start
+    metadata["slice_step_limit"] = args.max_slice_steps
+    metadata["slices_skipped"] = sum(bool(row.get("slice_skipped")) for row in rows.values())
     (output / "capture.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(metadata, indent=2))
 
@@ -382,9 +397,11 @@ def main():
         parser.add_argument("--checkpoint", type=Path,
                             help="Load a matching checkpoint for legacy missing brain sizes")
         parser.add_argument("--examples", type=int, default=4)
+        parser.add_argument("--max-slice-steps", type=int, default=DEFAULT_MAX_SLICE_STEPS,
+                            help="Keep raw but skip graph construction beyond this limit (0 disables)")
         args = parser.parse_args(sys.argv[2:])
-        if args.examples < 0:
-            parser.error("examples cannot be negative")
+        if min(args.examples, args.max_slice_steps) < 0:
+            parser.error("examples and max slice steps cannot be negative")
         reslice(args)
         return
     parser = argparse.ArgumentParser(description=__doc__)
@@ -399,9 +416,11 @@ def main():
                         help="Matching archived replay Parquet for per-tick outcome validation")
     parser.add_argument("--exact-outcomes", action="store_true",
                         help="Require native ordinal outcomes and skip legacy cell action joins")
+    parser.add_argument("--max-slice-steps", type=int, default=DEFAULT_MAX_SLICE_STEPS,
+                        help="Keep raw but skip graph construction beyond this limit (0 disables)")
     args = parser.parse_args()
-    if min(args.ticks, args.threads, args.batch_ticks) < 1 or args.examples < 0:
-        parser.error("positive ticks, threads and batch size required; examples cannot be negative")
+    if min(args.ticks, args.threads, args.batch_ticks) < 1 or min(args.examples, args.max_slice_steps) < 0:
+        parser.error("positive ticks, threads and batch size required; limits cannot be negative")
     capture(args)
 
 
