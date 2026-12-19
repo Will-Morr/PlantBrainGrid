@@ -466,6 +466,149 @@ def resident_impact(run, target, tick, method, checkpoint, engine, run_module):
             "population_impact_status": mode}
 
 
+EXECUTION_LISTING_FORMAT = "species-execution-v2"
+EXECUTION_LISTING_FILES = ("execution.json", "execution.html", "execution-inline.html")
+
+
+def execution_listing_identity(scope, sources):
+    """Bind a listing to the precise archived inputs and presentation code."""
+    names = ("export_species_execution.py", "render_species_execution.py")
+    return {
+        "scope": scope, "format": EXECUTION_LISTING_FORMAT,
+        "minimum_distinct_plants": 2,
+        "inputs": {name: checksum(path) for name, path in sources.items()},
+        "tools": {name: checksum(ROOT / "tools" / name) for name in names},
+        "decoder_sha256": checksum(ROOT / "src/python/plantbraingrid/brain_viewer.py"),
+    }
+
+
+def execution_source_identity(identity):
+    return {**identity, "tools": {name: value for name, value in identity.get("tools", {}).items()
+                                  if name != "render_species_execution.py"}}
+
+
+def validate_execution_listing(dataset, scope):
+    if not matching_metadata(dataset, {"format": EXECUTION_LISTING_FORMAT, "mode": scope}) or (
+            not isinstance(dataset.get("groups"), dict)):
+        raise ValueError("The species execution export has the wrong format or cohort.")
+    for group in dataset["groups"].values():
+        for variant in group["variants"]:
+            members = variant["member_ids"]
+            rows_by_key = {row["key"]: row for row in variant["rows"]}
+            if (len(set(members)) != len(members) or len(members) != variant["carriers"]
+                    or not 2 <= len(members) <= group["residents"]
+                    or not rows_by_key or len(rows_by_key) != len(variant["rows"])):
+                raise ValueError("The species execution export contains an unsupported variant.")
+            for row in variant["rows"]:
+                if not 2 <= row["carriers"] <= len(members) or row["retained"] < row["carriers"]:
+                    raise ValueError("The species execution export contains an unsupported instruction.")
+                for field, endpoint in (("flows", "target_key"), ("inputs", "source_key")):
+                    for edge in row.get(field, []):
+                        peer = rows_by_key.get(edge[endpoint])
+                        if peer is None or not 2 <= edge["carriers"] <= min(
+                                row["carriers"], peer["carriers"]):
+                            raise ValueError("The species execution export contains an unsupported arrow.")
+
+
+def cached_execution_listing(parent, identity):
+    name = "species-execution"
+    cached_data = None
+    for directory in [parent / name, *sorted(parent.glob(f"{name}-regenerated-*"))]:
+        receipt = _json_file(directory / "receipt.json") or {}
+        previous = receipt.get("identity")
+        artifact_hashes = receipt.get("artifacts", {})
+        data = directory / "execution.json"
+        if previous == identity and all(
+                existing_file(directory / filename)
+                and artifact_hashes.get(filename) == checksum(directory / filename)
+                for filename in EXECUTION_LISTING_FILES):
+            return directory, cached_data
+        if (isinstance(previous, dict) and existing_file(data)
+                and execution_source_identity(previous) == execution_source_identity(identity)
+                and artifact_hashes.get(data.name) == checksum(data)):
+            cached_data = cached_data or data
+    return None, cached_data
+
+
+def execution_listing(parent, identity, build):
+    """Reuse a finished listing, or publish its HTML and structured data together."""
+    name = "species-execution"
+    directory, cached_data = cached_execution_listing(parent, identity)
+    if directory:
+        return directory, "reused"
+    with tempfile.TemporaryDirectory(prefix=".species-execution-", dir=parent) as scratch:
+        stage = Path(scratch) / "output"
+        stage.mkdir()
+        data = stage / "execution.json"
+        if cached_data:
+            os.link(cached_data, data)
+        build(data, stage / "execution.html")
+        if not all(existing_file(stage / name) for name in EXECUTION_LISTING_FILES):
+            raise ValueError("The generated species execution listing is incomplete.")
+        receipt = {"identity": identity, "artifacts": {
+            filename: checksum(stage / filename) for filename in EXECUTION_LISTING_FILES}}
+        (stage / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        directory = parent / name
+        if directory.exists():
+            directory = parent / f"{name}-regenerated-{Path(scratch).name.rsplit('-', 1)[-1]}"
+        stage.rename(directory)
+    return directory, "rerendered" if cached_data else "generated"
+
+
+def build_species_execution(parent, scope, sources, export_options, engine, run_module):
+    identity = execution_listing_identity(scope, sources)
+
+    def build(data, html):
+        if not data.exists():
+            run_module(engine, "tools.export_species_execution", [*export_options, "--out", str(data)])
+        validate_execution_listing(_json_file(data), scope)
+        run_module(engine, "tools.render_species_execution", [str(data), str(html)])
+        run_module(engine, "tools.render_species_execution",
+                   [str(data), str(html.with_name("execution-inline.html")), "--preview"])
+        if execution_listing_identity(scope, sources) != identity:
+            raise ValueError("The species execution listing inputs changed during generation.")
+
+    directory, status = execution_listing(parent, identity, build)
+    return str(directory / "execution.html"), str(directory / "execution.json"), status
+
+
+def newborn_execution_inputs(checkpoint, brains, impact, picks):
+    inputs = {"checkpoint": checkpoint, "sampling": brains / "digest.json",
+              "impact": impact / "summary.json"}
+    for rank, group in picks.items():
+        for plant in group:
+            name = f"S{rank}/{plant}_trace.jsonl.gz"
+            inputs[name] = impact / name
+    return inputs
+
+
+def link_execution_listing(index, listing):
+    """Update a single generated navigation link, preserving the text of the review."""
+    marker = "<!-- generated-species-execution -->"
+    label = "[Species execution listing]"
+    relative = os.path.relpath(listing, index.parent)
+    raw = index.read_text()
+    lines = raw.splitlines(keepends=True)
+    link = f"{label}({relative}) {marker}\n"
+    for offset, line in enumerate(lines):
+        if marker in line:
+            if line == link:
+                return
+            lines[offset] = link
+            break
+    else:
+        lines[2:2] = [link, "\n"]
+    with tempfile.NamedTemporaryFile("w", prefix=".execution-index-", dir=index.parent,
+                                     delete=False) as staged:
+        staged.write("".join(lines))
+        temp = Path(staged.name)
+    try:
+        os.chmod(temp, index.stat().st_mode & 0o777)
+        temp.replace(index)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("overview", "brains"))
@@ -525,7 +668,23 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
         if args.mode == "brains":
             brains = reusable(target / "brains", valid_brains, tick, method) or target / "brains"
             result["brain_index"] = str(brains / "index.md")
-            result["impact_index"] = str(brains / "impact" / "index.md")
+            digest = _json_file(brains / "digest.json")
+            current_impact = brains / "impact"
+            if digest and "picks" in digest:
+                current_impact = next((directory for directory in
+                                       [current_impact, *sorted(brains.glob("impact-regenerated-*"))]
+                                       if valid_impact(directory, digest["picks"], brain_binding_hash,
+                                                       expected_revision, step_limit)), current_impact)
+            result["impact_index"] = str(current_impact / "index.md")
+            if digest and "picks" in digest:
+                inputs = newborn_execution_inputs(source, brains, current_impact, digest["picks"])
+                if all(existing_file(path) for path in inputs.values()):
+                    identity = execution_listing_identity("selected-newborns", inputs)
+                    directory, _ = cached_execution_listing(current_impact, identity)
+                    if directory:
+                        result["execution_listing"] = str(directory / "execution-inline.html")
+                        result["execution_listing_full"] = str(directory / "execution.html")
+                        result["execution_listing_status"] = "reused"
             result["brain_binding"] = str(brain_binding)
             result["brain_binding_sha256"] = brain_binding_hash
         print(json.dumps(result, indent=2))
@@ -602,9 +761,32 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
                           impact_summary=str(impact / "summary.json"), impact_status=impact_mode,
                           brain_binding=str(brain_binding),
                           brain_binding_sha256=brain_binding_hash)
+            try:
+                specimen_inputs = newborn_execution_inputs(source, brains, impact, picks)
+                listing, data, listing_status = build_species_execution(
+                    impact, "selected-newborns", specimen_inputs,
+                    ["--brain-review", str(brains), "--impact", str(impact)], brain_binding, run_module)
+                inline = Path(listing).with_name("execution-inline.html")
+                link_execution_listing(impact / "index.md", inline)
+                result.update(execution_listing=str(inline), execution_listing_full=listing,
+                              execution_listing_data=data,
+                              execution_listing_status=listing_status)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                result["execution_listing_error"] = str(error)
+                print(json.dumps(result, indent=2))
+                return 1
             if args.resident_impact:
                 try:
                     result.update(resident_impact(run, target, tick, method, source, brain_binding, run_module))
+                    population = Path(result["population_comparison"]).parent
+                    population_inputs = {"checkpoint": source, "capture": population / "capture.json",
+                                         "profiles": population / "profiles.ndjson.gz"}
+                    listing, data, listing_status = build_species_execution(
+                        population, "opening-residents", population_inputs,
+                        ["--population", str(population)], brain_binding, run_module)
+                    inline = Path(listing).with_name("execution-inline.html")
+                    result.update(resident_execution_listing=str(inline), resident_execution_listing_full=listing,
+                                  resident_execution_listing_data=data, resident_execution_listing_status=listing_status)
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:
                     result["resident_impact_error"] = str(error)
                     print(json.dumps(result, indent=2))

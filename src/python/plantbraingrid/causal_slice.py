@@ -474,7 +474,7 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     summary = {"format": FORMAT, "plants": len(rows), "totals": dict(totals),
                "native_binding": str(native_path), "native_sha256": native_sha256,
                "slicer_sha256": SOURCE_SHA256, "slice_revision": SLICE_REVISION,
-               "slice_step_limit": step_limit,
+               "slice_step_limit": step_limit, "mate_radius_limits": list(limits),
                "roots": dict(root_counts), "mate_usage": dict(mate_usage),
                "mate_other_effects": dict(mate_other), "picks": picks}
     if raw_only:
