@@ -130,12 +130,27 @@ def normalize(document):
 
 def render(document, *, preview=False):
     payload = json.dumps(normalize(document), separators=(",", ":")).replace("<", "\\u003c")
-    return (PAGE.replace("__LISTING_HEIGHT__", "450px" if preview else "min(71vh,730px)")
+    return (PAGE.replace("__LISTING_HEIGHT__", "450px" if preview else "auto")
+            .replace("__STANDALONE_STYLE__", "" if preview else STANDALONE_STYLE)
+            .replace("__HEADING__", "" if preview else "<h1>Species execution</h1>")
             .replace("__PREVIEW__", "true" if preview else "false").replace("__PAYLOAD__", payload))
+
+
+STANDALONE_STYLE = '''
+html,body{height:100%;margin:0}
+body{background:var(--paper);color:var(--ink)}
+main{height:100%;height:100dvh;display:flex;flex-direction:column;padding:10px 12px 12px}
+h1{flex:none;font-size:19px;font-weight:650;margin:0 0 8px}
+main>*:not(#listing){flex:none}
+#listing{flex:1 1 0;min-height:9rem}
+#listing.empty{flex:0 0 auto;min-height:0}
+@media(max-width:530px){main{padding:7px 6px 8px}h1{font-size:16px;margin-bottom:6px}}
+'''
 
 
 PAGE = r'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Species execution</title>
 <style>
 :root{color-scheme:light dark;--paper:#191f27;--pin:#232d38;--ink:#e2ebf5;--muted:#a4b5c7;--line:#41546778;--flow:#62b7e5;--delta:#ffd484;--select:#324b62}
 @media(prefers-color-scheme:light){:root{--paper:#f7fafc;--pin:#edf3f7;--ink:#152b3d;--muted:#4c6479;--line:#52708755;--flow:#126992;--delta:#825800;--select:#d4eaf5}}
@@ -181,7 +196,8 @@ tbody th,tbody td{border-bottom:1px solid color-mix(in srgb,var(--line) 45%,tran
 #flows path.focus{stroke-width:1.7;opacity:1}
 .empty-state{font:13px system-ui,sans-serif;color:var(--muted);padding:8px}
 @media(max-width:530px){col.ip{width:65px}col.variant{width:clamp(150px,calc((100vw - 72px)/2),226px)}.instruction{padding-left:23px}table{font-size:10px}thead th{font-size:11px}}
-</style><main>
+__STANDALONE_STYLE__
+</style><main>__HEADING__
 <div class="controls">
 <label>Species <select id="group"></select></label>
 <label>Columns <select id="columns"></select></label>
@@ -296,7 +312,7 @@ function draw(){
   }
 }
 function scheduleDraw(){if(!frameRequest)frameRequest=requestAnimationFrame(draw);}
-function focus(ip,scroll=true){
+function focus(ip,scroll=true,updateLink=true){
   const row=el('row-'+ip);if(!row)return;
   table.querySelector('tr.active')?.classList.remove('active');table.querySelectorAll('tr.target').forEach(r=>r.classList.remove('target'));
   row.classList.add('active');selected=ip;
@@ -308,7 +324,40 @@ function focus(ip,scroll=true){
     const area=listing.getBoundingClientRect(),rect=row.getBoundingClientRect();
     if(rect.top<head.bottom||rect.bottom>area.bottom)listing.scrollTop+=rect.top-head.bottom-12;
   }
+  if(updateLink)writeLocation(ip);
   scheduleDraw();
+}
+function requestedLocation(){
+ const query=new URLSearchParams(location.search);
+ const hash=location.hash.slice(1);
+ const compact=/^(S\d+)(?::((?:0x)?[0-9a-f]+))?$/i.exec(hash);
+ const hashParams=new URLSearchParams(hash);
+ const fromHash=compact?.[1]??hashParams.get('species');
+ const species=fromHash??query.get('species');
+ const address=fromHash?(compact?.[2]??hashParams.get('ip')):query.get('ip');
+ return {
+   species:species?.toUpperCase(),
+   ip:address&&/^(?:0x)?[0-9a-f]+$/i.test(address)?parseInt(address,16):null
+ };
+}
+function writeLocation(ip=null){
+ if(preview||!group.value)return;
+ const hash='#'+group.value+(ip===null?'':':'+hex(ip));
+ if(hash!==location.hash)history.replaceState(null,'',hash);
+}
+function applyLocation(){
+ const request=preview?{}:requestedLocation();
+ if(groups.has(request.species))group.value=request.species;
+ else if((groups.get(group.value)?.variants.length||0)<2){
+   const available=data.groups.find(g=>g.variants.length>=2)||data.groups.find(g=>g.variants.length);
+   if(available)group.value=available.id;
+ }
+ setColumns();render();
+ if(request.ip!==null&&request.ip!==undefined){
+   el('ip').value=hex(request.ip);
+   if(indexed.has(request.ip))focus(request.ip,true,false);
+   else el('status').textContent=hex(request.ip)+' is not listed for this species.';
+ }
 }
 el('jump').addEventListener('submit',event=>{
   event.preventDefault();
@@ -339,13 +388,10 @@ table.addEventListener('click',event=>{
   if(transfer){focus(Number(transfer.dataset.target));return;}
   const row=event.target.closest('tr[data-ip]');if(row)focus(Number(row.dataset.ip),false);
 });
-group.addEventListener('change',()=>{setColumns();render();});columns.addEventListener('change',render);
+group.addEventListener('change',()=>{setColumns();render();writeLocation();});columns.addEventListener('change',render);
 new ResizeObserver(scheduleDraw).observe(surface);
-if((groups.get(group.value)?.variants.length||0)<2){
- const available=data.groups.find(g=>g.variants.length>=2)||data.groups.find(g=>g.variants.length);
- if(available)group.value=available.id;
-}
-setColumns();render();
+if(!preview)addEventListener('hashchange',applyLocation);
+applyLocation();
 </script></html>'''
 
 
