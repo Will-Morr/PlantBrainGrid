@@ -13,6 +13,12 @@ Use `brains` instead if both skills were requested in this user turn. That singl
 
 Have Sol return the JSON links and quantitative evidence from the output, pinned checkpoint and available replay logs. The parent first displays the local Markdown report and useful figures as clickable T3 file links, then provides its own interpretation automatically. Distinguish the saved snapshot, replay observations and live progress. Leave existing written reports intact and report any concrete verification blocker.
 
+The tree of life uses all available checkpoint observations through the pin, including verified run handoffs, and draws a spaced selection of rows. Links follow inferred ancestry through intervening checkpoints. It hides single-checkpoint offshoots with no inferred child at the next observation. An unsplit continuation, the largest continuation of a group whose children all end together, and the newest checkpoint are protected from pruning. Use `--show-dead-ends` to restore hidden branches and `--all-checkpoints` to draw intervening rows.
+
+```sh
+venv/bin/python tools/tree_of_life.py RUN --history --until TICK --show-dead-ends
+```
+
 For the T3 presentation, include both native death-location heatmaps inline. Use the actual published `overview` path from the helper result, including its regenerated directory when applicable:
 
 ```sh

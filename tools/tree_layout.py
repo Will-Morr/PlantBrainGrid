@@ -6,6 +6,35 @@ import numpy as np
 from scipy.optimize import isotonic_regression
 
 
+TREE_PRUNING_POLICY = "prune-single-checkpoint-dead-ends-v1"
+TREE_FULL_POLICY = "show-all-checkpoints-v1"
+
+
+def single_checkpoint_offshoots(layers, parents, sizes, *, secondary_edges=()):
+    """Find historical leaf siblings using the original adjacent links."""
+    rows = {node: row for row, layer in enumerate(layers) for node in layer}
+    order = {node: index for layer in layers for index, node in enumerate(layer)}
+    children = {}
+    outgoing = set()
+    for child, parent in parents.items():
+        if child in rows and parent in rows and rows[child] == rows[parent] + 1:
+            children.setdefault(parent, []).append(child)
+            outgoing.add(parent)
+    outgoing.update(parent for parent, child in secondary_edges
+                    if child in rows and parent in rows and rows[child] == rows[parent] + 1)
+    hidden = set()
+    for siblings in children.values():
+        if len(siblings) < 2 or rows[siblings[0]] == len(layers) - 1:
+            continue
+        leaves = [child for child in siblings if child not in outgoing]
+        if len(leaves) == len(siblings):
+            # Keep the size-ranked continuation when the entire branch ends.
+            continuation = max(siblings, key=lambda node: (sizes[node], -order[node]))
+            leaves.remove(continuation)
+        hidden.update(leaves)
+    return hidden
+
+
 def checkpoint_x(layers, parents, width, *, vertical_step=1.0):
     """Place nodes in lane units with one parent per node.
 

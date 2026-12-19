@@ -5,13 +5,49 @@ import pytest
 
 pytest.importorskip("scipy")
 
-from tools.tree_layout import checkpoint_routes, checkpoint_x, planar_snapshot_links
+from tools.tree_layout import checkpoint_routes, checkpoint_x, planar_snapshot_links, single_checkpoint_offshoots
 
 
 def _crosses(x, first, second):
     a, b = first
     c, d = second
     return (x[a] - x[c]) * (x[b] - x[d]) < 0
+
+
+def test_pruning_preserves_latest_and_multicheckpoint_extinction():
+    layers = [
+        ["root", "unsplit_root"],
+        ["main", "offshoot", "long", "unlinked", "unsplit_final"],
+        ["main_2", "long_final"],
+        ["latest_a", "latest_b"],
+    ]
+    parents = {
+        "main": "root", "offshoot": "root", "long": "root",
+        "unsplit_final": "unsplit_root", "main_2": "main", "long_final": "long",
+        "latest_a": "main_2", "latest_b": "main_2",
+    }
+    sizes = {node: 20 for layer in layers for node in layer}
+    assert single_checkpoint_offshoots(layers, parents, sizes) == {"offshoot"}
+    assert "offshoot" in layers[1] and parents["offshoot"] == "root"
+
+
+def test_pruning_uses_secondary_edges_before_planar_filtering():
+    layers = [["root"], ["primary", "secondary", "dead"], ["latest"]]
+    parents = {"primary": "root", "secondary": "root", "dead": "root", "latest": "primary"}
+    sizes = {node: 20 for layer in layers for node in layer}
+    assert single_checkpoint_offshoots(layers, parents, sizes) == {"secondary", "dead"}
+    assert single_checkpoint_offshoots(
+        layers, parents, sizes, secondary_edges=[("secondary", "latest")],
+    ) == {"dead"}
+
+
+def test_pruning_keeps_continuation_when_all_siblings_end_at_once():
+    layers = [["root"], ["tiny", "continuation"], ["other_lineage"]]
+    parents = {"tiny": "root", "continuation": "root"}
+    sizes = {"root": 30, "tiny": 3, "continuation": 12, "other_lineage": 50}
+    assert single_checkpoint_offshoots(layers, parents, sizes) == {"tiny"}
+    sizes["tiny"] = sizes["continuation"]
+    assert single_checkpoint_offshoots(layers, dict(reversed(list(parents.items()))), sizes) == {"continuation"}
 
 
 def test_checkpoint_layout_compacts_dead_ends_and_keeps_branches_planar():

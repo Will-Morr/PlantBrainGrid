@@ -43,11 +43,11 @@ import numpy as np
 if __package__:
     from .death_log import death_fields, EXACT, LEGACY
     from .species_colors import lineage_colors
-    from .tree_layout import checkpoint_routes, planar_snapshot_links
+    from .tree_layout import checkpoint_routes, planar_snapshot_links, single_checkpoint_offshoots
 else:
     from death_log import death_fields, EXACT, LEGACY
     from species_colors import lineage_colors
-    from tree_layout import checkpoint_routes, planar_snapshot_links
+    from tree_layout import checkpoint_routes, planar_snapshot_links, single_checkpoint_offshoots
 
 _root = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.join(_root, "src", "python"))
@@ -1130,7 +1130,7 @@ def _generate_genome_heatmaps(output_dir: str, max_plants: int = 400,
     print(f"  {n_ok} genome heatmaps saved to {heatmap_dir}/  ({elapsed:.1f}s)")
 
 
-def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
+def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4, *, show_dead_ends=False):
     """Render the tree of life diagram."""
     links_path = os.path.join(output_dir, "links.json")
     if not os.path.exists(links_path):
@@ -1167,6 +1167,24 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
         layers[snap_idx].append(gid)
         node_rows[gid] = snap_idx
 
+    parents = {}
+    adjacent_edges = []
+    for link in sorted(links, key=lambda edge: (edge["distance"], edge["from_global_id"])):
+        source, target = link["from_global_id"], link["to_global_id"]
+        if source in node_rows and target in node_rows and node_rows[target] == node_rows[source] + 1:
+            parents.setdefault(target, source)
+            adjacent_edges.append((source, target))
+    sizes = {gid: cluster.get("size", 0) for gid, _, cluster, _ in nodes}
+    assignment = lineage_colors(layers, parents, sizes)
+    visible_nodes = nodes
+    if not show_dead_ends:
+        hidden = single_checkpoint_offshoots(layers, parents, sizes, secondary_edges=adjacent_edges)
+        visible_nodes = [node for node in nodes if node[0] not in hidden]
+        layers = [[gid for gid in layer if gid not in hidden] for layer in layers]
+        node_rows = {gid: row for gid, row in node_rows.items() if gid not in hidden}
+        links = [link for link in links
+                 if link["from_global_id"] not in hidden and link["to_global_id"] not in hidden]
+
     max_species_in_row = max(map(len, layers))
     fig_width = max(12, max_species_in_row * 2.5)
     fig_height = max(8, n_snaps * 2.0)
@@ -1184,13 +1202,6 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
     # One uniform card geometry gives every edge a clear corridor and
     # keeps the compact lane positions independent of thumbnail content.
     node_size_inches, node_height_inches = 1.25, 1.52
-    parents = {}
-    for link in sorted(links, key=lambda edge: (edge["distance"], edge["from_global_id"])):
-        source, target = link["from_global_id"], link["to_global_id"]
-        if source in node_rows and target in node_rows and node_rows[target] == node_rows[source] + 1:
-            parents.setdefault(target, source)
-    sizes = {gid: cluster.get("size", 0) for gid, _, cluster, _ in nodes}
-    assignment = lineage_colors(layers, parents, sizes)
 
     y_ticks = list(range(n_snaps))
     y_labels = [f"t={snap.get('start_tick', 0):,}" for snap in all_clusters]
@@ -1205,7 +1216,7 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
     ax_main.set_title("Tree of Life — Species Across Snapshots", fontsize=14, pad=15)
 
     # Add stats legend
-    total_species = len(nodes)
+    total_species = len(visible_nodes)
     total_links = len(drawn_links)
     legend_text = f"{total_species} species  |  {total_links} links  |  {n_snaps} snapshots"
     ax_main.text(0.5, -0.02, legend_text, transform=ax_main.transAxes,
@@ -1234,7 +1245,7 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
                                     alpha=max(0.2, 1.0 - dist / 500.0),
                                     capstyle="butt", zorder=1, gid=f"branch-{parent}-{child}"))
 
-    for gid, snap_idx, cluster, snap in nodes:
+    for gid, snap_idx, cluster, snap in visible_nodes:
         x, y = node_positions[gid]
         color = assignment[gid].matplotlib
         ax_main.add_patch(Rectangle((x - half_w, y - half_h), 2 * half_w, 2 * half_h,
@@ -1262,7 +1273,8 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
 
     img_dir = os.path.join(output_dir, "images")
     os.makedirs(img_dir, exist_ok=True)
-    out_path = os.path.join(img_dir, "tree_of_life.png")
+    filename = "tree_of_life_all_branches.png" if show_dead_ends else "tree_of_life.png"
+    out_path = os.path.join(img_dir, filename)
     fig.savefig(out_path, dpi=dpi, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"  Tree of life saved to {out_path}")
@@ -1491,6 +1503,10 @@ def main():
 
     # Plot params
     parser.add_argument("--dpi", type=int, default=150)
+    parser.add_argument("--show-dead-ends", action="store_true",
+                        help="Draw all inferred species instead of hiding single-checkpoint offshoots")
+    parser.add_argument("--all-checkpoints", action="store_true",
+                        help="With --history, draw every available checkpoint row")
 
     args = parser.parse_args()
 
@@ -1529,16 +1545,23 @@ def main():
             args.seed, args.ticks, .5, 300, workers=args.workers, resolution=args.resolution,
             through_tick=args.until,
             max_plants=args.max_plants if args.max_plants is not None else species_model.MAX_CLUSTERED,
+            full_history=True,
         )
-        output = os.path.abspath(args.output or os.path.join(snapshot_dir, "analysis", "checkpoint_tree"))
+        default = "checkpoint_tree_all_branches" if args.show_dead_ends else "checkpoint_tree"
+        if args.all_checkpoints:
+            default += "_all_checkpoints"
+        output = os.path.abspath(args.output or os.path.join(snapshot_dir, "analysis", default))
         img_dir = os.path.join(output, "images")
         os.makedirs(img_dir, exist_ok=True)
-        image, _ = plot_tree_of_life(history, img_dir)
+        image, _ = plot_tree_of_life(history, img_dir, show_dead_ends=args.show_dead_ends,
+                                     compact=not args.all_checkpoints)
         if not image:
             parser.error("No readable checkpoint history with species")
         print(os.path.join(output, image))
         return
 
+    if args.all_checkpoints:
+        parser.error("--all-checkpoints requires --history")
     output_dir = args.output or (snapshot_dir.rstrip("/") + "_tree")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -1567,7 +1590,7 @@ def main():
 
     if run_all or args.plot:
         print(f"\n=== Stage 4: Plot tree of life ===")
-        stage_plot(output_dir, args.dpi, max_workers=max_workers)
+        stage_plot(output_dir, args.dpi, max_workers=max_workers, show_dead_ends=args.show_dead_ends)
 
     print("\nDone.")
 

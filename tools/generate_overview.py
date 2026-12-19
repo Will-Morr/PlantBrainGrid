@@ -48,13 +48,15 @@ if __package__:
     from .death_log import read_events, ensure_death_details, log_attribution, FORMAT as DEATH_FORMAT
     from .death_locations import DEATH_CAUSES, SHORTFALL_CAUSES, SEEDLING_AGE, death_causes, death_location_data
     from .species_colors import SETTLE, lineage_colors, rank_palette
-    from .tree_layout import checkpoint_routes, checkpoint_x
+    from .tree_layout import (TREE_FULL_POLICY, TREE_PRUNING_POLICY, checkpoint_routes,
+                              checkpoint_x, single_checkpoint_offshoots)
 else:
     from run_history import history_checkpoints, local_checkpoints
     from death_log import read_events, ensure_death_details, log_attribution, FORMAT as DEATH_FORMAT
     from death_locations import DEATH_CAUSES, SHORTFALL_CAUSES, SEEDLING_AGE, death_causes, death_location_data
     from species_colors import SETTLE, lineage_colors, rank_palette
-    from tree_layout import checkpoint_routes, checkpoint_x
+    from tree_layout import (TREE_FULL_POLICY, TREE_PRUNING_POLICY, checkpoint_routes,
+                             checkpoint_x, single_checkpoint_offshoots)
 
 try:
     import pyarrow.parquet as pq
@@ -2780,8 +2782,8 @@ def lineage_cache_directory(run_dir: str, threshold=None, min_size: int = 10, se
 def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay_ticks: int,
                        plan_threshold: float, min_observed: int, workers: int | None = None,
                        *, resolution: str = "fine", through_tick: int | None = None,
-                       max_plants: int = MAX_CLUSTERED) -> list:
-    """Spaced checkpoint groups and their most common logged body families.
+                       max_plants: int = MAX_CLUSTERED, full_history: bool = False) -> list:
+    """Checkpoint groups and their most common body families.
 
     Reuse body replays across grouping methods. Keep labels and derived body
     families in a method-specific cache. If a snapshot was thinned, recluster
@@ -2836,12 +2838,12 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
                     if bool(data["estimated"]):
                         todo.append(name)
             continue
-        if tick in archived or (stable and (last is None or tick - last >= LINEAGE_MIN_GAP
+        if tick in archived or (stable and (full_history or last is None or tick - last >= LINEAGE_MIN_GAP
                                             or i == len(names) - 1)):
             todo.append(name)
             last = tick
 
-    missing = [name for name in todo if not inherited and name in sources and source_run(name) == run_root
+    missing = [name for name in todo if not full_history and not inherited and name in sources and source_run(name) == run_root
                and os.path.exists(sources[name]) and not _has_replay(_replay_logs(run_dir, name))]
     if missing:
         sys.path.insert(0, _SCRIPT_DIR)
@@ -2885,19 +2887,23 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
                 continue
         else:
             continue
-        if len(ids) < 2:
+        if len(ids) < 2 and not full_history:
             continue
 
-        labels, species_info = species_labels(genomes, min_size=min_size, seed=seed, max_plants=max_plants,
-                                                threshold=threshold, resolution=resolution)
+        if len(ids) >= 2:
+            labels, species_info = species_labels(genomes, min_size=min_size, seed=seed, max_plants=max_plants,
+                                                   threshold=threshold, resolution=resolution)
+        else:
+            labels = np.full(len(ids), 0 if tick == 0 else -1, dtype=int)
+            species_info = {"group_cuts": []}
         n_sp = int(labels.max() + 1) if (labels >= 0).any() else 0
         counts = np.bincount(labels[labels >= 0], minlength=n_sp)
         estimated = total != len(ids)
-        sizes = np.rint(counts * total / len(ids)).astype(int) if estimated else counts
+        sizes = np.rint(counts * total / len(ids)).astype(int) if estimated and len(ids) else counts
         bodies = (_species_bodies(log_dir, ids, labels, n_sp, plan_threshold, min_observed)
                   if _has_replay(log_dir) else
                   _snapshot_species_bodies(plants, labels, n_sp)
-                  if plants is not None and inherited
+                  if plants is not None and (inherited or full_history)
                   else [None] * n_sp)
 
         rng = np.random.default_rng(seed + tick)
@@ -2926,10 +2932,11 @@ def checkpoint_lineage(run_dir: str, threshold, min_size: int, seed: int, replay
         os.replace(temp_path, destination)
         current.add(tick)
 
-    return read_lineage_rows(run_dir, cache_dir, current)
+    return read_lineage_rows(run_dir, cache_dir, current, full_history=full_history)
 
 
-def read_lineage_rows(run_dir, cache_dir, ticks=None, *, include_bodies=True, through_tick=None):
+def read_lineage_rows(run_dir, cache_dir, ticks=None, *, include_bodies=True, through_tick=None,
+                      full_history=False):
     """Read the displayed checkpoint sequence without running replays."""
     if ticks is None:
         ticks = [int(name[:-4]) for name in os.listdir(cache_dir)
@@ -2947,19 +2954,30 @@ def read_lineage_rows(run_dir, cache_dir, ticks=None, *, include_bodies=True, th
                         "estimated": bool(data["estimated"]) if "estimated" in data else False,
                         "genomes": [genomes[labels == k][:LINEAGE_COMPARE] for k in range(len(sizes))],
                         "bodies": bodies})
-    # Drawn: checkpoints LINEAGE_MIN_GAP apart, and always the newest
-    kept = []
-    for c in out:
-        if not kept or c["tick"] - kept[-1]["tick"] >= LINEAGE_MIN_GAP or c is out[-1]:
-            if kept and c is out[-1] and c["tick"] - kept[-1]["tick"] < LINEAGE_MIN_GAP // 4:
-                kept[-1] = c
-            else:
-                kept.append(c)
-    kept = [c for c in kept if c["sizes"]]
+    kept = (out if full_history else
+            [out[i] for i in lineage_display_rows(out, keep_first=False) if out[i]["sizes"]])
     if kept and kept[0]["tick"] > 0:
-        root = founder_node(run_dir) if include_bodies else founder_node(run_dir, include_body=False)
+        root = founder_node(run_dir, include_body=include_bodies and not full_history)
         if root is not None:
             kept.insert(0, root)
+    return kept
+
+
+def lineage_display_rows(lineage, *, keep_first=True):
+    """Select the standard drawing cadence while always showing the newest row."""
+    kept = []
+    for i, row in enumerate(lineage):
+        if not kept:
+            kept.append(i)
+        else:
+            gap = row["tick"] - lineage[kept[-1]]["tick"]
+            if gap >= LINEAGE_MIN_GAP:
+                kept.append(i)
+            elif i == len(lineage) - 1:
+                if (len(kept) > 1 or not keep_first) and gap < LINEAGE_MIN_GAP // 4:
+                    kept[-1] = i
+                else:
+                    kept.append(i)
     return kept
 
 
@@ -3036,41 +3054,67 @@ def checkpoint_map_palette(path, ids, labels, colors):
     return [color.matplotlib for color in colors]
 
 
-def plot_tree_of_life(lineage: list, img_dir: str, *, color_assignment=None) -> tuple:
+def plot_tree_of_life(lineage: list, img_dir: str, *, color_assignment=None,
+                      show_dead_ends=False, compact=False) -> tuple:
     """Species at each checkpoint, drawn as their commonest body plan and
     joined to the species of the checkpoint before that their genomes share
     most bytes with. Returns (image, [mean shared bytes of every link])."""
-    if len(lineage) < 2:
+    first_genomes = next((row["genomes"][0] for row in lineage if row["genomes"]), None)
+    if len(lineage) < 2 or first_genomes is None:
         return "", []
-    chance = lineage[0]["genomes"][0].shape[1] / 256.0
+    chance = first_genomes.shape[1] / 256.0
     parent_map, similarities, assignment = (color_assignment if color_assignment is not None
                                             else checkpoint_colors(lineage))
 
-    widest = max(len(cp["sizes"]) for cp in lineage)
-    fig_w = max(18.0, 2.3 * widest)
-    row_h = 2.3
     layers = [[(li, k) for k in range(len(cp["sizes"]))]
               for li, cp in enumerate(lineage)]
-    for li, layer in enumerate(layers[1:], 1):
-        layer.sort(key=lambda node: -lineage[li]["sizes"][node[1]])
+    if not show_dead_ends:
+        sizes = {(li, k): lineage[li]["sizes"][k] for layer in layers for li, k in layer}
+        hidden = single_checkpoint_offshoots(layers, parent_map, sizes)
+        layers = [[node for node in layer if node not in hidden] for layer in layers]
+        parent_map = {node: parent for node, parent in parent_map.items()
+                      if node not in hidden and parent not in hidden}
+    display = lineage_display_rows(lineage) if compact else list(range(len(lineage)))
+    if compact:
+        visible_layers = [layers[i] for i in display]
+        projected, display_similarities = {}, {}
+        for earlier, later in zip(visible_layers, visible_layers[1:]):
+            preceding = set(earlier)
+            for child in later:
+                ancestor = parent_map.get(child)
+                while ancestor is not None and ancestor not in preceding:
+                    ancestor = parent_map.get(ancestor)
+                if ancestor is not None:
+                    projected[child] = ancestor
+                    if ancestor == parent_map[child]:
+                        display_similarities[child] = similarities[child]
+                    else:
+                        a, b = ancestor
+                        c, d = child
+                        display_similarities[child] = _mean_shared(
+                            lineage[a]["genomes"][b], lineage[c]["genomes"][d])
+        layers, parent_map, similarities = visible_layers, projected, display_similarities
+    row_number = {lineage_index: i for i, lineage_index in enumerate(display)}
+    widest = max(map(len, layers))
+    if not widest:
+        return "", []
+    fig_w = max(18.0, 2.3 * widest)
+    row_h = 2.3
+    for layer in layers[1:]:
+        layer.sort(key=lambda node: -lineage[node[0]]["sizes"][node[1]])
     lanes = checkpoint_x(layers, parent_map, widest,
                          vertical_step=row_h * widest / (fig_w - 1.5))
-    rows, links, shared_all = [], [], []
-    for li, cp in enumerate(lineage):
-        n = len(cp["sizes"])
-        xs = [lanes[li, k] / widest for k in range(n)]
-        colors = [assignment[li, k].matplotlib for k in range(n)]
-        for k in range(n):
-            node = li, k
+    links, shared_all = [], []
+    for layer in layers:
+        for node in layer:
             if node in parent_map:
                 links.append((parent_map[node], node, similarities[node]))
                 shared_all.append(similarities[node])
-        rows.append((xs, colors, cp))
 
-    fig_h = row_h * len(lineage) + 1.5
+    fig_h = row_h * len(display) + 1.5
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
     ax.set_xlim(0, 1)
-    ax.set_ylim(-0.5, len(lineage) - 0.5)
+    ax.set_ylim(-0.5, len(display) - 0.5)
     from matplotlib.path import Path
     from matplotlib.patches import PathPatch
 
@@ -3079,13 +3123,12 @@ def plot_tree_of_life(lineage: list, img_dir: str, *, color_assignment=None) -> 
     side_in = 1.14
     w, h = side_in / (fig_w - 1.5), side_in / row_h
     card_width, card_height = 1.25 / (fig_w - 1.5), 1.75 / row_h
-    positions = {(li, k): (x, li) for li, (xs, _, _) in enumerate(rows)
-                 for k, x in enumerate(xs)}
+    positions = {(li, k): (lanes[li, k] / widest, row_number[li]) for layer in layers for li, k in layer}
     routes = checkpoint_routes(positions, [(a, b) for a, b, _ in links],
                                half_width=card_width / 2, half_height=card_height / 2)
     for (parent, child, sh), vertices in zip(links, routes):
         li, k = child
-        color = rows[li][1][k]
+        color = assignment[child].matplotlib
         strong = sh >= 4 * chance
         path = Path(vertices, [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4])
         ax.add_patch(PathPatch(path, facecolor="none", edgecolor=color,
@@ -3094,40 +3137,44 @@ def plot_tree_of_life(lineage: list, img_dir: str, *, color_assignment=None) -> 
                                linestyle="-" if strong else ":", capstyle="butt", zorder=1,
                                gid=f"branch-{parent[0]}-{parent[1] + 1}-{li}-{k + 1}"))
     used = set()
-    for li, (xs, colors, cp) in enumerate(rows):
-        for k, x in enumerate(xs):
+    for row, layer in enumerate(layers):
+        cp = lineage[display[row]]
+        for node in layer:
+            x, y = positions[node]
+            li, k = node
+            color = assignment[node].matplotlib
             body = cp["bodies"][k] if k < len(cp["bodies"]) else None
             gid = f"node-{li}-{k + 1}"
             if body and body["cells"]:
                 cons = {(dx, dy): (nm, sh, held) for dx, dy, nm, sh, held in body["cells"]}
-                used |= _draw_consensus_box(ax, cons, x, li, w, h, colors[k],
+                used |= _draw_consensus_box(ax, cons, x, y, w, h, color,
                                              card_width=card_width, card_height=card_height, gid=gid)
                 note = body.get("note") or f"{body['share'] * 100:.0f}% of {body['tracked']} tracked"
             else:
-                _draw_consensus_box(ax, None, x, li, w, h, colors[k],
+                _draw_consensus_box(ax, None, x, y, w, h, color,
                                     card_width=card_width, card_height=card_height, gid=gid)
-                ax.text(x, li, "no plan", color="#888888", fontsize=7, ha="center",
+                ax.text(x, y, "no plan", color="#888888", fontsize=7, ha="center",
                         va="center", zorder=6)
                 note = "insufficient tracking"
             label_offset = (card_height + h) / 4
             parent = parent_map.get((li, k))
             stagger = 0.063 / row_h if parent is not None else 0.0
-            ax.text(x, li + label_offset + stagger, f"S{k + 1}: {cp['sizes'][k]:,} plants", fontsize=8,
+            ax.text(x, y + label_offset + stagger, f"S{k + 1}: {cp['sizes'][k]:,} plants", fontsize=8,
                     ha="center", va="center", color="white", zorder=6,
                     gid=f"node-label-{li}-{k + 1}")
             if parent is not None:
                 shared = similarities[li, k]
-                ax.text(x, li + label_offset - stagger, f"{shared:.0f} bytes shared", fontsize=6.5,
+                ax.text(x, y + label_offset - stagger, f"{shared:.0f} bytes shared", fontsize=6.5,
                         ha="center", va="center", color="#cccccc", zorder=6,
                         gid=f"branch-label-{parent[0]}-{parent[1] + 1}-{li}-{k + 1}")
-            ax.text(x, li - label_offset, note, fontsize=6.5, ha="center", va="center",
+            ax.text(x, y - label_offset, note, fontsize=6.5, ha="center", va="center",
                     color="#aaaaaa", zorder=6)
-    ax.set_yticks(range(len(lineage)))
-    ax.set_yticklabels([f"{cp['tick']:,}" for cp in lineage])
+    ax.set_yticks(range(len(display)))
+    ax.set_yticklabels([f"{lineage[i]['tick']:,}" for i in display])
     ax.set_ylabel("tick (oldest at the bottom)")
     ax.set_xticks([])
-    ax.set_title("Tree of life: each checkpoint's species as their commonest body plan, joined "
-                 "to their closest species in the checkpoint before (mean bytes shared shown on each child card)")
+    ax.set_title("Tree of life: commonest body plans linked by genome similarity "
+                 "(mean bytes shared shown on each child card)")
     for sp in ("top", "right", "bottom"):
         ax.spines[sp].set_visible(False)
     # Fixed margins in inches: tight_layout and bbox_inches="tight" each
@@ -3308,6 +3355,10 @@ def main():
                         help="big_sim.sh sim.log, for a whole-run population plot")
     parser.add_argument("--species-resolution", choices=("fine", "coarse"), default="fine",
                         help="Adaptive group resolution")
+    parser.add_argument("--show-dead-ends", action="store_true",
+                        help="Draw all inferred species in the tree of life")
+    parser.add_argument("--all-checkpoints", action="store_true",
+                        help="Draw every available checkpoint row in the tree of life")
     parser.add_argument("--species-threshold", type=float, default=None,
                         help="Override adaptive grouping with a fixed average-linkage distance in bytes")
     parser.add_argument("--min-species-size", type=int, default=10,
@@ -3342,6 +3393,9 @@ def main():
         report_subdir = f"fixed-{args.species_threshold:.15g}"
     else:
         report_subdir = "fine" if adaptive_fine else ""
+    report_name = "report-all-branches" if args.show_dead_ends else "report"
+    if args.all_checkpoints:
+        report_name += "-all-checkpoints"
     run_dir = os.path.abspath(args.run) if args.run else None
     sim_warning = None
     if args.run:
@@ -3354,7 +3408,7 @@ def main():
         args.snapshot = args.snapshot or snap
         args.sim_log = args.sim_log or sim_log
         if out_dir is None:
-            out_dir = os.path.join(os.path.dirname(run_out), report_subdir, "report")
+            out_dir = os.path.join(os.path.dirname(run_out), report_subdir, report_name)
         sim_warning = run_liveness(run_dir)
         if sim_warning:
             print(f"\n*** WARNING: {sim_warning} ***\n", file=sys.stderr)
@@ -3363,7 +3417,7 @@ def main():
     else:
         parser.error("give a log_dir or --run")
     if out_dir is None:
-        out_dir = os.path.join(log_dir, report_subdir, "report")
+        out_dir = os.path.join(log_dir, report_subdir, report_name)
     img_dir = os.path.join(out_dir, "images")
     os.makedirs(img_dir, exist_ok=True)
 
@@ -3461,6 +3515,9 @@ def main():
         coarse = species_info.get("coarse_species", n_species)
         md(f"| Species resolution | Fine genome groups, {coarse} under the coarse comparison |")
     md(f"| Species method | {species_info['method']} |")
+    tree_policy = TREE_FULL_POLICY if args.show_dead_ends else TREE_PRUNING_POLICY
+    md(f"| Tree policy | {tree_policy} |")
+    md(f"| Tree rows | {'all' if args.all_checkpoints else 'compact'} |")
     md(f"| Death report | {DEATH_FORMAT} |")
     md(f"| Death attribution | {death_attribution} |")
     md("| Checkpoint history | verified-handoffs-v1 |")
@@ -3597,7 +3654,7 @@ def main():
                                      args.seed, args.replay_ticks, args.plan_threshold,
                                      args.min_observed, resolution=args.species_resolution,
                                      through_tick=snap_stats["tick"] if snap_stats else None,
-                                     max_plants=args.max_plants)
+                                     max_plants=args.max_plants, full_history=True)
         if snap_stats:  # only up to the analysed snapshot
             lineage = [cp for cp in lineage if cp["tick"] <= snap_stats["tick"]]
         color_assignment = checkpoint_colors(lineage)
@@ -3617,7 +3674,9 @@ def main():
             if matched_palette is not None:
                 palette = matched_palette
                 map_note = " This snapshot's species map uses these same colours."
-        tree_img, tree_shared = plot_tree_of_life(lineage, img_dir, color_assignment=color_assignment)
+        tree_img, tree_shared = plot_tree_of_life(
+            lineage, img_dir, color_assignment=color_assignment, show_dead_ends=args.show_dead_ends,
+            compact=not args.all_checkpoints)
         if tree_img:
             chance = GENOME_LEN / 256.0
             md("## Tree of Life")
@@ -3628,22 +3687,33 @@ def main():
             sampling_note = (" The snapshot's species charts show the reference sample. "
                              "Lineage counts also assign the remaining genomes at complete checkpoints."
                              if len(pop) < full_population_count else "")
-            md(f"Species across {len(lineage)} checkpoints, grouped with the same resolution as the snapshot."
+            drawn_rows = len(lineage) if args.all_checkpoints else len(lineage_display_rows(lineage))
+            md(f"The tree draws {drawn_rows} of {len(lineage)} available checkpoints, grouped with the "
+               "same resolution as the snapshot."
                f"{estimate_note}{sampling_note} Verified checkpoint handoffs connect successive "
                "run directories. Cards use the commonest body plan family from available replays "
                f"of {args.replay_ticks:,} ticks (plants observed for {args.min_observed}+ ticks), "
                "or the most common exact living body in a saved checkpoint when no replay is available. "
-               "Each species is joined to the species of the checkpoint before whose genomes share "
-               "the most bytes with its own, and the number on the line is that mean share "
+               "At each saved step, the inferred parent is the group whose genomes share the most "
+               "bytes with the child. Links between displayed rows follow those inferred parents "
+               "through any intervening saves. The number shows the mean shared bytes at the two endpoints "
                f"(unrelated genomes share about {chance:.0f} bytes; dotted lines are under "
                f"{4 * chance:.0f}, too weak to trust). The largest child carries forward its "
                "parent's identity on the colour wheel. Other children branch from its hue "
                "and the wheel spaces the colours as groups change. The colour of each link "
                f"matches the child.{map_note} "
                "Rows are unevenly spaced in time: the tick is on the left. Species numbers are sizes "
-               "within one checkpoint, so S1 is not the same lineage from row to row. Median "
-               f"link here: {np.median(tree_shared):.0f} bytes.")
+               "within one checkpoint, so S1 may identify different lineages across rows."
+               + (f" Median displayed link: {np.median(tree_shared):.0f} bytes." if tree_shared else ""))
             md()
+            if not args.show_dead_ends:
+                md("The tree hides one-checkpoint offshoots with no inferred child in the next "
+                   "available checkpoint. If all siblings end together, the largest is kept "
+                   "as the continuation. The last checkpoint is too recent to judge. "
+                   "This is a classification of the saved observations. An offshoot may have "
+                   "persisted between saves. Use `--show-dead-ends` to show all branches at the displayed rows, "
+                   "and `--all-checkpoints` to show every observed row.")
+                md()
             md(f"![Tree of life]({tree_img})")
             md()
     if sim is not None:

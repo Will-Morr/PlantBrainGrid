@@ -232,6 +232,7 @@ def local_links_exist(markdown):
 
 
 OVERVIEW_MAPS = ("leaf_type_map", "root_type_map", "death_location_maps", "death_operation_maps")
+OVERVIEW_TREE_POLICY = "prune-single-checkpoint-dead-ends-v1"
 
 
 def overview_figure_paths(directory):
@@ -246,6 +247,8 @@ def valid_overview(directory, tick, method, attribution=None):
             and "| Species resolution | Fine genome groups" in text
             and f"| Species method | {method} |" in text.splitlines()
             and "| Checkpoint history | verified-handoffs-v1 |" in text.splitlines()
+            and f"| Tree policy | {OVERVIEW_TREE_POLICY} |" in text.splitlines()
+            and "| Tree rows | compact |" in text.splitlines()
             and f"| Death report | {DEATH_FORMAT} |" in text.splitlines()
             and any(f"| Death attribution | {mode} |" in text.splitlines()
                     for mode in ((attribution,) if attribution else (EXACT, LEGACY)))
