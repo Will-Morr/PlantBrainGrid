@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 FORMAT = "observed-impact-v1"
-SLICE_REVISION = "observed-effects-v2"  # Bump when retained effects or their interpretation changes.
+SLICE_REVISION = "observed-effects-v4"  # Bump when retained effects or their interpretation changes.
 SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 DEFAULT_MAX_SLICE_STEPS = 500_000
 _FLOW = {"HALT", "JUMP", "JUMP_REL", "CALL", "RET", "JUMP_IF_ZERO",
@@ -53,7 +53,63 @@ def read_ticks(path):
             yield json.loads(line)
 
 
-def analyze_trace(ticks, brain_size, *, include_sites=False):
+_MATE_ROOT = "mate-criterion"
+_RADIUS_ROOT = "mate-radius"
+_INACTIVE_MATE = {"expired-no-launch", "expired-no-viable-launch", "search-no-match",
+                  "selected-zero-weight"}
+_MATE_FAILURES = {"seed_unviable", "seed_unaffordable"}
+
+
+def _mate_search_status(row, emitted):
+    selected = row.get("selected_mate_id")
+    if selected:
+        return "selected" if emitted else "search-selected-no-emission"
+    if emitted or row.get("mate_search_attempted") is True:
+        return "search-no-match" if selected == 0 else "unknown"
+    if "action_list" not in row:
+        return "unknown"
+    actions = row["action_list"]
+    launches = [i for i, action in enumerate(actions) if action.get("type") == "LaunchSeed"]
+    if not launches:
+        return "expired-no-launch"
+    results = row.get("action_results")
+    if results is not None and len(results) == len(actions):
+        statuses = [results[i].get("status") for i in launches]
+        if all(status in _MATE_FAILURES for status in statuses):
+            return "expired-no-viable-launch"
+        if "seed_unaffordable" in statuses:
+            first_fatal = statuses.index("seed_unaffordable")
+            if (all(status in _MATE_FAILURES for status in statuses[:first_fatal])
+                    and all(status == "not_processed" for status in statuses[first_fatal + 1:])):
+                return "expired-no-viable-launch"
+    if row.get("mate_search_attempted") is False:
+        return "expired-no-viable-launch"
+    return "unknown"
+
+
+def _active_mate_status(weight, radius, radii, limits, scoring_radii=()):
+    if weight is None:
+        return "unknown"
+    if weight:
+        return "selected-scoring"
+    if limits is None or radius is None or None in radii:
+        return "unknown-radius"
+    minimum, cap = limits
+    effective = min(cap, max(minimum, radius))
+    largest = max(min(cap, max(minimum, value)) for value in radii)
+    if effective <= min(minimum, cap) or effective < largest:
+        return "selected-zero-weight"
+    if any(min(cap, max(minimum, value)) == largest for value in scoring_radii):
+        return "selected-zero-weight"
+    # Equal maxima collectively define the expanded radius. Dropping any one
+    # is redundant, but dropping them together would narrow the search.
+    tied = sum(min(cap, max(minimum, value)) == largest for value in radii)
+    return "selected-radius-shared" if tied > 1 else "selected-radius-only"
+
+
+
+def analyze_trace(ticks, brain_size, *, include_sites=False, include_mate_sites=False,
+                  mate_radius_limits=None):
     """Return byte overlap, executed and retained IP counts, and optional step links.
 
     Detailed traces supply exact ordered accesses. Basic archived traces supply
@@ -72,6 +128,7 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
     executed = Counter()
     memory_links = Counter()
     possible_hereditary = Counter()
+    mate_entries = []
     nodes = []
     roots = {}
     profile = {"detailed_ticks": 0, "basic_ticks": 0, "missing_ticks": 0, "halted_ticks": 0, "penalized_ticks": 0}
@@ -118,7 +175,7 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
         emitted = row.get("seeds_launched")
         if emitted is None:
             emitted = sum(a.get("status") == "seed_launched" for a in row.get("action_results", ()))
-        needs_mate = bool(emitted or row.get("selected_mate_id"))
+        mate_start = len(mate_entries)
         stack = []
         last_draw = None
         for ordinal, st in enumerate(steps):
@@ -180,13 +237,31 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
                 outcome = outcomes[action_index] if action_index < len(outcomes) else "unknown"
                 if outcome != "no-effect":
                     why += (f"action-{outcome}",)
-            if needs_mate and (st.get("criterion") is not None or name.startswith("MATE_BY_")):
-                why += ("mate-criterion",)
+            if st.get("criterion") is not None or name.startswith("MATE_BY_"):
+                args = st.get("args", ())
+                weight = args[-1] if len(args) >= 2 else None
+                radius = args[0] if len(args) >= 2 else None
+                mate_entries.append((current, weight, radius, None))
             if name in _FLOW or st["next_ip"] != code_addr(ip + 1 + len(st.get("args", ())), brain_size):
                 last_flow = current
             if why:
                 roots[current] = why
             nodes.append((tick, ordinal, ip, op, edges))
+        if mate_start != len(mate_entries):
+            search = _mate_search_status(row, emitted)
+            limits = row.get("mate_radius_limits", mate_radius_limits)
+            tick_mates = mate_entries[mate_start:]
+            radii = [entry[2] for entry in tick_mates] if search == "selected" else ()
+            scoring_radii = [entry[2] for entry in tick_mates if entry[1] and entry[2] is not None]
+            for j in range(mate_start, len(mate_entries)):
+                current, weight, radius, _ = mate_entries[j]
+                status = (_active_mate_status(weight, radius, radii, limits, scoring_radii)
+                          if search == "selected" else search)
+                mate_entries[j] = (current, weight, radius, status)
+                if status == "selected-scoring":
+                    roots[current] = roots.get(current, ()) + (_MATE_ROOT,)
+                elif status in ("selected-radius-only", "selected-radius-shared"):
+                    roots[current] = roots.get(current, ()) + (_RADIUS_ROOT,)
         offspring = emitted + row.get("seeds_fathered", 0)
         if offspring:
             possible_hereditary.update({address: offspring for address in last_change})
@@ -221,6 +296,22 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
                      for parent, kind, address in sorted(edges, key=lambda e: (e[0], e[1], str(e[2])))]
             sites.append({"tick": tick, "ordinal": ordinal, "ip": ip, "opcode": op,
                           "reasons": sorted((*reasons, *paths)), "inputs": links})
+    mate_usage = Counter()
+    mate_other = Counter()
+    mate_sites = []
+    for i, weight, radius, status in mate_entries:
+        mate_usage[status] += 1
+        other = bool(dependencies.get(i) or any(
+            reason not in (_MATE_ROOT, _RADIUS_ROOT) for reason in roots.get(i, ())))
+        if other:
+            mate_other[status] += 1
+        if include_mate_sites or include_sites:
+            tick, ordinal, ip, op, _ = nodes[i]
+            zero = True if status in _INACTIVE_MATE else None if (
+                status.startswith("unknown") or status == "search-selected-no-emission") else False
+            mate_sites.append({"tick": tick, "ordinal": ordinal, "ip": ip, "opcode": op,
+                               "status": status, "criterion_zero_impact": zero,
+                               "retained_for_other_effect": other, "weight": weight, "radius": radius})
     sets = {label: {a for a, n in addresses.items() if any(n[k] for k in kinds)}
             for label, kinds in (("fetched", ("opcode", "operand")),
                                  ("read", ("read",)), ("written", ("writes",)))}
@@ -228,16 +319,20 @@ def analyze_trace(ticks, brain_size, *, include_sites=False):
                       for a in addresses)
     result = {"format": FORMAT, "overlap": dict(overlap), "coverage": profile, "executed": len(nodes),
               "write_access_edges": [[*key, n] for key, n in sorted(memory_links.items())],
-              "possible_hereditary": dict(possible_hereditary),
+              "possible_hereditary": dict(possible_hereditary), "mate_usage": dict(mate_usage),
+              "mate_other_effects": dict(mate_other),
               "retained": retained.total(), "addresses": dict(addresses),
               "steps": {ip: {"executed": n, "retained": retained[ip], **site_stats[ip]}
                         for ip, n in sorted(executed.items())}}
+    if include_mate_sites or include_sites:
+        result["mate_sites"] = mate_sites
     if include_sites:
         result["sites"] = sorted(sites, key=lambda s: (s["tick"], s["ordinal"]))
     return result
 
 
-def analyze_trace_bounded(ticks, brain_size, *, include_sites=False, max_steps=None):
+def analyze_trace_bounded(ticks, brain_size, *, include_sites=False, include_mate_sites=False,
+                          max_steps=None, mate_radius_limits=None):
     """Return a full slice or an explicit raw-only record with an exact step count."""
     if max_steps is None:
         max_steps = int(os.environ.get("PBG_MAX_SLICE_STEPS", DEFAULT_MAX_SLICE_STEPS))
@@ -259,7 +354,8 @@ def analyze_trace_bounded(ticks, brain_size, *, include_sites=False, max_steps=N
             yield row
 
     try:
-        return analyze_trace(bounded(), brain_size, include_sites=include_sites)
+        return analyze_trace(bounded(), brain_size, include_sites=include_sites,
+                             include_mate_sites=include_mate_sites, mate_radius_limits=mate_radius_limits)
     except SliceLimitReached:
         pass
     # The analyzer's graph is released before scanning the remaining tick records.
@@ -277,7 +373,10 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     from plantbraingrid.brain_probe import _pbg
 
     root = Path(directory)
-    native_path = Path(_pbg().__file__).resolve()
+    native = _pbg()
+    native_path = Path(native.__file__).resolve()
+    config = native.get_config()
+    limits = (config.max_mate_distance, config.max_mate_search_radius)
     with native_path.open("rb") as stream:
         native_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     step_limit = int(os.environ.get("PBG_MAX_SLICE_STEPS", DEFAULT_MAX_SLICE_STEPS))
@@ -293,17 +392,23 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
                 father_counts = historical_fathers.get(plant, {})
                 plant_ticks = (dict(row, seeds_fathered=row.get("seeds_fathered", father_counts.get(row["tick"], 0)))
                                for row in plant_ticks)
-            result = analyze_trace_bounded(plant_ticks, brain_sizes[plant], max_steps=step_limit)
+            result = analyze_trace_bounded(plant_ticks, brain_sizes[plant], max_steps=step_limit,
+                                           include_mate_sites=True, mate_radius_limits=limits)
             (root / f"{stem}_impact.json").write_text(json.dumps(result, separators=(",", ":")) + "\n")
+            result.pop("mate_sites", None)
             rows.append((rank, plant, stem, result))
     totals = Counter()
     root_counts = Counter()
+    mate_usage = Counter()
+    mate_other = Counter()
     raw_only = []
     for _, _, _, result in rows:
         if result["retained"] is None:
             raw_only.append(result["executed"])
             continue
         totals.update(result["coverage"])
+        mate_usage.update(result["mate_usage"])
+        mate_other.update(result["mate_other_effects"])
         totals.update(executed=result["executed"], retained=result["retained"])
         for site in result["steps"].values():
             root_counts.update(site["roots"])
@@ -340,6 +445,16 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
         "| Recorded root kind | Instructions |", "|---|---:|",
     ]
     out.extend(f"| {label} | {n:,} |" for label, n in root_counts.most_common())
+    out.extend(["", "## Mate preference audit", "",
+                "Preferences expire at each tick reset. The audit records writes that never reach a viable "
+                "search, searches with no match, score/radius observations, and uncertain cases separately. "
+                "Each byte profile includes the exact step and any independent effects that retained it. "
+                "A retained scoring rule was present in the successful search, even if it would not have "
+                "changed the chosen candidate by itself.",
+                "", "| Criterion observation | Executions | Also retained for another effect |",
+                "|---|---:|---:|"])
+    out.extend(f"| {status} | {count:,} | {mate_other[status]:,} |"
+               for status, count in mate_usage.most_common())
     out.extend(["", "| Plant | Retained / observed | Main recorded effect sites | Drilldown |",
                 "|---|---:|---|---|"])
     for rank, plant, stem, result in rows:
@@ -348,7 +463,7 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
                        f"Exceeded {result['max_slice_steps']:,} step budget | "
                        f"[Status]({stem}_impact.json) · [raw ordered trace]({stem}_trace.jsonl.gz) |")
             continue
-        main = ("action-committed", "mate-criterion")
+        main = ("action-committed", _MATE_ROOT, _RADIUS_ROOT)
         effect_sites = sorted(((sum(row["roots"].get(kind, 0) for kind in main), ip)
                                for ip, row in result["steps"].items()), reverse=True)
         top = ", ".join(f"`0x{ip:04X}` ×{n:,}" for n, ip in effect_sites[:5] if n) or "—"
@@ -360,7 +475,8 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
                "native_binding": str(native_path), "native_sha256": native_sha256,
                "slicer_sha256": SOURCE_SHA256, "slice_revision": SLICE_REVISION,
                "slice_step_limit": step_limit,
-               "roots": dict(root_counts), "picks": picks}
+               "roots": dict(root_counts), "mate_usage": dict(mate_usage),
+               "mate_other_effects": dict(mate_other), "picks": picks}
     if raw_only:
         summary.update(raw_only_plants=len(raw_only), raw_only_executed=sum(raw_only))
         summary["totals"].setdefault("executed", 0)

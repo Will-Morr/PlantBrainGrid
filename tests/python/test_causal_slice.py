@@ -71,7 +71,7 @@ def test_legacy_wrapped_fetch_and_gap_breaks_provenance():
 
 
 def test_action_effects_and_mate_criteria_are_separate_from_overhead():
-    steps = [step(8, "MATE_BY_SIZE"), step(9, action=0), step(10, action=1),
+    steps = [step(8, "MATE_BY_SIZE", args=[60, 2]), step(9, action=0), step(10, action=1),
              step(11, action=2), step(12, "HALT")]
     row = {"tick": 1, "steps": steps,
            "action_outcomes": ["no-effect", "paid", "unknown"], "halted": True}
@@ -81,6 +81,7 @@ def test_action_effects_and_mate_criteria_are_separate_from_overhead():
     assert result["steps"][10]["roots"] == {"action-paid": 1}
     assert result["steps"][11]["roots"] == {"action-unknown": 1}
     row["seeds_launched"] = 1
+    row["selected_mate_id"] = 49
     assert analyze_trace([row], 64)["steps"][8]["roots"] == {"mate-criterion": 1}
 
 
@@ -156,7 +157,9 @@ def test_impact_index_links_and_labels_raw_only_plant(tmp_path, monkeypatch):
     from plantbraingrid import brain_probe
     from plantbraingrid.causal_slice import write_impact_index
 
-    monkeypatch.setattr(brain_probe, "_pbg", lambda: SimpleNamespace(__file__=__file__))
+    config = SimpleNamespace(max_mate_distance=32, max_mate_search_radius=64)
+    monkeypatch.setattr(brain_probe, "_pbg",
+                        lambda: SimpleNamespace(__file__=__file__, get_config=lambda: config))
     monkeypatch.setenv("PBG_MAX_SLICE_STEPS", "1")
     group = tmp_path / "S1"
     group.mkdir()
@@ -172,3 +175,71 @@ def test_impact_index_links_and_labels_raw_only_plant(tmp_path, monkeypatch):
     assert "S1/7_trace.jsonl.gz" in (tmp_path / "index.md").read_text()
     assert json.loads((group / "7_impact.json").read_text())["retained"] is None
     assert trace.exists()
+
+
+def test_only_same_tick_mating_counts_even_when_preference_follows_launch():
+    preference = step(12, "MATE_BY_SIZE", args=[70, 153])
+    reset = {"tick": 9, "steps": [preference, step(15, "HALT")], "action_list": []}
+    search = {"tick": 10, "steps": [step(8, action=0), preference],
+              "action_list": [{"type": "LaunchSeed"}], "selected_mate_id": 44,
+              "action_results": [{"status": "seed_launched"}], "action_outcomes": ["committed"]}
+    s = analyze_trace([reset, search], 64, include_mate_sites=True)
+    assert s["steps"][12]["roots"] == {"mate-criterion": 1}
+    assert [(m["tick"], m["status"], m["criterion_zero_impact"]) for m in s["mate_sites"]] == [
+        (9, "expired-no-launch", True), (10, "selected-scoring", False)
+    ]
+
+
+def test_insufficient_unknown_and_unmatched_searches_do_not_create_mate_roots():
+    pref = step(14, "MATE_BY_AGE", args=[64, 5])
+    launch = {"type": "LaunchSeed"}
+    base = {"steps": [pref], "selected_mate_id": 0, "action_list": [launch]}
+    rows = [
+        dict(base, tick=1, action_results=[{"status": "seed_unviable"}]),
+        dict(base, tick=2, action_list=[launch, launch, launch], action_results=[
+            {"status": "seed_unviable"}, {"status": "seed_unaffordable"}, {"status": "not_processed"}]),
+        dict(base, tick=3, action_results=[{"status": "not_processed"}]),
+        dict(base, tick=4, action_results=[{"status": "seed_launched"}]),
+        {"tick": 5, "steps": [pref], "seeds_launched": 1},
+        dict(base, tick=6, selected_mate_id=12),
+        {"tick": 7, "removed": True},
+    ]
+    s = analyze_trace(rows, 64, include_mate_sites=True)
+    assert s["retained"] == 0
+    assert [row["status"] for row in s["mate_sites"]] == [
+        "expired-no-viable-launch", "expired-no-viable-launch", "unknown",
+        "search-no-match", "unknown", "search-selected-no-emission",
+    ]
+    assert s["coverage"]["missing_ticks"] == 1
+
+
+def test_zero_weight_range_only_matters_for_an_expanded_search():
+    preferences = [step(20, "MATE_BY_SIZE", args=[90, 0]),
+                   step(23, "MATE_BY_AGE", args=[20, 12]),
+                   step(26, "MATE_BY_SIZE", args=[62, 0]),
+                   step(29, "MATE_BY_CELL_COUNT", args=[20, 2, 4, 0])]
+    row = {"tick": 4, "steps": preferences, "selected_mate_id": 17, "seeds_launched": 1}
+    s = analyze_trace([row], 64, include_sites=True, mate_radius_limits=(32, 64))
+    assert s["steps"][20]["roots"] == {"mate-radius": 1}
+    assert s["steps"][23]["roots"] == {"mate-criterion": 1}
+    assert s["steps"][26]["retained"] == s["steps"][29]["retained"] == 0
+    assert [m["status"] for m in s["mate_sites"]] == [
+        "selected-radius-only", "selected-scoring", "selected-zero-weight", "selected-zero-weight"]
+    s = analyze_trace([row], 64, include_sites=True)
+    assert s["mate_sites"][0]["status"] == "unknown-radius"
+    row["steps"][2] = step(26, "MATE_BY_SIZE", args=[64, 0])
+    s = analyze_trace([row], 64, include_sites=True, mate_radius_limits=(32, 64))
+    assert s["mate_usage"]["selected-radius-shared"] == 2
+    row["steps"][1] = step(23, "MATE_BY_AGE", args=[120, 12])
+    s = analyze_trace([row], 64, include_sites=True, mate_radius_limits=(32, 64))
+    assert s["mate_usage"] == {"selected-zero-weight": 3, "selected-scoring": 1}
+
+
+def test_expired_preference_can_still_be_retained_for_an_independent_effect():
+    row = {"tick": 16, "steps": [step(8, "MATE_BY_SIZE", args=[42, 255])],
+           "action_list": [], "hit_instruction_limit": True}
+    s = analyze_trace([row], 128, include_sites=True)
+    assert s["sites"][0]["reasons"] == ["instruction-penalty"]
+    assert s["mate_sites"][0]["criterion_zero_impact"]
+    assert s["mate_sites"][0]["retained_for_other_effect"]
+    assert s["mate_other_effects"] == {"expired-no-launch": 1}
