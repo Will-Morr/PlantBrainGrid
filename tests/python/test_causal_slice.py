@@ -203,12 +203,13 @@ def test_insufficient_unknown_and_unmatched_searches_do_not_create_mate_roots():
         {"tick": 5, "steps": [pref], "seeds_launched": 1},
         dict(base, tick=6, selected_mate_id=12),
         {"tick": 7, "removed": True},
+        {"tick": 8, "steps": [pref], "action_list": None, "action_results": None},
     ]
     s = analyze_trace(rows, 64, include_mate_sites=True)
     assert s["retained"] == 0
     assert [row["status"] for row in s["mate_sites"]] == [
         "expired-no-viable-launch", "expired-no-viable-launch", "unknown",
-        "search-no-match", "unknown", "search-selected-no-emission",
+        "search-no-match", "unknown", "search-selected-no-emission", "unknown",
     ]
     assert s["coverage"]["missing_ticks"] == 1
 

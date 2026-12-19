@@ -66,9 +66,9 @@ def _mate_search_status(row, emitted):
         return "selected" if emitted else "search-selected-no-emission"
     if emitted or row.get("mate_search_attempted") is True:
         return "search-no-match" if selected == 0 else "unknown"
-    if "action_list" not in row:
+    actions = row.get("action_list")
+    if actions is None:
         return "unknown"
-    actions = row["action_list"]
     launches = [i for i, action in enumerate(actions) if action.get("type") == "LaunchSeed"]
     if not launches:
         return "expired-no-launch"
@@ -174,7 +174,7 @@ def analyze_trace(ticks, brain_size, *, include_sites=False, include_mate_sites=
         outcomes = row.get("action_outcomes") or []
         emitted = row.get("seeds_launched")
         if emitted is None:
-            emitted = sum(a.get("status") == "seed_launched" for a in row.get("action_results", ()))
+            emitted = sum(a.get("status") == "seed_launched" for a in (row.get("action_results") or ()))
         mate_start = len(mate_entries)
         stack = []
         last_draw = None

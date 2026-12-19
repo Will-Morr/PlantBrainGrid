@@ -31,3 +31,19 @@ instruction. Each queued action has a processing result, separate from the
 action request and subsequent environmental changes. A terminal trace is
 available in the death callback when the VM ran on that tick. Analysis should
 check the trace's world tick and keep terminal and rejected outcomes explicit.
+
+The standalone `tests/test_dynres14_mate_rejection.cpp` fixture checks the
+frozen release's fatal seed-shortfall rule. Build `plantbraingrid_core` with
+CMake from the extracted dynres14 archive or its patched observer source,
+then compile against that source's headers and static library:
+
+```sh
+c++ -std=c++20 -I"$dynres14_source/src" \
+  tools/observers/tests/test_dynres14_mate_rejection.cpp \
+  "$dynres14_build/libplantbraingrid_core.a" -pthread -o /tmp/dynres14-mate-rejection
+/tmp/dynres14-mate-rejection
+```
+
+The normal C++ test suite covers mate preference timing and viability rules
+shared with the developer build. The frozen release charges the full launch
+request, while the clean developer build can clamp costs to available stocks.
