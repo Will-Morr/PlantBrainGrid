@@ -1,0 +1,122 @@
+"""Observed causal provenance uses definitions, not address-set intersections."""
+
+from plantbraingrid.brain_viewer import OPCODES
+from plantbraingrid.causal_slice import analyze_trace, exact_trace_outcomes
+
+
+def step(ip, kind="NOP", *, accesses=(), action=None, args=(), next_ip=None):
+    opcode = next((code for code, spec in OPCODES.items() if spec[0] == kind), 0)
+    return {"ip": ip, "opcode": opcode, "args": args, "action": action,
+            "next_ip": ip + 1 + len(args) if next_ip is None else next_ip,
+            "accesses": [("opcode", ip, opcode, opcode), *accesses]}
+
+
+def access(kind, address, before, after=None):
+    return kind, address, before, before if after is None else after
+
+
+def test_last_value_definition_partial_overwrite_and_cross_tick_code_fetch():
+    tick1 = [
+        step(8, accesses=[access("write", 50, 0, 11), access("write", 51, 0, 12)]),
+        step(9, accesses=[access("write", 50, 11, 19)]),
+        step(10, accesses=[access("write", 51, 12, 12)]),
+        step(11, accesses=[access("write", 65, 141, 142)]),
+        step(12, "HALT"),
+    ]
+    tick2 = [step(13, action=0, accesses=[access("operand", 50, 19),
+                                         access("read", 51, 12)])]
+    s = analyze_trace([{"tick": 9, "steps": tick1}, {"tick": 10, "steps": tick2,
+                        "action_outcomes": ["committed"]}], 128, include_sites=True)
+    by_ip = {x["ip"]: x for x in s["sites"]}
+    assert set(by_ip) == {8, 9, 12, 13}
+    assert [9, 0, "read", 51] in by_ip[13]["inputs"]
+    assert [9, 1, "operand", 50] in by_ip[13]["inputs"]
+    assert [10, 13, "read", 51, True, 1] in s["write_access_edges"]
+    assert s["addresses"][50]["overwritten_before_read"] == 1
+    assert s["addresses"][51]["same_value"] == 1
+    assert s["addresses"][51]["overwritten_before_read"] == 1
+    assert s["addresses"][65]["last_write_unread"] == 1
+    assert not s["steps"][12]["roots"]
+
+
+def test_last_resolution_and_indirect_dependency_chain_and_dead_terminal_read():
+    steps = [
+        step(8, accesses=[access("resolve", 0x8003, 0, 3)]),
+        step(9, accesses=[access("write", 22, 0, 31)]),
+        step(10, accesses=[access("read", 22, 31), access("write", 31, 0, 4)]),
+        step(11, accesses=[access("read", 31, 4), access("write", 40, 0, 99)]),
+        step(12, accesses=[access("read", 40, 99)]),
+        step(13, action=0, accesses=[access("resolve", 0xC000, 3), access("read", 3, 16),
+                                     access("read", 31, 4)]),
+    ]
+    s = analyze_trace([{"tick": 1, "steps": steps, "action_outcomes": ["committed"]}], 64,
+                      include_sites=True)
+    assert {x["ip"] for x in s["sites"]} == {8, 9, 10, 13}
+    s8 = next(x for x in s["sites"] if x["ip"] == 8)
+    assert s8["reasons"] == ["last-register"]
+    assert s["addresses"][40]["read_after_write"] == 1
+
+
+def test_legacy_wrapped_fetch_and_gap_breaks_provenance():
+    before = {"ip": 20, "opcode": 0, "next_ip": 21, "writes": [(8, 0, 25)]}
+    action = {"ip": 63, "opcode": 0, "args": [25], "next_ip": 9,
+              "action": 0, "reads": [], "writes": []}
+    rows = [{"tick": 1, "steps": [before]},
+            {"tick": 2, "steps": [action], "action_outcomes": ["committed"]}]
+    s = analyze_trace(rows, 64)
+    assert s["addresses"][8]["operand_after_write"] == 1
+    assert s["steps"][20]["retained"] == 1
+    rows[1]["tick"] = 3
+    assert analyze_trace(rows, 64)["steps"][20]["retained"] == 0
+
+
+def test_action_effects_and_mate_criteria_are_separate_from_overhead():
+    steps = [step(8, "MATE_BY_SIZE"), step(9, action=0), step(10, action=1),
+             step(11, action=2), step(12, "HALT")]
+    row = {"tick": 1, "steps": steps,
+           "action_outcomes": ["no-effect", "paid", "unknown"], "halted": True}
+    result = analyze_trace([row], 64)
+    assert result["coverage"]["halted_ticks"] == 1
+    assert result["retained"] == 2
+    assert result["steps"][10]["roots"] == {"action-paid": 1}
+    assert result["steps"][11]["roots"] == {"action-unknown": 1}
+    row["seeds_launched"] = 1
+    assert analyze_trace([row], 64)["steps"][8]["roots"] == {"mate-criterion": 1}
+
+
+def test_explicit_outcome_labels_preserve_contested_and_cost_only_effects():
+    def row(status, fraction=0, paid=None):
+        return {"status": status, "build_cost_fraction": fraction, "placement_batch_paid": paid}
+    assert exact_trace_outcomes([row("conflict"), row("placed", 1, False),
+                                 row("duplicate_tile", .2), row("duplicate_tile"),
+                                 row("seed_launched"), row("seed_unaffordable"),
+                                 row("own_cell", .2, True)]) == [
+        "contested", "paid", "paid", "no-effect", "committed", "paid", "renewed"
+    ]
+
+
+def test_only_rng_advances_feeding_a_retained_draw_and_payout_are_kept():
+    random1 = step(8, "RANDOMIZE", accesses=[access("random_draw", 0, 35),
+                                             access("write", 20, 0, 2)])
+    random2 = step(9, "RANDOMIZE", accesses=[access("random_draw", 0, 88),
+                                             access("write", 21, 0, 5)])
+    random3 = step(10, "RANDOMIZE", accesses=[access("random_draw", 0, 63),
+                                              access("write", 22, 0, 9)])
+    use = step(16, action=0, accesses=[access("read", 21, 5)])
+    result = analyze_trace([{"tick": 1, "steps": [random1, random2, random3]},
+                            {"tick": 2, "steps": [use], "action_outcomes": ["committed"],
+                             "seeds_fathered": 2}], 64)
+    assert result["steps"][8]["dependencies"] == {"rng-sequence": 1}
+    assert result["steps"][9]["dependencies"] == {"read": 1}
+    assert result["steps"][10]["retained"] == 0
+    assert result["possible_hereditary"][22] == 2
+
+
+def test_taken_call_ret_dependency_stacks_reset_per_tick():
+    call = step(8, "CALL", args=[43,0], next_ip=43,
+                accesses=[access("stack_push", 11, 0, 1)])
+    ret = step(43, "RET", next_ip=11, accesses=[access("stack_pop", 11, 1, 0)])
+    action = step(11, action=0)
+    result = analyze_trace([{"tick": 1, "steps": [call, ret, action],
+                             "action_outcomes": ["committed"]}], 64, include_sites=True)
+    assert result["sites"][1]["inputs"] == [[1, 0, "control", None], [1, 0, "return-address", 11]]
