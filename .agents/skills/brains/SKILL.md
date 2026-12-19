@@ -15,4 +15,19 @@ The helper's `impact_index` is the primary review context. Use it to identify co
 
 For an explicit request to compare the checkpoint's living population, add `--resident-impact` to the same invocation. This uses the matching fine-resolution membership and the 1,000-tick archived replay window. Keep this resident cohort separate from the selected newborn sample. Use the on-disk resident capture when its checkpoint, cohort, native observer, archived validation and observation settings match. A new slice can take several minutes to recompute from the saved raw records. An unchanged invocation reuses the derived files, and a comparison-only change can reuse the current slice.
 
+To plot retained instructions by named resident group, use the comparison JSON from the helper's `population_comparison` field.
+
+```sh
+venv/bin/python -P tools/render_impact_heatmap.py PATH/TO/comparison.json PATH/TO/instruction-heatmap.html
+```
+
+For exact unique-step and instruction-address drilldowns, pass a matching detail file. `RESIDENT_DIR` is the directory containing `capture.json`, `profiles.ndjson.gz`, and the recorded raw-trace location. The extraction checks the resulting counts against the saved profiles. `--png` adds a static view.
+
+```sh
+venv/bin/python tools/extract_brain_impact_counts.py RESIDENT_DIR instruction-details.json
+venv/bin/python -P tools/render_impact_heatmap.py RESIDENT_DIR/comparison.json instruction-heatmap.html --details instruction-details.json --png instruction-heatmap.png
+```
+
+This uses existing resident profiles without loading the simulation. Read the denominator in each view and distinguish the fraction of opening residents carrying an instruction from that instruction's share of attributed roles. Group numbers belong to the saved checkpoint.
+
 Have Sol return verified T3 links to the impact index and matching overview, with selected evidence links and any completed written analysis. Distinguish retained causal chains from trace gaps, uncertain effects and potential hereditary contribution. A dynamic slice describes observed execution. It does not prove the result of removing code.
