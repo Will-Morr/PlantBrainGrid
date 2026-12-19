@@ -5,7 +5,7 @@ species, link species across adjacent snapshots, and plot a tree of life.
 
 Pipeline stages (each cached in --output dir):
   1. simulate  — run each save file for N ticks, log to Parquet (parallel)
-  2. cluster   — DBSCAN cluster genomes within each snapshot into species
+  2. cluster   — group genomes within each snapshot into species
   3. link      — connect species across adjacent snapshots by genome similarity
   4. plot      — render the tree of life with body plan thumbnails
 
@@ -18,9 +18,14 @@ Run individual stages:
 Or all at once:
     python tools/tree_of_life.py <snapshot_dir> --all
 
+To draw the same saved history as the overview, including verified handoffs:
+    python tools/tree_of_life.py <run_dir> --history
+
 Requirements:
     pip install pyarrow numpy matplotlib scikit-learn scipy
 """
+
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -34,6 +39,15 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
+
+if __package__:
+    from .death_log import death_fields, EXACT, LEGACY
+    from .species_colors import lineage_colors
+    from .tree_layout import checkpoint_routes, planar_snapshot_links
+else:
+    from death_log import death_fields, EXACT, LEGACY
+    from species_colors import lineage_colors
+    from tree_layout import checkpoint_routes, planar_snapshot_links
 
 _root = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.join(_root, "src", "python"))
@@ -60,11 +74,7 @@ except ImportError:
     print("matplotlib required:  pip install matplotlib", file=sys.stderr)
     sys.exit(1)
 
-try:
-    from sklearn.cluster import DBSCAN
-except ImportError:
-    print("scikit-learn required:  pip install scikit-learn", file=sys.stderr)
-    sys.exit(1)
+from plantbraingrid import species as species_model
 
 try:
     from plantbraingrid.brain_viewer import OPCODES, NUM_OPCODES, CELL_TYPE_NAMES
@@ -99,7 +109,7 @@ CELL_COSTS = {
     "TapRoot":        (12,  0,  0,  0.1,  0,     0),
     "Anther":         (10,  0,  0,  0.2,  0,     0),
     "Bark":           (0,   1,  1,  0,    0.01,  0.01),
-    "Thorn":          (5,   0,  0,  0,    0.01,  0),
+    "Thorn":          (5,   0,  0,  0,    0.01,  0.05),
     "FireStarter":    (30,  0,  0,  0,    0,     0),
     "StoreEnergy":    (10,  0,  0,  0,    0.02,  0),
     "StoreWater":     (10,  0,  0,  0,    0.02,  0),
@@ -188,6 +198,13 @@ def _compute_body_costs(plan: dict[str, int]):
     total_maint = [0.0, 0.0, 0.0]
     for name, count in plan.items():
         costs = CELL_COSTS.get(name, (0, 0, 0, 0, 0, 0))
+        if name == "Thorn":
+            try:
+                from _plantbraingrid import get_config
+            except ImportError:
+                pass  # Plot can also use cached data without native bindings.
+            else:
+                costs = (*costs[:5], get_config().thorn_costs.maintain_nutrients)
         income = CELL_INCOME.get(name, (0, 0, 0))
         total_build[0] += costs[0] * count
         total_build[1] += costs[1] * count
@@ -232,14 +249,6 @@ def cluster_order(dist: np.ndarray) -> np.ndarray:
         return np.arange(len(dist))
 
 
-def make_palette(n: int) -> list:
-    base = (
-        [plt.get_cmap("tab20")(i) for i in range(20)]
-        + [plt.get_cmap("tab20b")(i) for i in range(20)]
-    )
-    return [base[i % len(base)] for i in range(max(n, 1))]
-
-
 # ---------------------------------------------------------------------------
 # Save-file header reader
 # ---------------------------------------------------------------------------
@@ -253,7 +262,7 @@ def read_save_header(path: str) -> dict:
     if len(data) < 40:
         raise ValueError(f"Save file too short: {path}")
     magic, version = struct.unpack_from("<II", data, 0)
-    if magic != 0x50424753 or version not in (1, 2, 3, 4):
+    if magic != 0x50424753 or version not in (1, 2, 3, 4, 5):
         raise ValueError(f"Invalid save file (magic=0x{magic:08X}, version={version}): {path}")
     w, h = struct.unpack_from("<II", data, 24)
     seed, = struct.unpack_from("<Q", data, 32)
@@ -332,7 +341,11 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
         ("nutrients",  pa.float32()),
         ("age",        pa.int64()),
         ("cell_count", pa.int32()),
-    ])
+        ("death_cause", pa.string()),
+        ("death_source_id", pa.uint64()),
+        ("death_resource_mask", pa.uint8()),
+    ], metadata={b"death_attribution":
+                 (EXACT if hasattr(pbg.Plant, "death_cause") else LEGACY).encode()})
     genomes_schema = pa.schema([
         ("plant_id",  pa.int64()),
         ("tick_born", pa.int64()),
@@ -448,7 +461,7 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
             tick=current_tick[0], event="birth", plant_id=p.id(),
             x=pos.x, y=pos.y,
             energy=float(res.energy), water=float(res.water), nutrients=float(res.nutrients),
-            age=p.age(), cell_count=p.cell_count(),
+            age=p.age(), cell_count=p.cell_count(), **death_fields(),
         )
         genome_bytes = bytes(p.brain().memory()[:GENOME_BYTES])
         sinks["genomes"].append(
@@ -463,7 +476,7 @@ def _run_one_sim(save_path: str, out_dir: str, ticks: int, log_every: int,
             tick=current_tick[0], event="death", plant_id=p.id(),
             x=pos.x, y=pos.y,
             energy=float(res.energy), water=float(res.water), nutrients=float(res.nutrients),
-            age=p.age(), cell_count=p.cell_count(),
+            age=p.age(), cell_count=p.cell_count(), **death_fields(p),
         )
 
     def on_seed(s):
@@ -602,11 +615,11 @@ def stage_simulate(snapshot_dir: str, output_dir: str, ticks: int,
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Cluster — DBSCAN on genomes within each snapshot
+# Stage 2: Cluster genomes within each snapshot
 # ---------------------------------------------------------------------------
 
-def _cluster_one_sim(sim_dir: str, eps: int, min_samples: int,
-                     max_plants: int, seed: int) -> dict:
+def _cluster_one_sim(sim_dir: str, eps: int | None, min_samples: int | None,
+                     max_plants: int, seed: int, resolution: str = "fine") -> dict:
     """Cluster genomes in one simulation directory. Returns cluster data."""
     genomes_path = os.path.join(sim_dir, "genomes.parquet")
     events_path = os.path.join(sim_dir, "plant_events.parquet")
@@ -659,9 +672,16 @@ def _cluster_one_sim(sim_dir: str, eps: int, min_samples: int,
     if len(genomes) < 2:
         return {"n_clusters": 0, "clusters": [], "n_plants": len(genomes)}
 
-    dist = hamming_matrix(genomes)
-    labels = DBSCAN(eps=eps, min_samples=min_samples,
-                    metric="precomputed").fit_predict(dist)
+    if eps is None:
+        labels, _ = species_model.species_labels(
+            genomes, min_size=min_samples or species_model.MIN_SPECIES_SIZE,
+            seed=seed, resolution=resolution,
+        )
+    else:
+        from sklearn.cluster import DBSCAN
+        dist = hamming_matrix(genomes)
+        labels = DBSCAN(eps=eps, min_samples=min_samples or 5,
+                        metric="precomputed").fit_predict(dist)
     n_clusters = int((labels >= 0).any() and labels.max() + 1) if len(labels) else 0
 
     # Read metadata for tick info
@@ -727,9 +747,9 @@ def _cluster_one_sim(sim_dir: str, eps: int, min_samples: int,
     }
 
 
-def stage_cluster(output_dir: str, eps: int, min_samples: int,
+def stage_cluster(output_dir: str, eps: int | None, min_samples: int | None,
                   max_plants: int, seed: int,
-                  max_workers: int = 4) -> list[dict]:
+                  max_workers: int = 4, resolution: str = "fine") -> list[dict]:
     """Cluster genomes in each simulation directory (parallel)."""
     manifest_path = os.path.join(output_dir, "sim_manifest.json")
     if not os.path.exists(manifest_path):
@@ -740,10 +760,20 @@ def stage_cluster(output_dir: str, eps: int, min_samples: int,
         manifest = json.load(f)
 
     cache_path = os.path.join(output_dir, "clusters.json")
-    if os.path.exists(cache_path):
-        print(f"  Cluster cache found: {cache_path}")
-        with open(cache_path) as f:
-            return json.load(f)
+    meta_path = os.path.join(output_dir, "cluster_method.json")
+    params = {
+        "method": species_model.SPECIES_METHOD_VERSION if eps is None else "dbscan",
+        "resolution": resolution if eps is None else None,
+        "eps": eps, "min_samples": min_samples,
+        "max_plants": max_plants, "seed": seed, "sims": manifest["sims"],
+    }
+    if os.path.exists(cache_path) and os.path.exists(meta_path):
+        with open(meta_path) as f:
+            cached_params = json.load(f)
+        if params == cached_params:
+            print(f"  Cluster cache found: {cache_path}")
+            with open(cache_path) as f:
+                return json.load(f)
 
     sim_dir = os.path.join(output_dir, "sims")
     sim_names = manifest["sims"]
@@ -756,7 +786,7 @@ def stage_cluster(output_dir: str, eps: int, min_samples: int,
     all_clusters = [None] * n
     with ProcessPoolExecutor(max_workers=max_workers) as pool:
         futures = {
-            pool.submit(_cluster_one_sim, sd, eps, min_samples, max_plants, seed): idx
+            pool.submit(_cluster_one_sim, sd, eps, min_samples, max_plants, seed, resolution): idx
             for idx, sd in enumerate(sim_dirs)
         }
         for i, future in enumerate(as_completed(futures)):
@@ -773,6 +803,8 @@ def stage_cluster(output_dir: str, eps: int, min_samples: int,
 
     with open(cache_path, "w") as f:
         json.dump(all_clusters, f)
+    with open(meta_path, "w") as f:
+        json.dump(params, f)
 
     return all_clusters
 
@@ -848,18 +880,21 @@ def stage_link(output_dir: str, link_eps: int,
                max_workers: int = 4) -> list[dict]:
     """Link species across adjacent snapshots by genome similarity (parallel)."""
     cache_path = os.path.join(output_dir, "links.json")
-    if os.path.exists(cache_path):
-        print(f"  Link cache found: {cache_path}")
-        with open(cache_path) as f:
-            return json.load(f)
-
     clusters_path = os.path.join(output_dir, "clusters.json")
     if not os.path.exists(clusters_path):
         print("[ERR] clusters.json not found. Run --cluster first.", file=sys.stderr)
         sys.exit(1)
 
-    with open(clusters_path) as f:
-        all_clusters = json.load(f)
+    with open(clusters_path, "rb") as f:
+        cluster_data = f.read()
+    cache_key = {"clusters": hashlib.sha256(cluster_data).hexdigest(), "link_eps": link_eps}
+    if os.path.exists(cache_path):
+        with open(cache_path) as f:
+            cached = json.load(f)
+        if cached.get("cache_key") == cache_key:
+            print(f"  Link cache found: {cache_path}")
+            return cached
+    all_clusters = json.loads(cluster_data)
 
     # Assign global IDs to each species (must be sequential)
     global_id = 0
@@ -871,7 +906,7 @@ def stage_link(output_dir: str, link_eps: int,
     # Link adjacent pairs in parallel
     n_pairs = len(all_clusters) - 1
     if n_pairs <= 0:
-        result = {"all_clusters": all_clusters, "links": []}
+        result = {"all_clusters": all_clusters, "links": [], "cache_key": cache_key}
         with open(cache_path, "w") as f:
             json.dump(result, f)
         print("  0 links (only one snapshot)")
@@ -907,7 +942,7 @@ def stage_link(output_dir: str, link_eps: int,
             deduped.append(l)
     links = deduped
 
-    result = {"all_clusters": all_clusters, "links": links}
+    result = {"all_clusters": all_clusters, "links": links, "cache_key": cache_key}
     with open(cache_path, "w") as f:
         json.dump(result, f)
 
@@ -1104,6 +1139,12 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
 
     with open(links_path) as f:
         data = json.load(f)
+    clusters_path = os.path.join(output_dir, "clusters.json")
+    if data.get("cache_key") and os.path.exists(clusters_path):
+        with open(clusters_path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if digest != data["cache_key"]["clusters"]:
+            sys.exit("[ERR] Clusters changed since links.json was generated. Run --link first.")
 
     all_clusters = data["all_clusters"]
     links = data["links"]
@@ -1120,144 +1161,39 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
 
     n_snaps = len(all_clusters)
 
-    # Compute layout: X = position within snapshot, Y = snapshot index (time)
-    # Group nodes by snapshot
-    snap_groups = {}
-    for gid, snap_idx, cluster, snap in nodes:
-        snap_groups.setdefault(snap_idx, []).append((gid, cluster, snap))
+    layers = [[] for _ in all_clusters]
+    node_rows = {}
+    for gid, snap_idx, _, _ in nodes:
+        layers[snap_idx].append(gid)
+        node_rows[gid] = snap_idx
 
-    # Build adjacency from links for ordering
-    # neighbors_above[gid] = list of gids in the previous snapshot row
-    # neighbors_below[gid] = list of gids in the next snapshot row
-    neighbors_above: dict[int, list[int]] = {}
-    neighbors_below: dict[int, list[int]] = {}
-    for link in links:
-        a, b = link["from_global_id"], link["to_global_id"]
-        neighbors_below.setdefault(a, []).append(b)
-        neighbors_above.setdefault(b, []).append(a)
-
-    # Initial ordering: just the order they appear in snap_groups
-    snap_order: dict[int, list[int]] = {}  # snap_idx -> [gid, ...]
-    sorted_snaps = sorted(snap_groups.keys())
-    for snap_idx in sorted_snaps:
-        snap_order[snap_idx] = [gid for gid, _c, _s in snap_groups[snap_idx]]
-
-    def _assign_positions(snap_order):
-        """Convert ordering lists to (x, y) positions."""
-        positions = {}
-        for snap_idx, gids in snap_order.items():
-            n = len(gids)
-            for i, gid in enumerate(gids):
-                positions[gid] = ((i + 0.5) / max(n, 1) * max_species_in_row,
-                                  snap_idx)
-        return positions
-
-    def _count_crossings(snap_order, links):
-        """Count edge crossings between all adjacent layer pairs."""
-        positions = _assign_positions(snap_order)
-        crossings = 0
-        for si in range(len(sorted_snaps) - 1):
-            sa, sb = sorted_snaps[si], sorted_snaps[si + 1]
-            # Collect edges between these two layers as (xa, xb) pairs
-            edges = []
-            for link in links:
-                a, b = link["from_global_id"], link["to_global_id"]
-                if a in positions and b in positions:
-                    ya, yb = positions[a][1], positions[b][1]
-                    if (ya == sa and yb == sb):
-                        edges.append((positions[a][0], positions[b][0]))
-                    elif (ya == sb and yb == sa):
-                        edges.append((positions[b][0], positions[a][0]))
-            # Count crossings: two edges (a1,b1) and (a2,b2) cross iff
-            # (a1 < a2) != (b1 < b2)
-            for i in range(len(edges)):
-                for j in range(i + 1, len(edges)):
-                    if (edges[i][0] < edges[j][0]) != (edges[i][1] < edges[j][1]):
-                        crossings += 1
-        return crossings
-
-    # Barycenter heuristic: sweep down then up, multiple passes
-    max_species_in_row = max(len(v) for v in snap_groups.values()) if snap_groups else 1
-
-    def _reorder_layer(snap_idx, neighbor_map, ref_positions):
-        """Reorder a layer by barycenter of its neighbors' x-positions."""
-        gids = snap_order[snap_idx]
-        barycenters = {}
-        for gid in gids:
-            nbrs = neighbor_map.get(gid, [])
-            xs = [ref_positions[n][0] for n in nbrs if n in ref_positions]
-            barycenters[gid] = sum(xs) / len(xs) if xs else float('inf')
-        # Sort by barycenter; nodes with no neighbors keep relative order
-        has_bc = [(gid, barycenters[gid]) for gid in gids
-                  if barycenters[gid] != float('inf')]
-        no_bc = [gid for gid in gids if barycenters[gid] == float('inf')]
-        has_bc.sort(key=lambda t: t[1])
-        snap_order[snap_idx] = [gid for gid, _ in has_bc] + no_bc
-
-    for _pass in range(4):
-        positions = _assign_positions(snap_order)
-        # Sweep downward: reorder each layer based on parents above
-        for si in range(1, len(sorted_snaps)):
-            _reorder_layer(sorted_snaps[si], neighbors_above, positions)
-            positions = _assign_positions(snap_order)
-        # Sweep upward: reorder each layer based on children below
-        for si in range(len(sorted_snaps) - 2, -1, -1):
-            _reorder_layer(sorted_snaps[si], neighbors_below, positions)
-            positions = _assign_positions(snap_order)
-
-    # Assign final positions
-    node_positions = _assign_positions(snap_order)
-
-    # Figure dimensions
+    max_species_in_row = max(map(len, layers))
     fig_width = max(12, max_species_in_row * 2.5)
     fig_height = max(8, n_snaps * 2.0)
+    x, drawn_links = planar_snapshot_links(
+        layers, node_rows, links, max_species_in_row,
+        vertical_step=(fig_height / n_snaps) / (fig_width / max_species_in_row),
+    )
+    node_positions = {gid: (position, node_rows[gid]) for gid, position in x.items()}
+    if len(drawn_links) < len(links):
+        print(f"  Showing {len(drawn_links)} of {len(links)} links in the crossing-free tree")
 
     fig, ax_main = plt.subplots(figsize=(fig_width, fig_height))
     ax_main.set_facecolor("#0a0a0a")
 
-    # Draw links first (behind nodes)
-    for link in links:
-        from_gid = link["from_global_id"]
-        to_gid = link["to_global_id"]
-        if from_gid in node_positions and to_gid in node_positions:
-            x0, y0 = node_positions[from_gid]
-            x1, y1 = node_positions[to_gid]
-            dist = link["distance"]
-            # Thicker = closer relationship
-            lw = max(0.5, 3.0 - dist / 100.0)
-            alpha = max(0.2, 1.0 - dist / 500.0)
-            ax_main.plot([x0, x1], [y0, y1], color="white", linewidth=lw,
-                         alpha=alpha, zorder=1)
+    # One uniform card geometry gives every edge a clear corridor and
+    # keeps the compact lane positions independent of thumbnail content.
+    node_size_inches, node_height_inches = 1.25, 1.52
+    parents = {}
+    for link in sorted(links, key=lambda edge: (edge["distance"], edge["from_global_id"])):
+        source, target = link["from_global_id"], link["to_global_id"]
+        if source in node_rows and target in node_rows and node_rows[target] == node_rows[source] + 1:
+            parents.setdefault(target, source)
+    sizes = {gid: cluster.get("size", 0) for gid, _, cluster, _ in nodes}
+    assignment = lineage_colors(layers, parents, sizes)
 
-    # Draw species nodes with inset body plan thumbnails
-    node_size_inches = 1.2  # size of each body plan thumbnail
-
-    palette = make_palette(len(nodes))
-
-    for idx, (gid, snap_idx, cluster, snap) in enumerate(nodes):
-        x, y = node_positions[gid]
-        color = palette[idx % len(palette)]
-        size = cluster.get("size", 0)
-
-        # Draw a colored marker for the node
-        ax_main.scatter([x], [y], s=300, c=[color], zorder=3,
-                        edgecolors="white", linewidths=0.5)
-
-        # Add text annotation
-        label = f"n={size}"
-        ax_main.annotate(label, (x, y), textcoords="offset points",
-                         xytext=(0, -18), ha="center", fontsize=6,
-                         color="white", zorder=4)
-
-    # Y-axis: time labels (tick numbers from snapshots)
-    y_ticks = []
-    y_labels = []
-    for snap_idx in sorted(snap_groups.keys()):
-        snap_data = snap_groups[snap_idx][0][2]  # first cluster's snap
-        # Get start_tick from snap metadata
-        start_tick = all_clusters[snap_idx].get("start_tick", 0)
-        y_ticks.append(snap_idx)
-        y_labels.append(f"t={start_tick:,}")
+    y_ticks = list(range(n_snaps))
+    y_labels = [f"t={snap.get('start_tick', 0):,}" for snap in all_clusters]
 
     ax_main.set_yticks(y_ticks)
     ax_main.set_yticklabels(y_labels, fontsize=7)
@@ -1270,7 +1206,7 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
 
     # Add stats legend
     total_species = len(nodes)
-    total_links = len(links)
+    total_links = len(drawn_links)
     legend_text = f"{total_species} species  |  {total_links} links  |  {n_snaps} snapshots"
     ax_main.text(0.5, -0.02, legend_text, transform=ax_main.transAxes,
                  ha="center", fontsize=9, color="gray")
@@ -1281,27 +1217,47 @@ def stage_plot(output_dir: str, dpi: int = 150, max_workers: int = 4):
     # then place inset body plan thumbnails at each node position.
     fig.canvas.draw()
 
-    for idx, (gid, snap_idx, cluster, snap) in enumerate(nodes):
-        x_data, y_data = node_positions[gid]
+    from matplotlib.path import Path
+    from matplotlib.patches import PathPatch
+
+    # Translate physical card size into the final, frozen main-axis units.
+    origin, unit = ax_main.transData.transform([(0, 0), (1, 1)])
+    half_w = 0.5 * node_size_inches * fig.dpi / (unit[0] - origin[0])
+    half_h = 0.5 * node_height_inches * fig.dpi / (unit[1] - origin[1])
+    edge_ids = [(link["from_global_id"], link["to_global_id"]) for link in drawn_links]
+    routes = checkpoint_routes(node_positions, edge_ids, half_width=half_w, half_height=half_h)
+    for link, (parent, child), vertices in zip(drawn_links, edge_ids, routes):
+        dist = link["distance"]
+        path = Path(vertices, [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4])
+        ax_main.add_patch(PathPatch(path, facecolor="none", edgecolor=assignment[child].matplotlib,
+                                    linewidth=max(0.5, 3.0 - dist / 100.0),
+                                    alpha=max(0.2, 1.0 - dist / 500.0),
+                                    capstyle="butt", zorder=1, gid=f"branch-{parent}-{child}"))
+
+    for gid, snap_idx, cluster, snap in nodes:
+        x, y = node_positions[gid]
+        color = assignment[gid].matplotlib
+        ax_main.add_patch(Rectangle((x - half_w, y - half_h), 2 * half_w, 2 * half_h,
+                                    facecolor="black", edgecolor=color, linewidth=1.6,
+                                    zorder=3, gid=f"node-{gid}"))
+        ax_main.text(x, y + 0.78 * half_h, f"n={cluster.get('size', 0):,}",
+                     ha="center", va="center", fontsize=8, color="white", zorder=4,
+                     gid=f"node-label-{gid}")
         layout = cluster.get("body_layout", [])
         plan = cluster.get("body_plan", {})
-
         if not layout and not plan:
+            ax_main.text(x, y, "no plan", ha="center", va="center", fontsize=7,
+                         color="#888888", zorder=4)
             continue
 
-        # Convert data coordinates to figure fraction (layout is now frozen)
-        display_coords = ax_main.transData.transform((x_data, y_data))
+        display_coords = ax_main.transData.transform((x, y))
         fig_coords = fig.transFigure.inverted().transform(display_coords)
-
-        inset_w = node_size_inches / fig_width
-        inset_h = node_size_inches / fig_height
-
+        inset_w, inset_h = 1.12 / fig_width, 1.12 / fig_height
         inset_ax = fig.add_axes([
             fig_coords[0] - inset_w / 2,
-            fig_coords[1] - inset_h / 2,
+            fig_coords[1] - inset_h / 2 - 0.08 / fig_height,
             inset_w, inset_h,
         ], zorder=5)
-
         _draw_body_plan_thumbnail(inset_ax, layout, plan)
 
     img_dir = os.path.join(output_dir, "images")
@@ -1492,7 +1448,10 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("snapshot_dir",
-                        help="Directory containing save-file snapshots")
+                        help="Directory containing save-file snapshots, or a run directory for --history")
+    parser.add_argument("--history", action="store_true",
+                        help="Render the overview tree from a run's verified checkpoint history")
+    parser.add_argument("--until", type=int, help="Last checkpoint tick to include with --history")
     parser.add_argument("--output", type=str, default=None,
                         help="Output directory (default: <snapshot_dir>_tree)")
     parser.add_argument("--all", action="store_true",
@@ -1500,7 +1459,7 @@ def main():
     parser.add_argument("--simulate", action="store_true",
                         help="Stage 1: run simulations from save files")
     parser.add_argument("--cluster", action="store_true",
-                        help="Stage 2: DBSCAN cluster genomes within each snapshot")
+                        help="Stage 2: group genomes within each snapshot")
     parser.add_argument("--link", action="store_true",
                         help="Stage 3: link species across adjacent snapshots")
     parser.add_argument("--plot", action="store_true",
@@ -1515,12 +1474,14 @@ def main():
                         help="Max parallel workers for all stages (default: CPU count / 2)")
 
     # Clustering params
-    parser.add_argument("--eps", type=int, default=200,
-                        help="DBSCAN eps: max byte difference for same species")
-    parser.add_argument("--min-samples", type=int, default=5,
-                        help="DBSCAN min_samples")
-    parser.add_argument("--max-plants", type=int, default=5000,
-                        help="Subsample if more plants than this per snapshot")
+    parser.add_argument("--resolution", choices=("fine", "coarse"), default="fine",
+                        help="Resolution of automatic genome grouping")
+    parser.add_argument("--eps", type=int, default=None,
+                        help="Use legacy DBSCAN with this maximum byte distance")
+    parser.add_argument("--min-samples", type=int, default=None,
+                        help="Minimum group size (automatic: 10, DBSCAN: 5)")
+    parser.add_argument("--max-plants", type=int,
+                        help="Subsample above this population (history: 6000, staged pipeline: 5000)")
     parser.add_argument("--seed", type=int, default=0,
                         help="RNG seed for subsampling")
 
@@ -1534,6 +1495,50 @@ def main():
     args = parser.parse_args()
 
     snapshot_dir = os.path.abspath(args.snapshot_dir)
+    if args.history:
+        if any((args.all, args.simulate, args.cluster, args.link, args.plot, args.eps is not None)):
+            parser.error("--history is a separate tree renderer with automatic species grouping")
+        if __package__:
+            from .generate_overview import checkpoint_lineage, plot_tree_of_life
+        else:
+            from generate_overview import checkpoint_lineage, plot_tree_of_life
+        binding_dir = os.path.join(snapshot_dir, "sim_build")
+        binding = sys.modules.get("_plantbraingrid")
+        if not binding or os.path.realpath(os.path.dirname(binding.__file__)) != os.path.realpath(binding_dir):
+            from pathlib import Path
+            candidates = list(Path(binding_dir).glob("_plantbraingrid*.so"))
+            if len(candidates) != 1:
+                parser.error("--history requires the run's saved simulation build")
+            # Some plotting imports have already loaded the development
+            # extension. Preload the archived one in a fresh process.
+            bootstrap = (
+                "from pathlib import Path\n"
+                "import runpy, sys\n"
+                "binding, script, *args = sys.argv[1:]\n"
+                "sys.path[:0] = [str(Path(binding).parent), str(Path(script).parent)]\n"
+                "import _plantbraingrid\n"
+                "if Path(_plantbraingrid.__file__).resolve() != Path(binding).resolve():\n"
+                "    raise SystemExit('Could not load the archived simulation build')\n"
+                "sys.argv = [script, *args]\n"
+                "runpy.run_path(script, run_name='__main__')\n"
+            )
+            os.execv(sys.executable, [sys.executable, "-P", "-c", bootstrap,
+                                     str(candidates[0]), os.path.abspath(__file__), *sys.argv[1:]])
+        history = checkpoint_lineage(
+            snapshot_dir, None, args.min_samples if args.min_samples is not None else 10,
+            args.seed, args.ticks, .5, 300, workers=args.workers, resolution=args.resolution,
+            through_tick=args.until,
+            max_plants=args.max_plants if args.max_plants is not None else species_model.MAX_CLUSTERED,
+        )
+        output = os.path.abspath(args.output or os.path.join(snapshot_dir, "analysis", "checkpoint_tree"))
+        img_dir = os.path.join(output, "images")
+        os.makedirs(img_dir, exist_ok=True)
+        image, _ = plot_tree_of_life(history, img_dir)
+        if not image:
+            parser.error("No readable checkpoint history with species")
+        print(os.path.join(output, image))
+        return
+
     output_dir = args.output or (snapshot_dir.rstrip("/") + "_tree")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -1550,9 +1555,11 @@ def main():
         stage_simulate(snapshot_dir, output_dir, args.ticks, args.log_every, max_workers)
 
     if run_all or args.cluster:
-        print(f"\n=== Stage 2: Cluster (eps={args.eps}, min_samples={args.min_samples}) ===")
-        stage_cluster(output_dir, args.eps, args.min_samples, args.max_plants, args.seed,
-                      max_workers=max_workers)
+        method = f"DBSCAN eps={args.eps}" if args.eps is not None else args.resolution
+        print(f"\n=== Stage 2: Cluster ({method}) ===")
+        stage_cluster(output_dir, args.eps, args.min_samples,
+                      args.max_plants if args.max_plants is not None else 5000, args.seed,
+                      max_workers=max_workers, resolution=args.resolution)
 
     if run_all or args.link:
         print(f"\n=== Stage 3: Link species across snapshots (link_eps={args.link_eps}) ===")

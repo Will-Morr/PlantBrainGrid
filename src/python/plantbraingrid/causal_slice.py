@@ -280,6 +280,7 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     native_path = Path(_pbg().__file__).resolve()
     with native_path.open("rb") as stream:
         native_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    step_limit = int(os.environ.get("PBG_MAX_SLICE_STEPS", DEFAULT_MAX_SLICE_STEPS))
     rows = []
     for rank, plants in picks.items():
         for plant in plants:
@@ -292,7 +293,7 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
                 father_counts = historical_fathers.get(plant, {})
                 plant_ticks = (dict(row, seeds_fathered=row.get("seeds_fathered", father_counts.get(row["tick"], 0)))
                                for row in plant_ticks)
-            result = analyze_trace_bounded(plant_ticks, brain_sizes[plant])
+            result = analyze_trace_bounded(plant_ticks, brain_sizes[plant], max_steps=step_limit)
             (root / f"{stem}_impact.json").write_text(json.dumps(result, separators=(",", ":")) + "\n")
             rows.append((rank, plant, stem, result))
     totals = Counter()
@@ -358,8 +359,11 @@ def write_impact_index(directory, picks, brain_sizes, *, context="../index.md", 
     summary = {"format": FORMAT, "plants": len(rows), "totals": dict(totals),
                "native_binding": str(native_path), "native_sha256": native_sha256,
                "slicer_sha256": SOURCE_SHA256, "slice_revision": SLICE_REVISION,
+               "slice_step_limit": step_limit,
                "roots": dict(root_counts), "picks": picks}
     if raw_only:
         summary.update(raw_only_plants=len(raw_only), raw_only_executed=sum(raw_only))
+        summary["totals"].setdefault("executed", 0)
+        summary["totals"].setdefault("retained", 0)
     (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

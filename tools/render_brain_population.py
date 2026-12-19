@@ -9,7 +9,7 @@ from pathlib import Path
 def render(capture, comparison):
     assessment = comparison["assessment"]
     groups = comparison["groups"]
-    cross = {(str(r["left"]), str(r["right"])): r["distance"]
+    cross = {(str(r["left"]), str(r["right"])): r
              for r in comparison["cross_group"]}
     columns = sorted(groups, key=int)
     matrix = '<tr><th scope="col">Group</th>' + "".join(
@@ -21,25 +21,30 @@ def render(capture, comparison):
             if i == j:
                 cells.append('<td class="self">·</td>')
                 continue
-            value = cross.get((group, other)) if i < j else cross.get((other, group))
+            pair = cross.get((group, other)) if i < j else cross.get((other, group))
+            value = pair["distance"] if pair else None
             if value is None:
                 cells.append('<td>–</td>')
             else:
                 shade = round(8 + value * 82)
                 hint = f"S{group} and S{other} distance {value:.3f}"
+                representative = pair.get("representative_distance")
+                alternate = "" if representative is None else f"{representative:.3f}"
                 cells.append(f'<td style="--shade:{shade}%"><button type="button" tabindex="-1" '
                              f'title="{hint}" aria-label="{hint}" data-pair="{hint}" '
-                             f'data-left="{group}" data-right="{other}"></button></td>')
+                             f'data-left="{group}" data-right="{other}" data-full="{value:.3f}" '
+                             f'data-representative="{alternate}"></button></td>')
         matrix += f'<tr><th scope="row">S{int(group)}</th>{"".join(cells)}</tr>'
     flags = [
         ("usual_range", "Within peer range"),
-        ("unusual_profile", "Unusual profile"),
+        ("unusual_profile", "Seasonal deviation"),
         ("insufficient_observation", "Insufficient season coverage"),
         ("insufficient_peers", "Too few named peers"),
         ("unnamed_group", "Outside named groups"),
+        ("slice_budget_exceeded", "Raw only (slice limit)"),
     ]
     counts = "".join(f"<li><strong>{assessment.get(k, 0):,}</strong> {escape(label)}</li>"
-                     for k, label in flags)
+                     for k, label in flags if assessment.get(k, 0) or k != "slice_budget_exceeded")
     options = "".join(f'<option value="{k}">S{k}</option>' for k in columns)
     comparable = sorted((entry for entry in comparison["cross_group"]
                          if entry["distance"] is not None), key=lambda entry: entry["distance"])
@@ -47,7 +52,7 @@ def render(capture, comparison):
     if comparable:
         closest, farthest = comparable[0], comparable[-1]
         extremes = (
-            f"<p><small>Closest S{closest['left']} and S{closest['right']} "
+            f"<p><small>All profiles · Closest S{closest['left']} and S{closest['right']} "
             f"({closest['distance']:.2f}) · Most different S{farthest['left']} and "
             f"S{farthest['right']} ({farthest['distance']:.2f})</small></p>"
         )
@@ -78,18 +83,32 @@ small{{opacity:.82}}
 <div class="grid"><table aria-label="Pairwise execution profile distance"><tbody>{matrix}</tbody></table></div>
 <p><label>Compare <select id="left">{options}</select></label>
 <label>with <select id="right">{options}</select></label>
+<label>Profiles <select id="view"><option value="full">All observed</option>
+<option value="representative">Representative</option></select></label>
 <small id="pair" role="status"></small></p>
 {extremes}
-<p><small>{capture["zero_vm_ticks"]:,} residents died before any VM tick could be observed. Unusual profiles remain included. Rare confirmed actions are tracked separately in the report.</small></p>
+<p><small>{capture["zero_vm_ticks"]:,} residents had no observed VM execution. The matrix keeps all eligible profiles; the separate representative view excludes only {comparison.get("severe_residents", 0):,} severe cases. Rare confirmed actions stay visible.</small></p>
 </main><script>
 const left = document.querySelector("#left");
 const right = document.querySelector("#right");
+const view = document.querySelector("#view");
 const pairText = document.querySelector("#pair");
+const cells = [...document.querySelectorAll("[data-pair]")];
+function updateMatrix() {{
+  for (const cell of cells) {{
+    const value = cell.dataset[view.value];
+    const hint = value ? `S${{cell.dataset.left}} and S${{cell.dataset.right}} distance ${{value}}`
+      : "No comparable observations";
+    cell.title = hint;
+    cell.setAttribute("aria-label", hint);
+    cell.parentElement.style.setProperty("--shade", value ? `${{Math.round(8 + 82 * value)}}%` : "0%");
+  }}
+}}
 function updatePair() {{
-  const pair = [...document.querySelectorAll("[data-pair]")].find(
+  const pair = cells.find(
     (cell) => cell.dataset.left === left.value && cell.dataset.right === right.value
   );
-  pairText.textContent = pair?.dataset.pair ??
+  pairText.textContent = pair?.title ??
     (left.value === right.value ? "Same group" : "No comparable observations");
 }}
 document.querySelector("table").addEventListener("click", (event) => {{
@@ -102,6 +121,10 @@ document.querySelector("table").addEventListener("click", (event) => {{
 }});
 left.addEventListener("change", updatePair);
 right.addEventListener("change", updatePair);
+view.addEventListener("change", () => {{
+  updateMatrix();
+  updatePair();
+}});
 if (right.options.length > 1) right.selectedIndex = 1;
 updatePair();
 </script></html>'''

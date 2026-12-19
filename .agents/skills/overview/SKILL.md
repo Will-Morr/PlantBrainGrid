@@ -1,0 +1,22 @@
+---
+name: overview
+description: Generate or reuse the fine-grained PlantBrainGrid overview at the active run's newest saved checkpoint and interpret it in T3. Use for /overview or an explicit request for this run report.
+---
+
+Have a `gpt-6.2-sol` subagent do all execution and evidence inspection. If already the designated Sol worker, run the helper directly from the PlantBrainGrid checkout:
+
+```sh
+venv/bin/python tools/run_analysis_skill.py overview
+```
+
+Use `brains` instead if both skills were requested in this user turn. That single invocation pins one checkpoint and ensures its overview before its brain review. The helper also accepts an explicit `--run` and `--snapshot-tick` when the user requests a particular archive.
+
+Have Sol return the JSON links and quantitative evidence from the output, pinned checkpoint and available replay logs. The parent first displays the local Markdown report and useful figures as clickable T3 file links, then provides its own interpretation automatically. Distinguish the saved snapshot, replay observations and live progress. Leave existing written reports intact and report any concrete verification blocker.
+
+For the T3 presentation, include both native death-location heatmaps inline. Use the actual published `overview` path from the helper result, including its regenerated directory when applicable:
+
+```sh
+venv/bin/python tools/render_death_atlases.py /absolute/path/to/published/overview.md
+```
+
+Preview the returned HTML with T3 `html_preview`, then use `html_render` at the reported height. This view switches between causes and resource operations and allows enlargement. Keep the native PNG links available in the overview. Interpret the maps as event counts from the replay window. Local risk requires plant-time exposure.

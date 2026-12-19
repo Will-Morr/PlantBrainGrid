@@ -12,8 +12,8 @@ see the same plants born at the same ticks):
 1. Survey. Run --ticks ticks untraced, recording every birth (tick and
    genome) and death. Plants born in the window that lived at least
    --min-life ticks (or the longest-lived, if too few did) are candidates.
-   Each candidate joins the checkpoint species whose genomes it is closest to
-   on average, if within the species cut (the rule species_labels uses).
+   Each candidate joins the closest eligible checkpoint species based on
+   its mean distance to that species' reference genomes.
    Per species, picks stay typical: candidates are ranked by bytes differing
    from the species' consensus genome (bytewise mode of its checkpoint
    plants), the most typical is taken first, then farthest-point sampling
@@ -25,8 +25,8 @@ see the same plants born at the same ticks):
    tracing never changes results), and all picked plants are traced side by
    side until they die or the window ends.
 
-Output under <run>/analysis/<tick>/brains/ (with `checkpoint`, a copy of the
-save, so the review can be replayed after sim_backup/ has thinned it):
+Fine output goes under <run>/analysis/<tick>/fine/brains/ (with `checkpoint`,
+a saved copy for replay if sim_backup/ thins the original):
 
   S<k>/<plant>_probe.txt   brain_probe's full report of the plant's traced
                            life (live code, branches, memory, actions)
@@ -42,11 +42,13 @@ Usage:
 """
 
 import argparse
+import gzip
 import json
 import os
 import sys
+from pathlib import Path
 import time
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -68,12 +70,15 @@ def _checkpoint(run: str, tick: Optional[int]) -> str:
     return os.path.join(backup, name)
 
 
-def species_reference(sim, seed: int = 0, sample: int = 80):
-    """The checkpoint's species: ({rank: genome sample}, {rank: size}, cut)."""
+def species_reference(sim, seed: int = 0, sample: int = 80, *, resolution="fine",
+                      threshold=None, min_size=10, max_plants=6000):
+    """The checkpoint's reference genomes, group sizes and grouping metadata."""
     from plantbraingrid.species import species_labels
     plants = [p for p in sim.plants() if p.is_alive()]
-    mem = np.stack([np.frombuffer(p.brain().memory(), dtype=np.uint8) for p in plants])
-    labels, info = species_labels(mem, seed=seed)
+    mem = np.stack([np.frombuffer(p.brain().memory(), dtype=np.uint8) for p in plants]) \
+        if plants else np.empty((0, 0), dtype=np.uint8)
+    labels, info = species_labels(mem, seed=seed, resolution=resolution, threshold=threshold,
+                                 min_size=min_size, max_plants=max_plants)
     rng = np.random.default_rng(seed)
     ref, sizes = {}, {}
     for k in range(int(labels.max()) + 1 if (labels >= 0).any() else 0):
@@ -82,7 +87,7 @@ def species_reference(sim, seed: int = 0, sample: int = 80):
         if len(idx) > sample:
             idx = rng.choice(idx, sample, replace=False)
         ref[k + 1] = mem[idx]
-    return ref, sizes, float(info["cut"])
+    return ref, sizes, info
 
 
 def survey(save: str, ticks: int) -> dict:
@@ -113,20 +118,20 @@ def survey(save: str, ticks: int) -> dict:
     return {"start": start, "end": end, "born": born}
 
 
-def pick_newborns(born: dict, ref: dict, cut: float, per_species: int, min_life: int,
+def pick_newborns(born: dict, ref: dict, group_cuts, per_species: int, min_life: int,
                   pool: int = 30) -> Dict[int, List[int]]:
     """{species rank: [plant ids]} from the survey's newborns."""
     ids = list(born)
-    if not ids:
-        return {}
+    if not ids or not ref:
+        return {rank: [] for rank in ref}
+    from plantbraingrid.species import assign_species
+
     genomes = np.stack([born[i]["genome"] for i in ids])
     ranks = sorted(ref)
-    mean_d = np.stack([(genomes[:, None, :] != ref[r][None, :, :]).sum(axis=2).mean(axis=1)
-                       for r in ranks], axis=1)
-    best = mean_d.argmin(axis=1)
+    labels = assign_species(genomes, [ref[r] for r in ranks], group_cuts)
     out = {}
     for j, r in enumerate(ranks):
-        members = [ids[i] for i in np.flatnonzero((best == j) & (mean_d[:, j] <= cut))]
+        members = [ids[i] for i in np.flatnonzero(labels == j)]
         if not members:
             out[r] = []
             continue
@@ -149,21 +154,92 @@ def pick_newborns(born: dict, ref: dict, cut: float, per_species: int, min_life:
     return out
 
 
-def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birth: dict) -> dict:
+_CELL_KINDS = {"PlaceCell": 0, "RemoveCell": 1, "ToggleCell": 2}
+_CELL_OUTCOMES = ("committed", "contested", "renewed", "paid", "paid",
+                  "committed", "no-effect", "committed", "no-effect", "paid")
+
+
+def _outcome_resolver(records):
+    """Align committed cell telemetry to this brain's first queued tile actions."""
+    by_tile = defaultdict(deque)
+    for kind, dx, dy, result in records:
+        by_tile[kind, dx, dy].append(_CELL_OUTCOMES[result]
+                                    if 0 <= result < len(_CELL_OUTCOMES) else "unknown")
+
+    def resolve(actions, primary, emitted):
+        seed_count = sum(a["type"] == "LaunchSeed" for a in actions)
+        first_by_tile = {}
+        contested_place = set()
+        outcomes = []
+        for action in actions:
+            kind = _CELL_KINDS.get(action["type"])
+            if kind is None:
+                if action["type"] == "LaunchSeed" and seed_count == emitted:
+                    outcomes.append("committed")
+                else:
+                    outcomes.append("unknown")
+                continue
+            x, y = action["position"]
+            tile = x - primary[0], y - primary[1]
+            if kind != 2 and tile in first_by_tile:
+                first = first_by_tile[tile]
+                if kind == 0 and first == "contested" and tile not in contested_place:
+                    # If a remove was first, the first later placement still pays.
+                    contested_place.add(tile)
+                    outcomes.append("paid")
+                else:
+                    outcomes.append("unknown" if first == "unknown" else "no-effect")
+                continue
+            matching = by_tile[kind, *tile]
+            outcome = matching.popleft() if matching else "unknown"
+            if kind != 2:
+                first_by_tile[tile] = outcome
+                if kind == 0:
+                    contested_place.add(tile)
+            outcomes.append(outcome)
+        return outcomes
+
+    return resolve
+
+
+def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birth: dict, *, trace_dir=None) -> dict:
     """Pass 2: rerun the window, tracing every target plant from its birth.
     targets: {plant: species rank}. Returns {plant: probe report}."""
     from plantbraingrid.brain_probe import ProbeRecorder, load_save
     sim, _ = load_save(save)
     pending, active, reports = [], {}, {}
     seeds = Counter()
+    fathers = defaultdict(list)
+    sired = Counter()
+    streams = {}
+    if trace_dir is not None:
+        sim.enable_cell_action_log(True)
+
+    def on_seed(seed):
+        if trace_dir is not None and seed.father_id in active and seed.father_id != seed.mother_id:
+            sired[seed.father_id] += 1
+        if seed.mother_id in active:
+            seeds[seed.mother_id] += 1
+            if trace_dir is not None:
+                fathers[seed.mother_id].append(seed.father_id)
+
     sim.on_plant_birth(lambda p: pending.append((p.id(), sim.world().tick()))
                        if p.id() in targets else None)
-    sim.on_seed_launch(lambda s: seeds.update([s.mother_id]) if s.mother_id in active else None)
+    sim.on_seed_launch(on_seed)
     deaths = {}
+    terminal = {}
+    terminal_no_vm = set()
     age_limit = _pbg().get_config().max_plant_age
 
     def on_death(p):
         if p.id() in targets:
+            if trace_dir is not None and p.id() in active:
+                last = p.brain().last_trace()
+                if last and "world_tick" in last:
+                    if last["world_tick"] == sim.world().tick():
+                        terminal[p.id()] = last
+                    else:
+                        terminal_no_vm.add(p.id())
             r = p.resources()
             deaths[p.id()] = {"tick": sim.world().tick(), "age": p.age(),
                               "cause": death_cause(r.energy, r.water, r.nutrients, p.age(),
@@ -179,13 +255,33 @@ def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birt
                     reports[pid] = rec.report_now(sim)
                     del active[pid]
             seeds.clear()
+            fathers.clear()
+            sired.clear()
             sim.advance_tick()
+            cell_records = defaultdict(list)
+            if trace_dir is not None:
+                batch = sim.take_cell_action_log()
+                for pid, kind, dx, dy, outcome in zip(*(batch[c] for c in
+                        ("plant_id", "kind", "dx", "dy", "outcome"))):
+                    if pid in active:
+                        cell_records[pid].append((int(kind), int(dx), int(dy), int(outcome)))
             for pid, rec in list(active.items()):
-                if not rec.after_tick(sim, seeds[pid]):
+                outcomes = _outcome_resolver(cell_records[pid]) if trace_dir is not None else None
+                if not rec.after_tick(sim, seeds[pid], outcomes=outcomes,
+                                      seed_fathers=fathers.get(pid, ()), seeds_fathered=sired[pid],
+                                      terminal_trace=terminal.pop(pid, None),
+                                      terminal_no_vm=pid in terminal_no_vm):
+                    terminal_no_vm.discard(pid)
                     reports[pid] = rec.report_now(sim)
                     del active[pid]
             for pid, born_tick in pending:
-                rec = ProbeRecorder(sim, pid)
+                sink = None
+                if trace_dir is not None:
+                    prefix = os.path.join(trace_dir, f"S{targets[pid]}", str(pid))
+                    os.makedirs(os.path.dirname(prefix), exist_ok=True)
+                    stream = streams[pid] = gzip.open(f"{prefix}_trace.jsonl.gz", "wt", compresslevel=3)
+                    sink = lambda tick, f=stream: f.write(json.dumps(tick, separators=(",", ":")) + "\n")
+                rec = ProbeRecorder(sim, pid, trace_sink=sink)
                 rec.report["born_tick"] = born_tick
                 if expected_birth.get(pid) != rec.report["born_tick"]:
                     rec.report["warning"] = (f"born in tick {rec.report['born_tick']}, "
@@ -195,6 +291,8 @@ def trace_newborns(save: str, ticks: int, targets: Dict[int, int], expected_birt
             if len(reports) == len(targets) and not active:
                 break
     finally:
+        for stream in streams.values():
+            stream.close()
         sim.on_plant_birth(lambda p: None)
         sim.on_seed_launch(lambda s: None)
         sim.on_plant_death(lambda p: None)
@@ -305,7 +403,8 @@ def write_index(path: str, save: str, tick: int, sizes: dict, picks: dict, rows:
          f"{args.per_species} newborns that lived ≥ {args.min_life} ticks (else the "
          f"longest-lived): the one closest to the species' consensus genome, then others "
          f"spread out among the more typical half. Species ranks match the "
-         f"overview's S1, S2, ... Files per plant are in `S<k>/`; the written analysis is "
+         f"overview's S1, S2, ... at the same resolution. Files per plant are in `S<k>/` "
+         f"and the [pruned impact review](impact/index.md) summarizes consequences. The written analysis is "
          f"in `analysis.md`.", ""]
     for rank, plist in picks.items():
         L += [f"## S{rank} ({sizes[rank]:,} plants at the checkpoint)", ""]
@@ -346,7 +445,8 @@ def write_template(path: str, tick: int, picks: dict, by: dict) -> None:
     if os.path.exists(path):
         return
     L = [f"# Brain analysis, tick {tick:,}", "",
-         "Written from the probe reports and body cards in this folder (see index.md). "
+         "Start with the [pruned impact review](impact/index.md). Use the probe reports and "
+         "body cards for drilldown (see index.md). "
          "Every species needs every one of its traced plants covered, from birth.", ""]
     for rank, plist in picks.items():
         L += [f"## S{rank}", "", "### Strategy", "", "TODO", ""]
@@ -362,6 +462,62 @@ def write_template(path: str, tick: int, picks: dict, by: dict) -> None:
         f.write("\n".join(L))
 
 
+def enrich_impact(brain_dir, output):
+    """Trace the cached selection once and verify it against the historical review."""
+    from plantbraingrid.causal_slice import write_impact_index
+
+    brain_dir, output = Path(brain_dir), Path(output)
+    digest_report = json.loads((brain_dir / "digest.json").read_text())
+    rows = digest_report["rows"]
+    targets = {row["plant"]: row["rank"] for row in rows}
+    birthdays = {row["plant"]: row["born"] for row in rows}
+    reports = trace_newborns(str(brain_dir / "checkpoint"), digest_report["ticks"],
+                             targets, birthdays, trace_dir=output)
+    if reports.keys() != targets.keys():
+        raise ValueError("The impact replay does not match the saved brain selection")
+    sizes = {}
+    for plant, report in reports.items():
+        path = brain_dir / f"S{targets[plant]}" / f"{plant}_probe.json"
+        previous = json.loads(path.read_text())
+        for key in ("born_tick", "pace", "actions", "body_history", "death"):
+            if json.loads(json.dumps(report.get(key))) != previous.get(key):
+                raise ValueError(f"The impact replay disagrees with {path.name} on {key}")
+        sizes[plant] = report["brain_size"]
+    write_impact_index(output, digest_report["picks"], sizes)
+
+
+def reslice_newborns(brain_dir, raw_source, output):
+    """Rebuild a compact review from preserved instruction records without a VM replay."""
+    from plantbraingrid.causal_slice import write_impact_index
+    import pyarrow.parquet as pq
+
+    brain_dir, raw_source, output = map(Path, (brain_dir, raw_source, output))
+    review = json.loads((brain_dir / "digest.json").read_text())
+    sizes = {}
+    for row in review["rows"]:
+        plant, rank = row["plant"], row["rank"]
+        stem = Path(f"S{rank}") / str(plant)
+        report = json.loads((brain_dir / f"{stem}_probe.json").read_text())
+        sizes[plant] = report["brain_size"]
+        destination = output / f"{stem}_trace.jsonl.gz"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.link(raw_source / f"{stem}_trace.jsonl.gz", destination)
+    historical = None
+    capture = raw_source / "capture.json"
+    if capture.is_file():
+        copied = json.loads(capture.read_text())
+        if window := copied.get("historical_paternal_tick_window"):
+            logs = brain_dir.parents[1] / "logs" / "reproduction_events.parquet"
+            events = pq.read_table(logs, columns=["tick", "father_id", "mother_id"],
+                                   filters=[("tick", ">=", window[0]), ("tick", "<", window[1])]).to_pydict()
+            historical = defaultdict(Counter)
+            for tick, father, mother in zip(events["tick"], events["father_id"], events["mother_id"]):
+                if father in sizes and father != mother:
+                    historical[father][tick] += 1
+        (output / "capture.json").write_text(capture.read_text())
+    write_impact_index(output, review["picks"], sizes, historical_fathers=historical)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run", help="Run directory (runs/<name>)")
@@ -371,17 +527,43 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="Ticks to run after the checkpoint (both passes)")
     ap.add_argument("--min-life", type=int, default=800,
                     help="Prefer newborns that lived at least this long")
-    ap.add_argument("--out", help="Output dir (default <run>/analysis/<tick>/brains)")
+    ap.add_argument("--species-resolution", choices=("fine", "coarse"), default="fine")
+    ap.add_argument("--species-threshold", type=float,
+                    help="Override adaptive grouping with a fixed distance in bytes")
+    ap.add_argument("--min-species-size", type=int, default=10)
+    ap.add_argument("--max-plants", type=int, default=6000)
+    ap.add_argument("--seed", type=int, default=0, help="Seed for genome subsampling")
+    ap.add_argument("--out", help="Output directory (default <run>/analysis/<tick>/fine/brains "
+                    "for fine grouping)")
+    ap.add_argument("--impact-from", help="Build an impact supplement for a saved brain review")
+    ap.add_argument("--impact-raw-from", help="Use a verified instruction archive with --impact-from")
     args = ap.parse_args(argv)
+    if args.impact_from:
+        if not args.out:
+            ap.error("--impact-from requires --out")
+        if args.impact_raw_from:
+            reslice_newborns(args.impact_from, args.impact_raw_from, args.out)
+        else:
+            enrich_impact(args.impact_from, args.out)
+        return
+    if args.impact_raw_from:
+        ap.error("--impact-raw-from requires --impact-from")
 
     from concurrent.futures import ProcessPoolExecutor
     from plantbraingrid.brain_probe import load_save
     save = _checkpoint(args.run, args.snapshot_tick)
     sim, _ = load_save(save)
     tick = sim.world().tick()
-    ref, sizes, cut = species_reference(sim)
+    ref, sizes, grouping = species_reference(
+        sim, seed=args.seed, resolution=args.species_resolution, threshold=args.species_threshold,
+        min_size=args.min_species_size, max_plants=args.max_plants)
     del sim
-    out_dir = args.out or os.path.join(args.run, "analysis", f"{tick:016d}", "brains")
+    report_root = os.path.join(args.run, "analysis", f"{tick:016d}")
+    if grouping["resolution"] == "fine":
+        report_root = os.path.join(report_root, "fine")
+    elif grouping["resolution"] == "fixed":
+        report_root = os.path.join(report_root, f"fixed-{args.species_threshold:.15g}")
+    out_dir = args.out or os.path.join(report_root, "brains")
     # Keep the checkpoint with the review: sim_backup/ thins it away later, and
     # replays (deaths, neighbours, a longer trace) need it
     import shutil
@@ -396,12 +578,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     sv = survey(save, args.ticks)
     born = sv["born"]
     print(f"  {len(born):,} plants born ({time.time() - t0:.0f} s)")
-    picks = pick_newborns(born, ref, cut, args.per_species, args.min_life)
+    picks = pick_newborns(born, ref, grouping["group_cuts"], args.per_species, args.min_life)
     targets = {pid: r for r, plist in picks.items() for pid in plist}
     print(f"tracing {len(targets)} newborns from birth in one run...")
     t1 = time.time()
+    impact_dir = Path(out_dir) / "impact"
+    impact_dir.mkdir(exist_ok=True)
     reports = trace_newborns(save, args.ticks, targets,
-                             {pid: born[pid]["born"] for pid in targets})
+                             {pid: born[pid]["born"] for pid in targets}, trace_dir=impact_dir)
     print(f"  traced ({time.time() - t1:.0f} s)")
 
     rows = []
@@ -416,8 +600,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             f.result()
     with open(os.path.join(out_dir, "digest.json"), "w") as f:
         json.dump({"tick": tick, "save": save, "ticks": args.ticks, "picks": picks,
-                   "rows": rows}, f, indent=1)
+                   "species_resolution": grouping["resolution"],
+                   "species_method": grouping["method"], "rows": rows}, f, indent=1)
     write_index(os.path.join(out_dir, "index.md"), save, tick, sizes, picks, rows, args, len(born))
+    from plantbraingrid.causal_slice import write_impact_index
+    write_impact_index(impact_dir, picks, {pid: report["brain_size"] for pid, report in reports.items()})
     write_template(os.path.join(out_dir, "analysis.md"), tick, picks,
                    {d["plant"]: d for d in rows})
     warn = [pid for pid, r in reports.items() if r.get("warning")]

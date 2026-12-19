@@ -13,8 +13,10 @@ MIN_PEERS = 8
 MIN_SUPPORT = 2
 MIN_DISTANCE = 0.25
 MAD_MULTIPLIER = 3.5
+SEVERE_DISTANCE = 0.55
+SEVERE_SEASONS = 2
 NO_RETAINED = {"no-retained-step": 1}
-COMPARISON_METHOD = "resident-matched-season-v1"
+COMPARISON_METHOD = "resident-matched-season-v2"
 
 
 def distance(left, right):
@@ -50,7 +52,7 @@ def summarize(rows, *, complete_season_ticks=None):
             groups[row["group"]].append(row)
     group_reports = {}
     for group, members in sorted(groups.items()):
-        eligible = [row for row in members if row["ticks"] >= MIN_TICKS]
+        eligible = [row for row in members if row["ticks"] >= MIN_TICKS and not row.get("slice_skipped")]
         pooled = Counter()
         key_support = Counter()
         for row in eligible:
@@ -66,7 +68,9 @@ def summarize(rows, *, complete_season_ticks=None):
                 if key.startswith(("action-committed|", "action-renewed|"))
             ]
             row["distance"] = None
-            if row["ticks"] < MIN_TICKS:
+            if row.get("slice_skipped"):
+                row["assessment"] = "slice_budget_exceeded"
+            elif row["ticks"] < MIN_TICKS:
                 row["assessment"] = "insufficient_observation"
             elif len(eligible) <= MIN_PEERS:
                 row["assessment"] = "insufficient_peers"
@@ -112,15 +116,25 @@ def summarize(rows, *, complete_season_ticks=None):
         if complete_season_ticks is not None:
             score_complete_seasons(members, group_reports[group], complete_season_ticks)
         typical = Counter()
+        representative = Counter()
         for row in members:
+            filters = severe_reasons(row)
+            row["representative_exclusions"] = filters
             if row["assessment"] == "usual_range":
                 typical.update(distribution(row["profile"] or NO_RETAINED))
+            if row["ticks"] >= MIN_TICKS and not row.get("slice_skipped") and not filters:
+                representative.update(distribution(row["profile"] or NO_RETAINED))
         group_reports[group]["usual_range_profile"] = mean_profile(typical)
         group_reports[group]["usual_range_residents"] = sum(
             row["assessment"] == "usual_range" for row in members
         )
+        group_reports[group]["representative_profile"] = mean_profile(representative)
+        group_reports[group]["severe_exclusions"] = sum(bool(row["representative_exclusions"])
+                                                          for row in members)
     for row in rows:
         row["quality_flags"] = []
+        if row.get("slice_skipped"):
+            row["quality_flags"].append("slice_budget_exceeded")
         if not row["ticks"]:
             row["quality_flags"].append("no_vm_execution_observed")
         elif row.get("penalty_ticks", 0) / row["ticks"] >= 0.5:
@@ -128,6 +142,9 @@ def summarize(rows, *, complete_season_ticks=None):
         if row["group"] is None:
             row.update(assessment="unnamed_group", distance=None, rare_features=[],
                        rare_confirmed_actions=[])
+            if row.get("slice_skipped"):
+                row["assessment"] = "slice_budget_exceeded"
+            row["representative_exclusions"] = severe_reasons(row)
         row["globally_rare_confirmed_actions"] = sorted(
             key for key in row["profile"] if 0 < global_confirmed[key] <= MIN_SUPPORT
         )
@@ -147,17 +164,35 @@ def summarize(rows, *, complete_season_ticks=None):
                 "distance": distance(one["mean_profile"], two["mean_profile"]),
                 "usual_range_distance": distance(one["usual_range_profile"],
                                                  two["usual_range_profile"]),
+                "representative_distance": distance(one["representative_profile"],
+                                                     two["representative_profile"]),
                 "same_season_distances": seasonal,
             })
     return {"comparison_method": COMPARISON_METHOD,
             "parameters": {"minimum_ticks": MIN_TICKS, "minimum_peers": MIN_PEERS,
                            "rare_carriers_at_most": MIN_SUPPORT,
                            "distance_floor": MIN_DISTANCE, "mad_multiplier": MAD_MULTIPLIER,
+                           "severe_distance": SEVERE_DISTANCE, "severe_seasons": SEVERE_SEASONS,
                            "complete_season_ticks": complete_season_ticks},
             "groups": group_reports, "cross_group": cross_group,
             "global_confirmed_action_carriers": dict(global_confirmed.most_common()),
             "assessment": dict(Counter(row["assessment"] for row in rows)),
+            "representative_exclusions": dict(Counter(reason for row in rows
+                                                        for reason in row["representative_exclusions"])),
+            "severe_residents": sum(bool(row["representative_exclusions"]) for row in rows),
             "residents": rows}
+
+
+def severe_reasons(row):
+    """Gate only severe repeated deviations and sustained VM pathology for a second view."""
+    reasons = []
+    strong_seasons = sum(value["distance"] > max(SEVERE_DISTANCE, value["threshold"])
+                         for value in row.get("season_scores", {}).values())
+    if strong_seasons >= SEVERE_SEASONS:
+        reasons.append("strong_deviation_in_multiple_complete_seasons")
+    if row["ticks"] >= MIN_TICKS and row.get("penalty_ticks", 0) / row["ticks"] >= 0.5:
+        reasons.append("instruction_limit_on_half_or_more_ticks")
+    return reasons
 
 
 def score_complete_seasons(members, group_report, required_ticks):
@@ -166,6 +201,9 @@ def score_complete_seasons(members, group_report, required_ticks):
     for row in members:
         row["distance"] = None
         row["season_scores"] = {}
+        if row.get("slice_skipped"):
+            row["assessment"] = "slice_budget_exceeded"
+            continue
         row["assessment"] = "insufficient_observation"
         for season, window in row.get("seasons", {}).items():
             if window["ticks"] == required_ticks:
@@ -227,7 +265,7 @@ def main():
     parser.add_argument("--examples", type=Path, help="Raw example gzip for --resident")
     parser.add_argument("--assessment", choices=(
         "usual_range", "unusual_profile", "insufficient_observation",
-        "insufficient_peers", "unnamed_group",
+        "insufficient_peers", "unnamed_group", "slice_budget_exceeded",
     ), help="Export the corresponding subset while preserving its full-population denominator")
     parser.add_argument("--complete-season-ticks", type=int,
                         help="Require this many observed VM ticks in a season for anomaly flags")

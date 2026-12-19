@@ -44,6 +44,8 @@ from plantbraingrid.brain_viewer import (
     disassemble, format_instruction,
 )
 
+from plantbraingrid.causal_slice import exact_trace_outcomes
+
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 CONDITIONAL_JUMPS = {"JUMP_IF_ZERO", "JUMP_IF_NEQ", "JUMP_GT", "JUMP_EQ", "JUMP_LT"}
@@ -137,7 +139,8 @@ def plant_at(sim, x: int, y: int) -> Optional[int]:
 
 # ─── Species census ─────────────────────────────────────────────────────────
 
-def species_census(sim, top: int = 50, seed: int = 0) -> List[dict]:
+def species_census(sim, top: int = 50, seed: int = 0, *, resolution="fine",
+                   threshold=None, min_size=10, max_plants=6000) -> List[dict]:
     """Group living plants into species with plantbraingrid.species, the
     definition tools/generate_overview.py uses too (same labels: S1 there is
     rank 1 here). Species come back largest first; the `top` largest get full
@@ -152,7 +155,8 @@ def species_census(sim, top: int = 50, seed: int = 0) -> List[dict]:
         return []
     ids = np.array([p.id() for p in plants], dtype=np.uint64)
     mem = np.stack([np.frombuffer(p.brain().memory(), dtype=np.uint8) for p in plants])
-    label, info = species_labels(mem, seed=seed)
+    label, info = species_labels(mem, seed=seed, resolution=resolution, threshold=threshold,
+                                 min_size=min_size, max_plants=max_plants)
 
     out = []
     for k in range(int(label.max()) + 1):
@@ -194,7 +198,11 @@ def format_census(census: List[dict], total: int, top: int = 20) -> str:
     if census:
         c = census[0].get("_cut", {})
         lines[0] += f", {census[0].get('_minor_plants', 0)} plants in none (minor)"
-        if c:
+        if c.get("resolution") == "fine":
+            lines.append(f"{c['method']} ({c['reason']}). "
+                         f"Coarse comparison: {c['coarse_species']} groups, "
+                         f"{c['coarse_cut']:.0f} differing bytes.")
+        elif c:
             lines.append(f"cut at {c.get('cut', 0):.0f} differing bytes ({c.get('reason')}; "
                          f"silhouette {c.get('silhouette')}); same species as generate_overview")
     lines.append(f"{'rank':>4} {'plants':>7} {'rep id':>10} {'rep pos':>11} "
@@ -315,7 +323,7 @@ class ProbeRecorder:
     report(). Tracing does not change results (it only turns off loop
     skipping, which never changes results)."""
 
-    def __init__(self, sim, plant_id: int, keep_steps: bool = False):
+    def __init__(self, sim, plant_id: int, keep_steps: bool = False, *, trace_sink=None):
         plant = sim.find_plant(plant_id)
         if plant is None or not plant.is_alive():
             raise ValueError(f"no living plant with id {plant_id}")
@@ -323,12 +331,19 @@ class ProbeRecorder:
         self._layout_of = layout_of
         self.plant_id = plant_id
         self.keep_steps = keep_steps
+        self.trace_sink = trace_sink
         brain = plant.brain()
         self.size = brain.size()
         self.mem_start = bytes(brain.memory())
         primary = (plant.primary_position().x, plant.primary_position().y)
+        native = _pbg()
         self.report = {
             "plant_id": plant_id,
+            "self_energy_sense": (
+                "capacity_fraction" if getattr(native, "SELF_ENERGY_SENSE_IS_FRACTION", False)
+                else "absolute_scaled"
+            ),
+            "self_energy_sense_headroom": getattr(native, "SELF_ENERGY_SENSE_HEADROOM", 0),
             "start_tick": sim.world().tick(),
             "primary": list(primary),
             "age": plant.age(),
@@ -361,7 +376,13 @@ class ProbeRecorder:
         self.r_values = defaultdict(list)
         self.carried = Counter()                      # read before written within a tick
         self.actions = {}                             # (text, source ip) -> outcome Counter
-        brain.enable_tracing(True)
+        if trace_sink is None:
+            brain.enable_tracing(True)
+        else:
+            try:
+                brain.enable_tracing(True, detailed=True)
+            except TypeError:
+                brain.enable_tracing(True)  # Archived bindings have basic observations.
 
     def before_tick(self, sim) -> bool:
         """Snapshot the plant before a tick; False once it is gone."""
@@ -382,7 +403,7 @@ class ProbeRecorder:
         p = sim.find_plant(self.plant_id)
         return None if p is None else p.brain().ip()
 
-    def after_tick(self, sim, seeds_launched: int) -> bool:
+    def after_tick(self, sim, seeds_launched: int, *, outcomes=None, seed_fathers=(), seeds_fathered=0, terminal_trace=None, terminal_no_vm=False) -> bool:
         """Record the tick just run; False once the plant is gone."""
         if self.done:
             return False
@@ -390,6 +411,20 @@ class ProbeRecorder:
         plant = sim.find_plant(self.plant_id)
         if plant is None:
             self.report["ticks"].append({"tick": tick, "removed": True})
+            if self.trace_sink is not None:
+                if terminal_trace is None:
+                    self.trace_sink({"tick": tick, "removed": True,
+                                     "confirmed_no_vm": terminal_no_vm})
+                else:
+                    raw = dict(terminal_trace, tick=tick, removed=True,
+                               seeds_launched=seeds_launched, seeds_fathered=seeds_fathered)
+                    raw["steps"] = [dict(st, args=list(st["args"])) for st in raw["steps"]]
+                    raw["action_list"] = raw.pop("actions")
+                    raw["action_outcomes"] = (exact_trace_outcomes(raw["action_results"], raw["action_list"])
+                                              if "action_results" in raw else
+                                              outcomes(raw["action_list"], primary, seeds_launched))
+                    raw["seed_fathers"] = list(seed_fathers)
+                    self.trace_sink(raw)
             self.report["died_during_tick"] = tick
             self.done = True
             return False
@@ -467,6 +502,18 @@ class ProbeRecorder:
         if self.keep_steps:
             entry["steps"] = [dict(st, args=list(st["args"])) for st in steps]
             entry["action_list"] = trace["actions"]
+        if self.trace_sink is not None:
+            raw = dict(entry, steps=[dict(st, args=list(st["args"])) for st in steps],
+                       action_list=trace["actions"],
+                       action_outcomes=outcomes(trace["actions"], primary, seeds_launched)
+                       if outcomes else None, seed_fathers=list(seed_fathers),
+                       seeds_fathered=seeds_fathered)
+            for key in ("world_tick", "mate_criteria", "selected_mate_id", "action_results"):
+                if key in trace:
+                    raw[key] = trace[key]
+            if "action_results" in raw:
+                raw["action_outcomes"] = exact_trace_outcomes(raw["action_results"], raw["action_list"])
+            self.trace_sink(raw)
         self.report["ticks"].append(entry)
         body = self._layout_of(plant)
         if sorted(body) != sorted(self.report["body_history"][-1][1]):
@@ -639,6 +686,14 @@ def format_report(r: dict, full: bool = False) -> str:
     ticks = [t for t in r["ticks"] if not t.get("removed")]
     out.append(f"Probed ticks {r['start_tick']}..{r['end_tick'] - 1} ({len(ticks)} traced)"
                + (f"; died in tick {r['died_during_tick']}" if "died_during_tick" in r else ""))
+    energy_sense = r.get("self_energy_sense")
+    if energy_sense:
+        headroom = r.get("self_energy_sense_headroom", 0)
+        if headroom > 0:
+            out.append(f"SENSE_SELF_ENERGY rounds down and saturates at capacity minus {headroom:g} energy.")
+        else:
+            meaning = "fraction of capacity" if energy_sense == "capacity_fraction" else "scaled absolute amount"
+            out.append(f"SENSE_SELF_ENERGY reads a {meaning}.")
     pace = r.get("pace")
     if pace:
         line = (f"Pace: {pace['mean_instructions_per_tick']} instructions/tick; "
@@ -803,7 +858,9 @@ def _select(args) -> Tuple[object, int, dict]:
             sys.exit(f"brain_probe: no plant at ({x},{y})")
         return sim, pid, ctx
     rank = args.species or 1
-    census = species_census(sim, top=rank)
+    census = species_census(sim, top=rank, seed=args.species_seed,
+                            resolution=args.species_resolution, threshold=args.species_threshold,
+                            min_size=args.min_species_size, max_plants=args.max_plants)
     if not 1 <= rank <= len(census):
         sys.exit(f"brain_probe: species rank {rank} out of range (1..{len(census)})")
     sp = census[rank - 1]
@@ -868,6 +925,17 @@ def render_body_command(sim, pid: int, ctx: dict, args) -> None:
         print(f"body changed {len(history) - 1} times in {ticks} ticks; rendered {growth}")
 
 
+def _add_grouping_args(parser):
+    parser.add_argument("--species-resolution", choices=("fine", "coarse"), default="fine")
+    parser.add_argument("--species-threshold", type=float,
+                        help="Override adaptive grouping with a fixed distance in bytes")
+    parser.add_argument("--min-species-size", type=int, default=10)
+    parser.add_argument("--max-plants", type=int, default=6000)
+    # Probe/body already use --seed for the sandbox world.
+    parser.add_argument("--species-seed", type=int, default=0,
+                        help="Genome subsampling seed (overview and brain review: --seed)")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(
         prog="brain_probe",
@@ -877,6 +945,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("species", help="Census of a save: species, sizes, representatives")
+    _add_grouping_args(sp)
     sp.add_argument("save")
     sp.add_argument("--top", type=int, default=20)
     sp.add_argument("--json", action="store_true")
@@ -884,6 +953,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="Also render each top species' representative body to this PNG")
 
     pp = sub.add_parser("probe", help="Trace a plant for N ticks and report what ran and changed")
+    _add_grouping_args(pp)
     _add_source_args(pp)
     pp.add_argument("--ticks", type=int, default=20, help="Ticks to trace (max with --until-cycle)")
     pp.add_argument("--until-cycle", action="store_true",
@@ -899,6 +969,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="Also render the body's changes over the probe to this PNG")
 
     bp = sub.add_parser("body", help="Render a plant's body (and its growth) to PNG")
+    _add_grouping_args(bp)
     _add_source_args(bp)
     bp.add_argument("-o", "--output", default=None,
                     help="PNG path (default body_<plant id>.png); growth goes to <stem>_growth.png")
@@ -914,12 +985,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     dp.add_argument("--from", dest="start", type=lambda s: int(s, 0), default=NUM_REGISTERS)
     dp.add_argument("--count", type=int, default=10_000)
     dp.add_argument("--inactive", action="store_true", help="The inactive (reproductive) copy")
+    _add_grouping_args(dp)
 
     args = ap.parse_args(argv)
 
     if args.cmd == "species":
         sim, path = load_save(args.save)
-        census = species_census(sim, top=args.top)
+        census = species_census(sim, top=args.top, seed=args.species_seed,
+                                resolution=args.species_resolution, threshold=args.species_threshold,
+                                min_size=args.min_species_size, max_plants=args.max_plants)
         if args.json:
             print(json.dumps({"save": path, "tick": sim.world().tick(),
                               "plants": sim.plant_count(), "species": census}, indent=1))

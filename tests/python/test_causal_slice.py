@@ -120,3 +120,55 @@ def test_taken_call_ret_dependency_stacks_reset_per_tick():
     result = analyze_trace([{"tick": 1, "steps": [call, ret, action],
                              "action_outcomes": ["committed"]}], 64, include_sites=True)
     assert result["sites"][1]["inputs"] == [[1, 0, "control", None], [1, 0, "return-address", 11]]
+
+
+def test_bounded_slice_preserves_exact_result_at_limit_and_counts_complete_overflow():
+    from plantbraingrid.causal_slice import FORMAT, analyze_trace_bounded
+
+    rows = [{"tick": i, "steps": [step(8)] * 3} for i in range(4)]
+    assert analyze_trace_bounded(iter(rows), 128, max_steps=12) == analyze_trace(rows, 128)
+    assert analyze_trace_bounded(iter(rows), 128, max_steps=4) == {
+        "format": FORMAT, "status": "raw-only-step-limit", "executed": 12,
+        "retained": None, "max_slice_steps": 4,
+    }
+
+
+def test_bounded_slice_drains_million_step_stream_without_retaining_tick_rows(monkeypatch):
+    from plantbraingrid import causal_slice
+
+    def no_graph(ticks, *args, **kwargs):
+        assert next(ticks)["tick"] == 0
+        next(ticks)
+
+    monkeypatch.setattr(causal_slice, "analyze_trace", no_graph)
+    rows = ({"tick": i, "steps": range(3000)} for i in range(334))
+    result = causal_slice.analyze_trace_bounded(rows, 128, max_steps=3000)
+    assert result["status"] == "raw-only-step-limit"
+    assert result["executed"] == 1_002_000
+    assert result["retained"] is None
+
+
+def test_impact_index_links_and_labels_raw_only_plant(tmp_path, monkeypatch):
+    import gzip
+    import json
+    from types import SimpleNamespace
+
+    from plantbraingrid import brain_probe
+    from plantbraingrid.causal_slice import write_impact_index
+
+    monkeypatch.setattr(brain_probe, "_pbg", lambda: SimpleNamespace(__file__=__file__))
+    monkeypatch.setenv("PBG_MAX_SLICE_STEPS", "1")
+    group = tmp_path / "S1"
+    group.mkdir()
+    trace = group / "7_trace.jsonl.gz"
+    with gzip.open(trace, "wt") as stream:
+        stream.write(json.dumps({"tick": 1, "steps": [step(8), step(9)]}) + "\n")
+
+    summary = write_impact_index(tmp_path, {1: [7]}, {7: 128})
+    assert summary["plants"] == summary["raw_only_plants"] == 1
+    assert summary["raw_only_executed"] == 2
+    assert summary["totals"]["executed"] == 0
+    assert "Raw only / 2" in (tmp_path / "index.md").read_text()
+    assert "S1/7_trace.jsonl.gz" in (tmp_path / "index.md").read_text()
+    assert json.loads((group / "7_impact.json").read_text())["retained"] is None
+    assert trace.exists()

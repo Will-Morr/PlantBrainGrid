@@ -1,0 +1,533 @@
+--- a/src/core/brain.hpp
++++ b/src/core/brain.hpp
+@@ -54,6 +54,17 @@
+     uint8_t new_value;
+ };
+ 
++enum class TraceAccessKind : uint8_t {
++    Opcode, Operand, Read, Write, Resolve, StackPush, StackPop, RandomDraw
++};
++
++struct TraceAccess {
++    TraceAccessKind kind;
++    uint16_t address;
++    uint64_t before;
++    uint64_t after;
++};
++
+ struct ExecutionStep {
+     uint16_t ip;
+     uint8_t opcode;               // decoded (raw byte % NUM_OPCODES)
+@@ -64,6 +75,22 @@
+     std::vector<MemWrite> writes; // data writes, including unchanged values
+     int32_t action = -1;          // index into ExecutionTrace::actions, or -1
+     bool internal_effect = false;  // VM state or mate criteria changed
++    int32_t criterion = -1;        // index into the tick's mate criteria
++    int8_t branch_taken = -1;      // -1 for a non-conditional instruction
++    std::vector<TraceAccess> accesses;  // ordered, detailed mode only
++};
++
++enum class TraceActionStatus : uint8_t {
++    NotProcessed, DuplicateTile, Placed, Conflict, OwnCell, Rejected,
++    OutOfBounds, Removed, NoCell, Switched, AlreadySet,
++    SeedLaunched, SeedUnviable, SeedUnaffordable
++};
++
++struct TraceActionResult {
++    TraceActionStatus status = TraceActionStatus::NotProcessed;
++    float build_cost_fraction = 0.0f;
++    int8_t placement_batch_paid = -1;
++    uint64_t father_id = 0;
+ };
+ 
+ struct ExecutionTrace {
+@@ -74,6 +101,8 @@
+     uint16_t end_ip = 0;
+     bool halted = false;
+     bool hit_instruction_limit = false;
++    bool detailed = false;
++    std::vector<TraceActionResult> action_results;
+ };
+ 
+ // A single weighted criterion for mate selection
+@@ -143,8 +172,15 @@
+     std::vector<QueuedAction> execute_tick(Plant& plant, const World& world, Rng& rng);
+ 
+     // Execution trace for debugging/visualization
+-    void enable_tracing(bool enable) { trace_enabled_ = enable; }
++    void enable_tracing(bool enable, bool detailed = false) {
++        trace_enabled_ = enable;
++        trace_detailed_ = enable && detailed;
++    }
+     const std::optional<ExecutionTrace>& last_trace() const { return last_trace_; }
++    TraceActionResult* trace_action_result(size_t ordinal) {
++        if (!trace_detailed_ || !last_trace_ || ordinal >= last_trace_->action_results.size()) return nullptr;
++        return &last_trace_->action_results[ordinal];
++    }
+ 
+     // Execution coverage, for analysis: while enabled, counts how many times
+     // each memory address was fetched as code (an opcode or one of its
+@@ -175,6 +211,7 @@
+     uint16_t ip_ = NUM_REGISTERS;
+     bool halted_ = false;
+     bool trace_enabled_ = false;
++    bool trace_detailed_ = false;
+     std::optional<ExecutionTrace> last_trace_;
+     std::vector<uint32_t> coverage_;        // per-address code fetches (empty = off)
+     std::vector<uint16_t> call_stack_;
+@@ -194,6 +231,12 @@
+     // Step being recorded while tracing (null otherwise)
+     ExecutionStep* trace_step_ = nullptr;
+ 
++    void record_access(TraceAccessKind kind, uint16_t address, uint64_t before, uint64_t after) {
++        if (trace_detailed_ && trace_step_) {
++            trace_step_->accesses.push_back({kind, address, before, after});
++        }
++    }
++
+     // Resolve a 16-bit address: if MSB set, redirect to registers
+     uint16_t resolve_address(uint16_t addr);
+ 
+--- a/src/core/brain.cpp
++++ b/src/core/brain.cpp
+@@ -48,11 +48,15 @@
+     // bytes then run on through memory, wrapping at the end.
+     const size_t base = resolve_address(start);
+     for (uint16_t i = 0; i < length; ++i) {
+-        if (i % 8 == 0) bits = rng();
++        if (i % 8 == 0) {
++            bits = rng();
++            record_access(TraceAccessKind::RandomDraw, 0, bits, bits);
++        }
+         const auto value = static_cast<uint8_t>(bits >> (8 * (i % 8)));
+         const auto addr = static_cast<uint16_t>((base + i) % memory_.size());
+         if (trace_step_) {
+             trace_step_->writes.push_back({addr, memory_[addr], value});
++            record_access(TraceAccessKind::Write, addr, memory_[addr], value);
+         }
+         memory_[addr] = value;
+     }
+@@ -65,12 +69,14 @@
+     if (!(addr & MSB_MASK)) {
+         // MSB not set — a memory address, wrapped to the brain's size so every
+         // address reaches a real byte
++        record_access(TraceAccessKind::Resolve, addr, last_register_, last_register_);
+         return static_cast<uint16_t>(addr % memory_.size());
+     }
+ 
+     if (!(addr & SECOND_BIT_MASK)) {
+         // MSB set, second bit clear — modulo with 8 to pick a register
+         uint8_t reg_idx = static_cast<uint8_t>(addr % NUM_REGISTERS);
++        record_access(TraceAccessKind::Resolve, addr, last_register_, reg_idx);
+         if (last_register_ != reg_idx) {
+             last_register_ = reg_idx;
+             ++effects_;
+@@ -78,12 +84,16 @@
+         return reg_idx;
+     } else {
+         // MSB set, second bit set — use the most recently referenced register
++        record_access(TraceAccessKind::Resolve, addr, last_register_, last_register_);
+         return last_register_;
+     }
+ }
+ 
+ void Brain::push_stack(uint16_t addr) {
+     ++effects_;
++    if (trace_detailed_) {
++        record_access(TraceAccessKind::StackPush, addr, call_stack_.size(), call_stack_.size() + 1);
++    }
+     call_stack_.push_back(addr);
+ }
+ 
+@@ -97,10 +107,14 @@
+ 
+ uint16_t Brain::pop_stack() {
+     if (call_stack_.empty()) {
++        record_access(TraceAccessKind::StackPop, NUM_REGISTERS, 0, 0);
+         return NUM_REGISTERS;  // back to the start of the code, not the registers
+     }
+     ++effects_;
+     uint16_t addr = call_stack_.back();
++    if (trace_detailed_) {
++        record_access(TraceAccessKind::StackPop, addr, call_stack_.size(), call_stack_.size() - 1);
++    }
+     call_stack_.pop_back();
+     return addr;
+ }
+@@ -109,7 +123,10 @@
+ uint8_t Brain::read_arg() {
+     if (!coverage_.empty() && ip_ < coverage_.size()) ++coverage_[ip_];
+     uint8_t val = read(ip_);
+-    if constexpr (Trace) trace_step_->args.push_back(val);
++    if constexpr (Trace) {
++        trace_step_->args.push_back(val);
++        record_access(TraceAccessKind::Operand, ip_, val, val);
++    }
+     ip_ = wrap_ip(static_cast<uint32_t>(ip_) + 1);
+     return val;
+ }
+@@ -160,6 +177,8 @@
+     if constexpr (Trace) {
+         trace_step_->reads.push_back({a0, x});
+         trace_step_->reads.push_back({a1, y});
++        record_access(TraceAccessKind::Read, a0, x, x);
++        record_access(TraceAccessKind::Read, a1, y, y);
+     }
+     dx = clamp(x);
+     dy = clamp(y);
+@@ -215,6 +234,9 @@
+         const bool more = execute_instruction<Trace>(plant, world, rng, actions);
+         if constexpr (Trace) {
+             trace_step_->next_ip = ip_;
++            if (mate_search_.criteria.size() != criteria_before) {
++                trace_step_->criterion = static_cast<int32_t>(criteria_before);
++            }
+             trace_step_->internal_effect = effects_ != effects_before ||
+                                            mate_search_.criteria.size() != criteria_before;
+             if (actions.size() != actions_before) {
+@@ -248,6 +270,7 @@
+     if (trace_enabled_) {
+         last_trace_ = ExecutionTrace{};
+         last_trace_->world_tick = world.tick();
++        last_trace_->detailed = trace_detailed_;
+         last_trace_->start_ip = ip_;
+     } else {
+         last_trace_.reset();  // a trace from before tracing was switched off
+@@ -261,6 +284,7 @@
+         last_trace_->end_ip = ip_;
+         last_trace_->halted = halted_;
+         last_trace_->actions = actions;
++        if (trace_detailed_) last_trace_->action_results.resize(actions.size());
+     }
+ 
+     // Apply penalties
+@@ -290,6 +314,7 @@
+         step.raw_opcode = raw_opcode;
+         last_trace_->steps.push_back(std::move(step));
+         trace_step_ = &last_trace_->steps.back();
++        record_access(TraceAccessKind::Opcode, start_ip, raw_opcode, raw_opcode);
+     }
+ 
+     // Data access. resolve_address maps every address to a byte of memory
+@@ -297,17 +322,28 @@
+     auto safe_read = [this](uint16_t addr) -> uint8_t {
+         addr = resolve_address(addr);
+         const uint8_t value = memory_[addr];
+-        if constexpr (Trace) trace_step_->reads.push_back({addr, value});
++        if constexpr (Trace) {
++            trace_step_->reads.push_back({addr, value});
++            record_access(TraceAccessKind::Read, addr, value, value);
++        }
+         return value;
+     };
+ 
+     auto safe_write = [this](uint16_t addr, uint8_t val) {
+         addr = resolve_address(addr);
+-        if constexpr (Trace) trace_step_->writes.push_back({addr, memory_[addr], val});
++        if constexpr (Trace) {
++            trace_step_->writes.push_back({addr, memory_[addr], val});
++            record_access(TraceAccessKind::Write, addr, memory_[addr], val);
++        }
+         if (memory_[addr] != val) {
+             memory_[addr] = val;
+             ++effects_;
+         }
++    };
++
++    auto branch = [this](bool taken, uint16_t destination) {
++        if constexpr (Trace) trace_step_->branch_taken = taken;
++        if (taken) ip_ = destination % memory_.size();
+     };
+ 
+     switch (opcode) {
+@@ -337,9 +373,7 @@
+         case OP_JUMP_IF_ZERO: {
+             uint16_t test_addr = read_arg16<Trace>();
+             uint16_t jump_addr = read_arg16<Trace>();
+-            if (safe_read(test_addr) == 0) {
+-                ip_ = jump_addr % memory_.size();
+-            }
++            branch(safe_read(test_addr) == 0, jump_addr);
+             break;
+         }
+ 
+@@ -347,9 +381,7 @@
+             uint16_t test_addr = read_arg16<Trace>();
+             uint8_t compare_val = read_arg<Trace>();
+             uint16_t jump_addr = read_arg16<Trace>();
+-            if (safe_read(test_addr) != compare_val) {
+-                ip_ = jump_addr % memory_.size();
+-            }
++            branch(safe_read(test_addr) != compare_val, jump_addr);
+             break;
+         }
+ 
+@@ -369,9 +401,7 @@
+             uint16_t a_addr = read_arg16<Trace>();
+             uint16_t b_addr = read_arg16<Trace>();
+             uint16_t jump_addr = read_arg16<Trace>();
+-            if (safe_read(a_addr) > safe_read(b_addr)) {
+-                ip_ = jump_addr % memory_.size();
+-            }
++            branch(safe_read(a_addr) > safe_read(b_addr), jump_addr);
+             break;
+         }
+ 
+@@ -379,9 +409,7 @@
+             uint16_t a_addr = read_arg16<Trace>();
+             uint16_t b_addr = read_arg16<Trace>();
+             uint16_t jump_addr = read_arg16<Trace>();
+-            if (safe_read(a_addr) == safe_read(b_addr)) {
+-                ip_ = jump_addr % memory_.size();
+-            }
++            branch(safe_read(a_addr) == safe_read(b_addr), jump_addr);
+             break;
+         }
+ 
+@@ -389,9 +417,7 @@
+             uint16_t a_addr = read_arg16<Trace>();
+             uint16_t b_addr = read_arg16<Trace>();
+             uint16_t jump_addr = read_arg16<Trace>();
+-            if (safe_read(a_addr) < safe_read(b_addr)) {
+-                ip_ = jump_addr % memory_.size();
+-            }
++            branch(safe_read(a_addr) < safe_read(b_addr), jump_addr);
+             break;
+         }
+ 
+--- a/src/core/simulation.cpp
++++ b/src/core/simulation.cpp
+@@ -434,10 +434,17 @@
+ 
+         uint64_t launch_index = 0;
+ 
+-        for (auto& action : plant_actions_[i]) {
++        for (size_t ordinal = 0; ordinal < plant_actions_[i].size(); ++ordinal) {
++            const auto& action = plant_actions_[i][ordinal];
++            auto* result = plant.brain().trace_action_result(ordinal);
+             if (action.type == ActionType::ToggleCell) {
++                const PlantCell* c = (log_toggles || result) ? plant.find_cell(action.position) : nullptr;
++                if (result) {
++                    result->status = !c ? TraceActionStatus::NoCell
++                        : c->enabled == action.toggle_state ? TraceActionStatus::AlreadySet
++                                                            : TraceActionStatus::Switched;
++                }
+                 if (log_toggles) {
+-                    const PlantCell* c = plant.find_cell(action.position);
+                     const GridCoord rel = action.position - plant.primary_position();
+                     plant_toggle_log_[i].push_back(
+                         {tick_, plant.id(), CellActionRecord::Toggle, static_cast<int8_t>(rel.x),
+@@ -456,6 +463,12 @@
+                 // plant is within mate range
+                 auto s = ReproductionSystem::create_seed(plant, father ? *father : plant,
+                                                          *action.seed_params, rng);
++                if (result) {
++                    result->status = s ? TraceActionStatus::SeedLaunched
++                        : plant.is_alive() ? TraceActionStatus::SeedUnviable
++                                           : TraceActionStatus::SeedUnaffordable;
++                    result->father_id = father ? father->id() : plant.id();
++                }
+                 if (s) {
+                     plant_seeds_[i].push_back(std::move(*s));
+                 } else {
+@@ -619,8 +632,20 @@
+     const size_t groups = group_start.size() - 1;
+ 
+     const bool log_actions = cell_action_log_enabled_;
+-    auto log_action = [&](ActionOutput& out, const Plant& plant, const QueuedAction& a,
+-                          CellActionRecord::Outcome outcome) {
++    const float penalty = get_config().own_cell_replace_cost;
++    auto log_action = [&](ActionOutput& out, const ActionRef& ref, const Plant& plant,
++                          const QueuedAction& a, CellActionRecord::Outcome outcome) {
++        if (auto* result = plants_[ref.plant].brain().trace_action_result(ref.ordinal)) {
++            constexpr TraceActionStatus states[] = {
++                TraceActionStatus::Placed, TraceActionStatus::Conflict, TraceActionStatus::OwnCell,
++                TraceActionStatus::Rejected, TraceActionStatus::OutOfBounds,
++                TraceActionStatus::Removed, TraceActionStatus::NoCell
++            };
++            result->status = states[outcome];
++            if (outcome == CellActionRecord::Placed) result->build_cost_fraction = 1.0f;
++            if (outcome == CellActionRecord::OwnCell || outcome == CellActionRecord::Rejected ||
++                outcome == CellActionRecord::OutOfBounds) result->build_cost_fraction = penalty;
++        }
+         if (!log_actions) return;
+         const GridCoord rel = a.position - plant.primary_position();
+         const bool place = a.type == ActionType::PlaceCell;
+@@ -646,6 +671,12 @@
+             bool multi_plant = false;
+             for (size_t r = b + 1; r < e; ++r) {
+                 if (refs[r].plant != refs[b].plant) { multi_plant = true; break; }
++            }
++            for (size_t r = b + 1; r < e; ++r) {
++                if (refs[r].plant == refs[r - 1].plant) {
++                    if (auto* result = plants_[refs[r].plant].brain().trace_action_result(refs[r].ordinal))
++                        result->status = TraceActionStatus::DuplicateTile;
++                }
+             }
+ 
+             if (multi_plant) {
+@@ -656,11 +687,13 @@
+                     if (r > b && refs[r].plant == refs[r - 1].plant) continue;
+                     const Plant& p = plants_[refs[r].plant];
+                     if (!p.is_alive()) continue;
+-                    log_action(out, p, plant_actions_[refs[r].plant][refs[r].ordinal],
++                    log_action(out, refs[r], p, plant_actions_[refs[r].plant][refs[r].ordinal],
+                                CellActionRecord::Conflict);
+                     for (size_t q = r; q < e && refs[q].plant == refs[r].plant; ++q) {
+                         const QueuedAction& a = plant_actions_[refs[q].plant][refs[q].ordinal];
+                         if (a.type == ActionType::PlaceCell) {
++                            if (auto* result = plants_[refs[q].plant].brain().trace_action_result(refs[q].ordinal))
++                                result->build_cost_fraction = 1.0f;
+                             out.effects.push_back({refs[r].plant, key, PlantEffect::Charge,
+                                                    a.cell_type, a.position});
+                             break;
+@@ -680,11 +713,11 @@
+ 
+             if (action.type == ActionType::RemoveCell) {
+                 if (pos != plant.primary_position() && plant.find_cell(pos)) {
+-                    log_action(out, plant, action, CellActionRecord::Removed);
++                    log_action(out, refs[b], plant, action, CellActionRecord::Removed);
+                     if (world_.in_bounds(pos)) out.grid.push_back({pos, pi, 0, CellType::Empty, true});
+                     out.effects.push_back({pi, key, PlantEffect::RemoveCell, CellType::Empty, pos});
+                 } else {
+-                    log_action(out, plant, action, CellActionRecord::NoCell);
++                    log_action(out, refs[b], plant, action, CellActionRecord::NoCell);
+                 }
+                 continue;
+             }
+@@ -693,7 +726,7 @@
+             if (!world_.in_bounds(pos)) {
+                 // Off the map: rejected, charged like a placement on an own cell
+                 out.effects.push_back({pi, key, PlantEffect::Rejected, action.cell_type, pos});
+-                log_action(out, plant, action, CellActionRecord::OutOfBounds);
++                log_action(out, refs[b], plant, action, CellActionRecord::OutOfBounds);
+                 continue;
+             }
+             const WorldCell& wc = world_.cell_at(pos);
+@@ -701,7 +734,7 @@
+                 // Placing on own existing cell renews it (age back to 0) for
+                 // a fraction of the build cost
+                 out.effects.push_back({pi, key, PlantEffect::Penalty, action.cell_type, pos});
+-                log_action(out, plant, action, CellActionRecord::OwnCell);
++                log_action(out, refs[b], plant, action, CellActionRecord::OwnCell);
+                 continue;
+             }
+ 
+@@ -713,7 +746,7 @@
+             const bool occupied = wc.is_occupied();
+             if (!plant.placement_shape_ok(action.cell_type, pos, world_, occupied)) {
+                 out.effects.push_back({pi, key, PlantEffect::Rejected, action.cell_type, pos});
+-                log_action(out, plant, action, CellActionRecord::Rejected);
++                log_action(out, refs[b], plant, action, CellActionRecord::Rejected);
+                 continue;
+             }
+             out.effects.push_back({pi, key, PlantEffect::Charge, action.cell_type, pos});
+@@ -732,7 +765,7 @@
+             }
+             out.grid.push_back({pos, pi, plant.id(), action.cell_type, occupied});
+             out.effects.push_back({pi, key, PlantEffect::AddCell, action.cell_type, pos});
+-            log_action(out, plant, action, CellActionRecord::Placed);
++            log_action(out, refs[b], plant, action, CellActionRecord::Placed);
+         }
+     });
+ 
+@@ -755,7 +788,6 @@
+     auto plant_start = bucket_sort(*pool_, effects, plants_.size(),
+                                    [](const PlantEffect& e) { return e.plant; });
+     std::vector<uint8_t> paid(plants_.size(), 1);
+-    const float penalty = get_config().own_cell_replace_cost;
+     pool_->for_each_index(plants_.size(), kPlantGrain, [&](size_t pi) {
+         if (plant_start[pi] == plant_start[pi + 1]) return;
+         Resources bill;
+@@ -770,6 +802,11 @@
+         }
+         paid[pi] = plants_[pi].pay_cost(bill.energy, bill.water, bill.nutrients);
+     });
++
++    for (const auto& ref : refs) {
++        if (auto* result = plants_[ref.plant].brain().trace_action_result(ref.ordinal))
++            result->placement_batch_paid = paid[ref.plant];
++    }
+ 
+     for (auto& output : outputs) {
+         for (auto& record : output.records) {
+--- a/src/bindings/module.cpp
++++ b/src/bindings/module.cpp
+@@ -247,21 +247,62 @@
+     return d;
+ }
+ 
+-py::dict trace_dict(const ExecutionTrace& t) {
++py::dict trace_dict(const ExecutionTrace& t, const MateSearchState& mate) {
++    constexpr const char* access_names[] = {
++        "opcode", "operand", "read", "write", "resolve", "stack_push", "stack_pop", "random_draw"
++    };
+     py::dict d;
++    d["world_tick"] = t.world_tick;
+     d["start_ip"] = t.start_ip;
++    py::list criteria;
++    for (const auto& c : mate.criteria)
++        criteria.append(py::make_tuple(c.type, c.magnitude, c.param1, c.param2));
++    d["mate_criteria"] = criteria;
++    d["selected_mate_id"] = mate.selected_mate_id;
+     d["end_ip"] = t.end_ip;
+     d["halted"] = t.halted;
+     d["hit_instruction_limit"] = t.hit_instruction_limit;
+     py::list actions;
+     for (const auto& a : t.actions) actions.append(action_dict(a));
+     d["actions"] = actions;
++    if (t.detailed) {
++        constexpr const char* names[] = {
++            "not_processed", "duplicate_tile", "placed", "conflict", "own_cell", "rejected",
++            "out_of_bounds", "removed", "no_cell", "switched", "already_set",
++            "seed_launched", "seed_unviable", "seed_unaffordable"
++        };
++        py::list results;
++        for (const auto& result : t.action_results) {
++            py::dict row;
++            row["status"] = names[static_cast<uint8_t>(result.status)];
++            row["build_cost_fraction"] = result.build_cost_fraction;
++            if (result.placement_batch_paid < 0) row["placement_batch_paid"] = py::none();
++            else row["placement_batch_paid"] = py::bool_(result.placement_batch_paid);
++            row["father_id"] = result.father_id;
++            results.append(row);
++        }
++        d["action_results"] = results;
++    }
+     py::list steps;
+     for (const auto& step : t.steps) {
+         py::dict s;
+         s["ip"] = step.ip;
+         s["opcode"] = step.opcode;
+         s["next_ip"] = step.next_ip;
++        s["raw_opcode"] = step.raw_opcode;
++        s["internal_effect"] = step.internal_effect;
++        if (step.branch_taken < 0) s["branch_taken"] = py::none();
++        else s["branch_taken"] = py::bool_(step.branch_taken);
++        if (step.criterion < 0) s["criterion"] = py::none();
++        else s["criterion"] = step.criterion;
++        if (t.detailed) {
++            py::list accesses;
++            for (const auto& a : step.accesses) {
++                accesses.append(py::make_tuple(access_names[static_cast<uint8_t>(a.kind)],
++                                               a.address, a.before, a.after));
++            }
++            s["accesses"] = accesses;
++        }
+         s["args"] = py::bytes(reinterpret_cast<const char*>(step.args.data()), step.args.size());
+         py::list reads;
+         for (const auto& r : step.reads) reads.append(py::make_tuple(r.addr, r.value));
+@@ -602,11 +643,11 @@
+         .def("size", &Brain::size)
+         .def("ip", &Brain::ip)
+         .def("is_halted", &Brain::is_halted)
+-        .def("enable_tracing", &Brain::enable_tracing)
++        .def("enable_tracing", &Brain::enable_tracing, py::arg("enable"), py::arg("detailed") = false)
+         .def("last_trace", [](const Brain& b) -> py::object {
+             const auto& trace = b.last_trace();
+             if (!trace.has_value()) return py::none();
+-            return trace_dict(*trace);
++            return trace_dict(*trace, b.mate_search());
+         }, "Dict describing the last execute_tick while tracing was enabled "
+            "(steps with args, reads, writes, next_ip and queued action; "
+            "start_ip, end_ip, halted, actions, limit flags), or None")

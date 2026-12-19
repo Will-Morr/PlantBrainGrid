@@ -79,3 +79,36 @@ def test_spooled_gzip_members_preserve_cross_batch_dependency(tmp_path):
     sites = analyze_trace(read_trace(path), 1024, include_sites=True)["sites"]
     assert [site["tick"] for site in sites] == [19, 20]
     assert sites[1]["inputs"] == [[19, 0, "read", 80]]
+
+
+def test_step_limit_keeps_raw_and_marks_unsliced_resident(tmp_path):
+    from tools.capture_brain_population import reduce_history
+
+    source = tmp_path / "raw"
+    source.mkdir()
+    path = source / "11.ndjson.gz"
+    path.write_bytes(b"raw must stay unmodified")
+    output = tmp_path / "out"
+    output.mkdir()
+    rows = {11: {"id": 11, "group": 1, "steps": 21, "ticks": 12}}
+    reduce_history(rows, {11: 1024}, source, output, 2, max_slice_steps=20)
+
+    assert path.read_bytes() == b"raw must stay unmodified"
+    assert rows[11]["slice_skipped"] == "step_budget"
+    result = summarize(list(rows.values()), complete_season_ticks=250)
+    assert result["assessment"] == {"slice_budget_exceeded": 1}
+    assert result["residents"][0]["coverage"] == {"guarded_ticks": 12}
+
+
+def test_severe_filter_requires_repeated_complete_seasons_or_vm_pathology():
+    from tools.compare_brain_population import severe_reasons
+
+    strong = {"distance": 0.8, "threshold": 0.4}
+    ordinary = {"distance": 0.6, "threshold": 0.7}
+    assert severe_reasons({"ticks": 500, "season_scores": {"0": strong, "1": ordinary}}) == []
+    assert severe_reasons({"ticks": 500, "season_scores": {"0": strong, "1": strong}}) == [
+        "strong_deviation_in_multiple_complete_seasons"
+    ]
+    assert severe_reasons({"ticks": 100, "penalty_ticks": 55}) == [
+        "instruction_limit_on_half_or_more_ticks"
+    ]

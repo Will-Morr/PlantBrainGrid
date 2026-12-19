@@ -333,6 +333,27 @@ python tools/brain_probe.py probe --genome examples/reproducer.asm --json
 python tools/brain_probe.py disasm runs/<run> --plant 123456
 ```
 
+Use `venv/bin/python tools/run_analysis_skill.py brains` for the matching overview and
+a newborn brain review, or add `--resident-impact` for a one-year comparison of
+the opening checkpoint population. Start with the returned `impact_index`.
+It follows observed register and memory writes into later data reads, opcode and
+operand fetches, control flow and settled effects, including across ticks. Its
+byte profiles count overwritten and same-value writes separately. Actual
+launches and placements are distinct from paid rejects, renewals and unresolved
+requests. Potential inheritance is reported separately because the trace does
+not record each recombined byte's source. The full ordered trace streams are
+compressed on disk and the previous written reviews are preserved.
+
+The helper validates a run-specific VM trace observer against its frozen runtime,
+source archive, patch and parity evidence before loading it. Older native
+traces without the observer retain resolved reads and writes, and label their
+missing event order, address-mode and outcome evidence. The slice follows the
+observed execution path and does not predict what deleting a byte would do.
+
+An unchanged invocation reuses the finished review. A causal revision can rebuild its slice
+from matching raw traces without executing the VM. On a resident review, a comparison or
+renderer change with an unchanged slice reuses the profiles already on disk.
+
 Species are the same as in `generate_overview.py` (both use
 `plantbraingrid/species.py`): rank 1 is S1, and so on. Above 6,000 plants a
 seeded sample is clustered and the rest join the species they are closest to.
