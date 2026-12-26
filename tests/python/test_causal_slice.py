@@ -96,6 +96,16 @@ def test_explicit_outcome_labels_preserve_contested_and_cost_only_effects():
     ]
 
 
+def test_unviable_launch_uses_observed_cost_and_supports_archived_traces():
+    zero_launch = {"energy": 0, "water": 0, "nutrients": 0, "launch_power": 0}
+    archived_row = {"status": "seed_unviable", "build_cost_fraction": 0}
+    paid = dict(archived_row, seed_cost_debited=True)
+    free = dict(archived_row, seed_cost_debited=False)
+    assert exact_trace_outcomes([paid, free, archived_row, archived_row], [
+        zero_launch, zero_launch, zero_launch, dict(zero_launch, launch_power=1),
+    ]) == ["paid", "no-effect", "no-effect", "paid"]
+
+
 def test_only_rng_advances_feeding_a_retained_draw_and_payout_are_kept():
     random1 = step(8, "RANDOMIZE", accesses=[access("random_draw", 0, 35),
                                              access("write", 20, 0, 2)])

@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 FORMAT = "observed-impact-v1"
-SLICE_REVISION = "observed-effects-v4"  # Bump when retained effects or their interpretation changes.
+SLICE_REVISION = "observed-effects-v5"  # Bump when retained effects or their interpretation changes.
 SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 DEFAULT_MAX_SLICE_STEPS = 500_000
 _FLOW = {"HALT", "JUMP", "JUMP_REL", "CALL", "RET", "JUMP_IF_ZERO",
@@ -33,10 +33,13 @@ def exact_trace_outcomes(rows, actions=()):
             label = "renewed"
         elif status in ("placed", "removed", "switched", "seed_launched"):
             label = "committed"
-        elif status == "seed_unviable" and action is not None and not any(
-                action.get(key) for key in ("energy", "water", "nutrients", "launch_power")):
-            label = "no-effect"
-        elif status in ("seed_unviable", "seed_unaffordable") or row["build_cost_fraction"]:
+        elif status == "seed_unviable":
+            debited = row.get("seed_cost_debited")
+            if debited is None:
+                debited = action is None or any(
+                    action.get(key) for key in ("energy", "water", "nutrients", "launch_power"))
+            label = "paid" if debited else "no-effect"
+        elif status == "seed_unaffordable" or row["build_cost_fraction"]:
             label = "paid"
         elif status in ("not_processed", "duplicate_tile", "rejected", "out_of_bounds",
                         "no_cell", "already_set"):
