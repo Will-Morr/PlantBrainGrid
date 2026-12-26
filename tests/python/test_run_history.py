@@ -53,6 +53,37 @@ def test_mismatched_handoff_is_rejected(tmp_path):
         history_checkpoints(child)
 
 
+def test_animation_pairs_archived_and_live_checkpoints_with_its_lineage(tmp_path):
+    pytest.importorskip("scipy")
+    from tools.species_animation import cached_checkpoints
+
+    root, child = (tmp_path / name for name in ("root", "child"))
+    founder = write_checkpoint(root, 0, b"founder")
+    earlier = root / "sim_backup_earlier"
+    earlier.mkdir()
+    archived_founder = founder.rename(earlier / founder.name)
+    write_checkpoint(root, 500, b"shared")
+    write_checkpoint(root, 750, b"abandoned")
+    record_handoff(root, child, 500, b"shared")
+    boundary = child / "archive" / "handover.pbgs"
+    boundary.write_bytes(b"shared")
+    live = write_checkpoint(child, 1000, b"live")
+    write_checkpoint(child, 1250, b"no matching lineage")
+    cache = child / "analysis" / "lineage"
+    cache.mkdir(parents=True)
+    for tick in (0, 500, 750, 1000):
+        (cache / f"{tick}.npz").touch()
+
+    assert cached_checkpoints(child, cache, 0, None) == {
+        0: archived_founder, 500: boundary, 1000: live,
+    }
+    assert cached_checkpoints(child, cache, 1, 999) == {500: boundary}
+    archived = child / "sim_backup_earlier"
+    archived.mkdir()
+    live.rename(archived / live.name)
+    assert cached_checkpoints(child, cache, 0, None)[1000] == archived / live.name
+
+
 def test_overview_uses_saved_bodies_for_unreplayed_history(tmp_path, monkeypatch):
     import os
     import time
@@ -63,6 +94,9 @@ def test_overview_uses_saved_bodies_for_unreplayed_history(tmp_path, monkeypatch
 
     root, child = (tmp_path / name for name in ("root", "child"))
     first = write_checkpoint(root, 0, b"founder")
+    earlier = root / "sim_backup_earlier"
+    earlier.mkdir()
+    first = first.rename(earlier / first.name)
     write_checkpoint(root, 500_000, b"shared")
     last = write_checkpoint(child, 500_000, b"shared")
     record_handoff(root, child, 500_000, b"shared")

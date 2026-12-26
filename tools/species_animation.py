@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Animate where a big_sim.sh run's species live, checkpoint by checkpoint.
 
-One frame per checkpoint of the overview's tree of life (the species cached in
-runs/<run>/analysis/lineage/<tick>.npz, so run generate_overview.py first).
+One frame per saved checkpoint with cached species (run generate_overview.py first).
 Each frame draws every plant's cells on the world, each tile in its owner's
 species colour (--sigma N instead draws a density map blurred by N tiles).
 
@@ -36,6 +35,11 @@ from scipy.ndimage import gaussian_filter
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _SCRIPT_DIR)
+
+if __package__:
+    from .run_history import history_checkpoints
+else:
+    from run_history import history_checkpoints
 
 SETTLE = 15          # frames with an unchanged species set until hues are evenly spaced
 LIGHTNESS = 0.74     # OKLCH lightness and chroma of every species colour
@@ -253,6 +257,22 @@ def render(frame, labels, colors: dict, sizes: dict, hues: dict, scale: int,
 
 # ── Main ────────────────────────────────────────────────────────────────────
 
+def cached_checkpoints(run, lineage_dir, start, until):
+    """Return the verified saved checkpoints that have matching lineage rows."""
+    sources = history_checkpoints(run, through_tick=until)
+    return {int(name): path for name, path in sources.items()
+            if int(name) >= start and os.path.isfile(os.path.join(lineage_dir, f"{int(name)}.npz"))}
+
+
+def lineage_directory(run, resolution, lineage_dir):
+    if lineage_dir is not None:
+        return lineage_dir
+    if resolution == "legacy":
+        return os.path.join(run, "analysis", "lineage")
+    from generate_overview import lineage_cache_directory
+    return lineage_cache_directory(run, resolution=resolution)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run", help="runs/<run> directory of a big_sim.sh run")
@@ -265,19 +285,23 @@ def main():
                          "primaries blurred by this many tiles")
     ap.add_argument("--from", dest="start", type=int, default=0)
     ap.add_argument("--until", type=int, default=None)
+    ap.add_argument("--resolution", choices=("fine", "coarse", "legacy"), default=None,
+                    help="Overview grouping resolution (default: fine if cached, otherwise legacy)")
+    ap.add_argument("--lineage-dir", help="Use a specific overview cache")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--output", default=None,
                     help="output path without extension (default analysis/species_animation)")
     args = ap.parse_args()
 
     run = os.path.abspath(args.run)
-    lin_dir = os.path.join(run, "analysis", "lineage")
-    backup = os.path.join(run, "sim_backup")
-    ticks = sorted(int(n[:-4]) for n in os.listdir(lin_dir) if n.endswith(".npz"))
-    ticks = [t for t in ticks if t >= args.start and (args.until is None or t <= args.until)
-             and os.path.exists(os.path.join(backup, f"{t:016d}"))]
+    lin_dir = lineage_directory(run, args.resolution or "fine", args.lineage_dir)
+    if args.resolution is None and args.lineage_dir is None and not os.path.isdir(lin_dir):
+        lin_dir = lineage_directory(run, "legacy", None)
+    checkpoints = cached_checkpoints(run, lin_dir, args.start, args.until)
+    ticks = list(checkpoints)
     if not ticks:
-        sys.exit("No checkpoints with cached species: run generate_overview.py --run first.")
+        sys.exit("No checkpoints with cached species for this selection. Run generate_overview.py "
+                 "with the same resolution or select the matching lineage cache.")
     print(f"{len(ticks)} frames, {ticks[0]:,} to {ticks[-1]:,}")
     lins = {}
     for t in ticks:
@@ -285,7 +309,7 @@ def main():
         lins[t] = {"labels": d["labels"], "genomes": d["genomes"], "ids": d["ids"]}
 
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        frames = list(ex.map(_load_frame, [(os.path.join(backup, f"{t:016d}"),) for t in ticks],
+        frames = list(ex.map(_load_frame, [(str(checkpoints[t]),) for t in ticks],
                              chunksize=2))
 
     wheel = HueWheel(args.settle)
