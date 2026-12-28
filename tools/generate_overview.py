@@ -3029,7 +3029,7 @@ def _mean_shared(a: np.ndarray, b: np.ndarray) -> float:
     return _mean_shared_many(a, [b])[0]
 
 
-def checkpoint_colors(lineage, *, settle=SETTLE):
+def checkpoint_colors(lineage, *, settle=SETTLE, similarity=None):
     """Use adjacent-checkpoint links to build the shared lineage palette."""
     layers = [[(li, k) for k in range(len(row["sizes"]))]
               for li, row in enumerate(lineage)]
@@ -3037,7 +3037,9 @@ def checkpoint_colors(lineage, *, settle=SETTLE):
              for layer in layers for node in layer}
     parents, similarities = {}, {}
     for li, row in enumerate(lineage[1:], 1):
-        scores = _mean_shared_matrix(row["genomes"], lineage[li - 1]["genomes"])
+        previous = lineage[li - 1]
+        scores = (_mean_shared_matrix(row["genomes"], previous["genomes"])
+                  if similarity is None else similarity(row, previous))
         for k, choices in enumerate(scores):
             eligible = np.isfinite(choices)
             if eligible.any():

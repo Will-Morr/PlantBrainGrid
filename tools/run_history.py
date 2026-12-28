@@ -20,7 +20,7 @@ def local_checkpoints(run):
     return result
 
 
-def _handoff(run):
+def _handoff(run, checkpoint_digest):
     record = run / "archive/handover.log"
     if not record.is_file():
         return None
@@ -40,7 +40,7 @@ def _handoff(run):
         candidates = [leg / "sim_backup" / checkpoint, leg / EARLIER_DIR / checkpoint]
         # A dedicated handover copy may outlive normal checkpoint retention.
         candidates.append(leg / "archive/handover.pbgs")
-        match = next((path for path in candidates if path.is_file() and _sha256(path) == expected), None)
+        match = next((path for path in candidates if path.is_file() and checkpoint_digest(path) == expected), None)
         if match is None:
             raise ValueError(f"Checkpoint {checkpoint} in {leg} does not match {record}")
         matches.append(match)
@@ -52,7 +52,7 @@ def _sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def history_checkpoints(run, *, through_tick=None):
+def history_checkpoints(run, *, through_tick=None, checkpoint_digest=_sha256):
     """Return verified history as {save name: path}, with the child owning each boundary.
 
     Raises for a recorded but unverifiable handoff. Checkpoints from an
@@ -66,7 +66,7 @@ def history_checkpoints(run, *, through_tick=None):
         if leg in seen:
             raise ValueError(f"Cycle in recorded simulation history at {leg}")
         seen.add(leg)
-        handoff = _handoff(leg)
+        handoff = _handoff(leg, checkpoint_digest)
         floor = handoff[1] if handoff else 0
         checkpoints = local_checkpoints(leg)
         if handoff:
