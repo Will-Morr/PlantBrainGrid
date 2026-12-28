@@ -36,6 +36,7 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -3362,6 +3363,7 @@ def main():
                         help="Draw all inferred species in the tree of life")
     parser.add_argument("--all-checkpoints", action="store_true",
                         help="Draw every available checkpoint row in the tree of life")
+    parser.add_argument("--skip-species-animation", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--species-threshold", type=float, default=None,
                         help="Override adaptive grouping with a fixed average-linkage distance in bytes")
     parser.add_argument("--min-species-size", type=int, default=10,
@@ -4072,6 +4074,27 @@ def main():
         md()
 
     md_path = os.path.join(out_dir, "overview.md")
+    if run_dir and snap_stats and not args.skip_species_animation:
+        if __package__:
+            from .run_analysis_skill import SPECIES_ANIMATION, SPECIES_ANIMATION_LINK
+            from .species_animation import generate_animation
+        else:
+            from run_analysis_skill import SPECIES_ANIMATION, SPECIES_ANIMATION_LINK
+            from species_animation import generate_animation
+
+        lineage_dir = lineage_cache_directory(
+            run_dir, args.species_threshold, args.min_species_size, args.seed,
+            args.replay_ticks, args.plan_threshold, args.min_observed,
+            resolution=args.species_resolution, max_plants=args.max_plants,
+        )
+        try:
+            generate_animation(run_dir, os.path.join(out_dir, SPECIES_ANIMATION),
+                               until=snap_stats["tick"], all_checkpoints=True, mp4_only=True,
+                               require_until=True, resolution=args.species_resolution,
+                               lineage_dir=lineage_dir)
+            md_lines[1:1] = ["", SPECIES_ANIMATION_LINK]
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"[WARN] Species animation could not be produced: {error}", file=sys.stderr)
     with open(md_path, "w") as f:
         f.write("\n".join(md_lines))
         f.write("\n")

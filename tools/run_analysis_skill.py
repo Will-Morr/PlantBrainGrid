@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -233,10 +234,69 @@ def local_links_exist(markdown):
 
 OVERVIEW_MAPS = ("leaf_type_map", "root_type_map", "death_location_maps", "death_operation_maps")
 OVERVIEW_TREE_POLICY = "prune-single-checkpoint-dead-ends-v1"
+SPECIES_ANIMATION = "species-animation"
+SPECIES_ANIMATION_LINK = f"[Play the species animation (MP4)]({SPECIES_ANIMATION}.mp4)"
 
 
 def overview_figure_paths(directory):
     return {name: str(directory / "images" / f"{name}.png") for name in OVERVIEW_MAPS}
+
+
+def overview_publication_root(run, checkpoint_name):
+    run_key = hashlib.sha256(os.fsencode(run)).hexdigest()[:12]
+    return ROOT / "runs" / ".published-overviews" / f"{run.name}-{run_key}" / checkpoint_name
+
+
+def publish_workspace_overview(overview, publication, animation=None):
+    """Publish a self-contained copy, including from an HDD-backed report cache."""
+    publication.mkdir(parents=True, exist_ok=True)
+    if publication.resolve() != publication:
+        raise ValueError(f"The overview publication directory traverses a symbolic link: {publication}")
+
+    report = overview / "overview.md"
+    report_text = report.read_text()
+    assets = {}
+    for link in re.findall(r"\]\(([^()\n]+)\)", report_text):
+        url = urlsplit(link)
+        if url.scheme or url.netloc or not url.path:
+            continue
+        relative = Path(unquote(url.path))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"The overview links outside its directory: {link}")
+        if relative != Path(f"{SPECIES_ANIMATION}.mp4"):
+            assets[relative] = overview / relative
+    report_text = report_text.replace(SPECIES_ANIMATION_LINK + "\n", "")
+    if animation:
+        heading, newline, rest = report_text.partition("\n")
+        report_text = f"{heading}{newline}\n{SPECIES_ANIMATION_LINK}\n{rest}"
+        assets[Path(f"{SPECIES_ANIMATION}.mp4")] = animation
+    signatures = {str(relative): checksum(source) for relative, source in sorted(assets.items())}
+    signatures["overview.md"] = hashlib.sha256(report_text.encode()).hexdigest()
+    identity = hashlib.sha256(json.dumps(signatures, sort_keys=True).encode()).hexdigest()[:16]
+    target = publication / f"report-{identity}"
+    paths = [Path(name) for name in signatures]
+
+    def complete(directory):
+        return all((file := directory / relative).resolve() == file and existing_file(file)
+                   and checksum(file) == signatures[str(relative)] for relative in paths)
+
+    for directory in (target, *sorted(publication.glob(f"{target.name}-*"))):
+        if complete(directory):
+            return directory
+    with tempfile.TemporaryDirectory(prefix=".overview-", dir=publication) as scratch:
+        work = Path(scratch) / "report"
+        work.mkdir()
+        for relative, source in assets.items():
+            destination = work / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+        (work / "overview.md").write_text(report_text)
+        if not complete(work) or not local_links_exist(work / "overview.md"):
+            raise ValueError("The workspace overview copy is incomplete.")
+        if target.exists() or target.is_symlink():
+            target = publication / f"{target.name}-{Path(scratch).name.rsplit('-', 1)[-1]}"
+        work.rename(target)
+    return target
 
 
 def valid_overview(directory, tick, method, attribution=None):
@@ -642,6 +702,7 @@ def main():
     if args.resident_impact and args.mode != "brains":
         parser.error("--resident-impact is available with brains")
     target = run / "analysis" / source.name / "fine"
+    publication = overview_publication_root(run, source.name)
     capability = """import pathlib,sys
 binding=pathlib.Path(sys.argv[1])
 sys.path.insert(0,str(binding.parent))
@@ -667,6 +728,7 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
     if args.dry_run:
         overview = reusable(target / "report", overview_validator, tick, method) or target / "report"
         result["overview"] = str(overview / "overview.md")
+        result["overview_publication_directory"] = str(publication)
         result.update(overview_figure_paths(overview))
         if args.mode == "brains":
             brains = reusable(target / "brains", valid_brains, tick, method) or target / "brains"
@@ -697,11 +759,14 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
     for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "ARROW_NUM_THREADS"):
         env[var] = "1"
 
-    def run_module(engine, module, options):
+    def run_module(engine, module, options, *, capture_stdout=False):
         child_env = dict(env)
         child_env["PYTHONPATH"] = os.pathsep.join(map(str, (engine.parent, ROOT / "src/python", ROOT)))
-        subprocess.run([sys.executable, "-P", "-c", BOOTSTRAP, str(engine), module, *options],
-                       cwd=ROOT, env=child_env, stdout=sys.stderr, check=True)
+        return subprocess.run(
+            [sys.executable, "-P", "-c", BOOTSTRAP, str(engine), module, *options],
+            cwd=ROOT, env=child_env, stdout=subprocess.PIPE if capture_stdout else sys.stderr,
+            text=capture_stdout, check=True,
+        ).stdout
 
     def build(kind, output):
         if checksum(source) != source_hash or checksum(binding) != binding_hash:
@@ -709,7 +774,7 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
         common = ["--snapshot-tick", str(tick), "--species-resolution", "fine"]
         if kind == "overview":
             module = "tools.generate_overview"
-            options = ["--run", str(run), *common, "--output", str(output)]
+            options = ["--run", str(run), *common, "--output", str(output), "--skip-species-animation"]
         else:
             module = "plantbraingrid.brain_review"
             options = [str(run), *common, "--out", str(output)]
@@ -726,8 +791,31 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
         overview, status = publish_report("overview", target, tick, method,
                                           lambda out: build("overview", out),
                                           overview_validator=overview_validator)
-        result.update(overview=str(overview / "overview.md"), overview_status=status)
-        result.update(overview_figure_paths(overview))
+        animation = None
+        try:
+            if checksum(source) != source_hash or checksum(binding) != binding_hash:
+                raise ValueError("The pinned checkpoint or native extension changed before animation.")
+            output = target / "animation" / SPECIES_ANIMATION
+            messages = run_module(binding, "tools.species_animation", [
+                str(run), "--until", str(tick), "--require-until", "--all-checkpoints", "--resolution", "fine",
+                "--workers", "1", "--mp4-only", "--output", str(output),
+            ], capture_stdout=True)
+            print(messages, end="", file=sys.stderr)
+            if checksum(source) != source_hash or checksum(binding) != binding_hash:
+                raise ValueError("The pinned checkpoint or native extension changed during animation.")
+            video = output.with_suffix(".mp4")
+            if not existing_file(video):
+                raise ValueError("The species animation did not produce an MP4 file.")
+            animation = video
+            if match := re.search(r"^Species animation: (generated|reused)$", messages, re.MULTILINE):
+                result["species_animation_status"] = match[1]
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            result["species_animation_error"] = str(error)
+        published = publish_workspace_overview(overview, publication, animation)
+        result.update(overview=str(published / "overview.md"), overview_status=status)
+        result.update(overview_figure_paths(published))
+        if animation:
+            result["species_animation"] = str(published / animation.name)
         if args.mode == "brains":
             try:
                 brains, status = publish_report("brains", target, tick, method, lambda out: build("brains", out))
