@@ -4093,7 +4093,7 @@ def main():
                                require_until=True, resolution=args.species_resolution,
                                lineage_dir=lineage_dir)
             md_lines[1:1] = ["", SPECIES_ANIMATION_LINK]
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             print(f"[WARN] Species animation could not be produced: {error}", file=sys.stderr)
     with open(md_path, "w") as f:
         f.write("\n".join(md_lines))

@@ -762,11 +762,15 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
     def run_module(engine, module, options, *, capture_stdout=False):
         child_env = dict(env)
         child_env["PYTHONPATH"] = os.pathsep.join(map(str, (engine.parent, ROOT / "src/python", ROOT)))
-        return subprocess.run(
+        completed = subprocess.run(
             [sys.executable, "-P", "-c", BOOTSTRAP, str(engine), module, *options],
             cwd=ROOT, env=child_env, stdout=subprocess.PIPE if capture_stdout else sys.stderr,
+            stderr=subprocess.PIPE if capture_stdout else None,
             text=capture_stdout, check=True,
-        ).stdout
+        )
+        if completed.stderr:
+            print(completed.stderr, end="", file=sys.stderr)
+        return completed.stdout
 
     def build(kind, output):
         if checksum(source) != source_hash or checksum(binding) != binding_hash:
@@ -809,7 +813,11 @@ print("yes" if hasattr(native.Plant,"death_cause") else "no")
             animation = video
             if match := re.search(r"^Species animation: (generated|reused)$", messages, re.MULTILINE):
                 result["species_animation_status"] = match[1]
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        except subprocess.CalledProcessError as error:
+            diagnostic = (error.stderr or "").strip().splitlines()
+            result["species_animation_error"] = (diagnostic[-1] if diagnostic else
+                                                 f"Species animation exited with status {error.returncode}.")
+        except (OSError, ValueError) as error:
             result["species_animation_error"] = str(error)
         published = publish_workspace_overview(overview, publication, animation)
         result.update(overview=str(published / "overview.md"), overview_status=status)
